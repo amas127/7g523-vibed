@@ -1,0 +1,285 @@
+"""Tests for pure-NumPy inference (.npz), exporter, and desktop packaging."""
+from __future__ import annotations
+
+import json
+import random
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from seven523.actions import nvec_for
+from seven523.desktop import (
+    main as desktop_main,
+    resolve_bundle_dir,
+    resolve_data_dir,
+)
+from seven523.env import encode_observation, observation_dim
+from seven523.game import Game
+from seven523.match import Match
+from seven523.npnet import NumpyNeuralPolicy, export_checkpoint, load_np_agent
+from seven523.placement import Opponent
+from seven523.policies import RandomBot, is_npz_spec, policy_from_spec
+from seven523.rules import DEFAULT_RULES, rules_id
+from seven523.web import TableSession, WebConfig
+
+ROOT = Path(__file__).resolve().parents[1]
+OBS_DIM = observation_dim(DEFAULT_RULES.num_players)
+NVEC = nvec_for(DEFAULT_RULES)
+
+
+def _sample_views(count: int = 8, seed: int = 123) -> list:
+    rng = random.Random(seed)
+    views = []
+    game = Game(DEFAULT_RULES)
+    while len(views) < count:
+        state = game.new(random.Random(rng.randrange(1 << 32)))
+        bot = RandomBot(random.Random(rng.randrange(1 << 32)))
+        steps = 0
+        while not state.done and len(views) < count and steps < 20:
+            v = game.view(state, state.current)
+            views.append(v)
+            a0, a1 = bot.act(v)
+            state, _ = game.step(state, a0, suit=a1)
+            steps += 1
+    return views
+
+
+@pytest.mark.parametrize(
+    ("arch", "activation", "extra_kwargs"),
+    [
+        ("shared", "relu", {}),
+        ("towers", "tanh", {}),
+        ("ln", "gelu", {}),
+        ("deep_ln", "silu", {}),
+        ("deep_lnres", "relu", {}),
+        ("head32ln", "relu", {}),
+        ("lnres21", "silu", {}),
+        ("gnres21", "relu", {"gn_groups": 4}),
+        ("bnres21", "relu", {}),
+        ("res421", "relu", {}),
+        ("bres221", "relu", {"res_expansion": 2.0, "vf_outcome": True}),
+        ("actcond", "silu", {"vf_hl_gauss": True}),
+        ("shared", "relu", {"vf_nll": True}),
+        ("shared", "relu", {"seq_len": 8, "seq_emb": 8, "seq_hidden": 12}),
+        ("shared", "relu", {"event_len": 6, "event_emb": 8, "event_hidden": 12}),
+    ],
+)
+def test_npz_parity_across_architectures(
+    tmp_path: Path, arch: str, activation: str, extra_kwargs: dict
+) -> None:
+    torch = pytest.importorskip("torch")
+    from seven523.networks import Agent, NeuralPolicy, save_agent
+
+    torch.manual_seed(7)
+    agent = Agent(
+        OBS_DIM,
+        NVEC,
+        hidden=16,
+        activation=activation,
+        arch=arch,
+        **extra_kwargs,
+    )
+    # Run one dummy train-mode pass for BatchNorm so running stats are non-trivial.
+    if arch.startswith("bnres"):
+        agent.train()
+        with torch.no_grad():
+            agent.policy_logits(torch.randn(4, OBS_DIM))
+    agent.eval()
+
+    pt_path = tmp_path / f"{arch}.pt"
+    npz_path = tmp_path / f"{arch}.npz"
+    save_agent(pt_path, agent)
+    export_checkpoint(pt_path, npz_path, fp16=False)
+
+    np_agent, _ = load_np_agent(npz_path)
+    pt_policy = NeuralPolicy(agent, DEFAULT_RULES, device="cpu")
+    np_policy = NumpyNeuralPolicy(np_agent, DEFAULT_RULES)
+
+    views = _sample_views(count=6, seed=42)
+    for view in views:
+        pt_act = pt_policy.act(view)
+        np_act = np_policy.act(view)
+        assert np_act == pt_act
+
+        pt_val, pt_out = pt_policy.value_and_outcome(view)
+        np_val, np_out = np_policy.value_and_outcome(view)
+        assert abs(pt_val - np_val) < 1e-4
+        if pt_out is None:
+            assert np_out is None
+        else:
+            assert np_out is not None
+            assert abs(pt_out - np_out) < 1e-4
+
+        if agent.seq_len == 0 and agent.event_len == 0:
+            obs = np.asarray(
+                encode_observation(view, DEFAULT_RULES), dtype=np.float32
+            )[None, :]
+            with torch.inference_mode():
+                pt_logits = agent.policy_logits(torch.from_numpy(obs)).numpy()
+            np_logits = np_agent.policy_logits(obs)
+            assert float(np.max(np.abs(pt_logits - np_logits))) < 1e-4
+
+
+def test_npz_fp16_export_and_policy_from_spec_torch_free(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    torch = pytest.importorskip("torch")
+    from seven523.networks import Agent, save_agent
+
+    torch.manual_seed(9)
+    agent = Agent(OBS_DIM, NVEC, hidden=32, activation="silu", arch="actcond")
+    pt_path = tmp_path / "model.pt"
+    npz_path = tmp_path / "model.npz"
+    save_agent(pt_path, agent)
+    export_checkpoint(pt_path, npz_path, fp16=True)
+
+    spec = f"ckpt:{npz_path}"
+    assert is_npz_spec(spec)
+    policy = policy_from_spec(spec, DEFAULT_RULES, seed=1)
+    assert isinstance(policy, NumpyNeuralPolicy)
+
+    # Play a full match with zero errors.
+    match = Match(
+        DEFAULT_RULES,
+        [policy, RandomBot(random.Random(2))],
+        rng=random.Random(3),
+    )
+    final_state = match.run_to_end()
+    assert final_state.done
+
+    # Verify TableSession runs free play and placement with .npz even when torch=False.
+    import seven523.web.table as table_mod
+
+    monkeypatch.setattr(table_mod, "torch_available", lambda: False)
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "rules_id": rules_id(DEFAULT_RULES),
+                "num_players": 2,
+                "anchors": [{"id": "random", "mu": 0.0}],
+                "levels": {"random": 0.0, "npz_bot": 120.0},
+                "subjects": [
+                    {"id": "random", "spec": "random", "mu": 0.0, "sigma": 0.0},
+                    {"id": "npz_bot", "spec": spec, "mu": 120.0, "sigma": 5.0},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    cfg = WebConfig(
+        manifest=manifest_path,
+        prior=None,
+        sessions_dir=tmp_path / "sessions",
+        twins_dir=tmp_path / "twins",
+        free_traces_dir=tmp_path / "web",
+        seed=0,
+    )
+    table = TableSession.from_config(cfg)
+    doc = table.config_document()
+    assert doc["torch"] is False
+    assert doc["npnet"] is True
+
+    # Free play with live estimate readout works without torch.
+    table.start(
+        {
+            "mode": "free",
+            "opponent_id": "npz_bot",
+            "seat": 0,
+            "seed": 5,
+            "estimate": True,
+        }
+    )
+    snap = table.snapshot()
+    assert snap["phase"] in ("human", "round_over")
+    assert snap["model_estimate"] is not None
+    assert "margin" in snap["model_estimate"]
+    table.quit_session()
+
+    # Placement over a pool containing random + .npz works without torch.
+    table.start({"mode": "placement", "games": 2, "use_prior": False, "seed": 7})
+    assert table.phase in ("human", "round_over")
+    table.quit_session()
+
+
+def test_desktop_smoke_test_with_placeholder_bundle(tmp_path: Path) -> None:
+    bundle_dir = ROOT / "packaging" / "bundle"
+    assert (bundle_dir / "manifest.json").is_file()
+    data_dir = tmp_path / "user_data"
+    rc = desktop_main(
+        [
+            "--bundle-dir",
+            str(bundle_dir),
+            "--data-dir",
+            str(data_dir),
+            "--smoke-test",
+        ]
+    )
+    assert rc == 0
+    assert data_dir.is_dir()
+    # Ensure placeholder bundle stays completely read-only / untouched.
+    assert not (bundle_dir / "traces").exists()
+
+
+def test_desktop_smoke_test_with_npz_bundle(tmp_path: Path) -> None:
+    torch = pytest.importorskip("torch")
+    from seven523.networks import Agent, save_agent
+
+    bundle_dir = tmp_path / "bundle"
+    models_dir = bundle_dir / "models"
+    models_dir.mkdir(parents=True)
+
+    torch.manual_seed(11)
+    agent = Agent(OBS_DIM, NVEC, hidden=16, activation="relu", arch="shared")
+    pt_path = tmp_path / "tmp.pt"
+    save_agent(pt_path, agent)
+    export_checkpoint(pt_path, models_dir / "demo.npz")
+
+    (bundle_dir / "manifest.json").write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "rules_id": rules_id(DEFAULT_RULES),
+                "num_players": 2,
+                "anchors": [{"id": "random", "mu": 0.0}],
+                "levels": {"random": 0.0, "demo": 100.0},
+                "subjects": [
+                    {"id": "random", "spec": "random", "mu": 0.0, "sigma": 0.0},
+                    {
+                        "id": "demo",
+                        "spec": "ckpt:models/demo.npz",
+                        "mu": 100.0,
+                        "sigma": 5.0,
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    data_dir = tmp_path / "appdata"
+    rc = desktop_main(
+        [
+            "--bundle-dir",
+            str(bundle_dir),
+            "--data-dir",
+            str(data_dir),
+            "--smoke-test",
+        ]
+    )
+    assert rc == 0
+    assert not (bundle_dir / "traces").exists()
+
+
+def test_desktop_path_resolvers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    explicit_bundle = tmp_path / "b"
+    explicit_data = tmp_path / "d"
+    assert resolve_bundle_dir(explicit_bundle) == explicit_bundle.resolve()
+    assert resolve_data_dir(explicit_data) == explicit_data.resolve()
+
+    monkeypatch.setenv("SEVEN523_BUNDLE_DIR", str(explicit_bundle))
+    monkeypatch.setenv("SEVEN523_DATA_DIR", str(explicit_data))
+    assert resolve_bundle_dir() == explicit_bundle.resolve()
+    assert resolve_data_dir() == explicit_data.resolve()

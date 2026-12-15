@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "rules_id": "2e36dbea44893696",
+  "num_players": 2,
+  "note": "Placeholder release manifest. Export trained .pt checkpoints to packaging/bundle/models/*.npz via tools/export_npz.py and register them in levels/subjects before shipping a full AI release.",
+  "anchors": [
+    {
+      "id": "random",
+      "mu": 0.0
+    }
+  ],
+  "levels": {
+    "random": 0.0
+  },
+  "subjects": [
+    {
+      "id": "random",
+      "spec": "random",
+      "mu": 0.0,
+      "sigma": 0.0
+    }
+  ]
+}

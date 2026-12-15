@@ -57,7 +57,7 @@ from ..placement import (
     new_session_id,
     session_player_labels,
 )
-from ..policies import Policy, buildable_by_grammar, policy_from_spec
+from ..policies import Policy, buildable_by_grammar, is_npz_spec, policy_from_spec
 from ..prior import TracePrior
 from ..record import policy_seed
 from ..rules import DEFAULT_RULES, RULES_REVISION, Rules
@@ -94,6 +94,7 @@ __all__ = [
     "TableSession",
     "WebConfig",
     "WebError",
+    "npnet_available",
     "torch_available",
 ]
 
@@ -120,20 +121,39 @@ class WebError(Exception):
 
 
 def torch_available() -> bool:
-    """Whether ``ckpt:`` opponents can be loaded in this interpreter."""
+    """Whether PyTorch ``.pt`` opponents can be loaded in this interpreter."""
     import importlib.util
 
     return importlib.util.find_spec("torch") is not None
 
 
-def require_torch(spec: str | None, label: str) -> None:
-    """Refuse a torch-backed opponent early when torch is missing.
+def npnet_available() -> bool:
+    """Whether pure-NumPy ``.npz`` opponents can be loaded in this interpreter."""
+    import importlib.util
 
-    ``ckpt:`` rungs need torch for the neural policy; a spec outside the
-    stock grammar (an admitted ``rolloutt:`` search rung) needs it for the
-    injected factory's value core.
+    return importlib.util.find_spec("numpy") is not None
+
+
+def spec_requires_torch(spec: str | None) -> bool:
+    """Whether ``spec`` requires PyTorch (``.pt`` or non-grammar search spec)."""
+    if not spec or spec == "random" or is_npz_spec(spec):
+        return False
+    return spec.startswith("ckpt:") or not buildable_by_grammar(spec)
+
+
+def require_torch(spec: str | None, label: str) -> None:
+    """Refuse an opponent early when its required neural runtime is missing.
+
+    ``.npz`` checkpoints use pure NumPy (no PyTorch needed); ``.pt`` rungs and
+    admitted ``rolloutt:`` search rungs need PyTorch.
     """
-    if not spec or torch_available():
+    if not spec:
+        return
+    if is_npz_spec(spec):
+        if not npnet_available():
+            raise WebError(f"对手 {label} 需要 numpy 推理运行时")
+        return
+    if torch_available():
         return
     if spec.startswith("ckpt:") or not buildable_by_grammar(spec):
         raise WebError(
@@ -292,6 +312,7 @@ class TableSession:
         self.stopped_reason: str | None = None
         #: Effective free-play search parameters for the live game.
         self.search: dict[str, float] = {}
+        self.free_search_enabled = False
         #: The built opponent policy of the live free game (the live estimate
         #: readout asks it for the raw critic/outcome heads).
         self.free_policy: Policy | None = None
@@ -332,6 +353,7 @@ class TableSession:
                     else {"path": str(self.web_config.prior), **self.prior.meta()}
                 ),
                 "torch": torch_available(),
+                "npnet": npnet_available(),
                 "search": (
                     None
                     if self.web_config.search is None
@@ -491,51 +513,79 @@ class TableSession:
         return build
 
     def local_checkpoints(self) -> list[dict[str, Any]]:
-        """Discover local ``runs/**/agent.pt`` checkpoints for free play."""
+        """Discover local ``runs/**/agent.pt`` and ``models/**/*.npz`` models."""
         root = Path.cwd().resolve()
-        runs_dir = root / "runs"
-        if not runs_dir.is_dir():
-            return []
         found: list[tuple[float, dict[str, Any]]] = []
         manifest_specs = {
             opponent.spec for opponent in self.opponents if opponent.spec
         }
-        for path in runs_dir.rglob("agent.pt"):
-            if not path.is_file():
-                continue
-            try:
-                rel = path.relative_to(root).as_posix()
-            except ValueError:
-                continue
-            run_name = path.parent.name
-            if run_name.startswith(("smoke_", "bench_")):
-                continue
-            spec = f"ckpt:{rel}"
-            if spec in manifest_specs:
-                continue
-            clean_id = run_name.split("__", 1)[0]
-            group = (
-                path.parent.parent.name
-                if path.parent.parent != runs_dir
-                else "runs"
-            )
-            try:
-                mtime = path.stat().st_mtime
-            except OSError:
-                mtime = 0.0
-            found.append(
-                (
-                    mtime,
-                    {
-                        "id": clean_id,
-                        "run": run_name,
-                        "group": group,
-                        "path": rel,
-                        "spec": spec,
-                        "mtime": int(mtime),
-                    },
+        runs_dir = root / "runs"
+        if runs_dir.is_dir():
+            for path in runs_dir.rglob("agent.pt"):
+                if not path.is_file():
+                    continue
+                try:
+                    rel = path.relative_to(root).as_posix()
+                except ValueError:
+                    continue
+                run_name = path.parent.name
+                if run_name.startswith(("smoke_", "bench_")):
+                    continue
+                spec = f"ckpt:{rel}"
+                if spec in manifest_specs:
+                    continue
+                clean_id = run_name.split("__", 1)[0]
+                group = (
+                    path.parent.parent.name
+                    if path.parent.parent != runs_dir
+                    else "runs"
                 )
-            )
+                try:
+                    mtime = path.stat().st_mtime
+                except OSError:
+                    mtime = 0.0
+                found.append(
+                    (
+                        mtime,
+                        {
+                            "id": clean_id,
+                            "run": run_name,
+                            "group": group,
+                            "path": rel,
+                            "spec": spec,
+                            "mtime": int(mtime),
+                        },
+                    )
+                )
+        models_dir = root / "models"
+        if models_dir.is_dir():
+            for path in models_dir.rglob("*.npz"):
+                if not path.is_file():
+                    continue
+                try:
+                    rel = path.relative_to(root).as_posix()
+                except ValueError:
+                    continue
+                spec = f"ckpt:{rel}"
+                if spec in manifest_specs:
+                    continue
+                try:
+                    mtime = path.stat().st_mtime
+                except OSError:
+                    mtime = 0.0
+                found.append(
+                    (
+                        mtime,
+                        {
+                            "id": path.stem,
+                            "run": path.stem,
+                            "group": "models",
+                            "path": rel,
+                            "spec": spec,
+                            "mtime": int(mtime),
+                        },
+                    )
+                )
         found.sort(key=lambda item: item[0], reverse=True)
         return [entry for _, entry in found[:40]]
 
@@ -555,7 +605,7 @@ class TableSession:
             rel = candidate.relative_to(root)
         except ValueError as exc:
             raise WebError("自定义 ckpt 必须位于当前项目目录内") from exc
-        if candidate.suffix != ".pt" or not candidate.is_file():
+        if candidate.suffix not in (".pt", ".npz") or not candidate.is_file():
             raise WebError(f"找不到 checkpoint 文件：{raw_path}")
         label = (custom_label or "").strip()
         if not label:
@@ -594,15 +644,35 @@ class TableSession:
         if not 0 <= seat < self.rules.num_players:
             raise WebError(f"seat 越界：{seat}")
         seed = self._seed_from(request)
-        search = self.normalize_search(
-            request.get("search"), pinned=self.search_configs.get(opponent.id)
-        )
+        raw_use_search = request.get("use_search")
+        if raw_use_search is not None and not isinstance(raw_use_search, bool):
+            raise WebError(f"use_search 需要是布尔值：{raw_use_search!r}")
+        disable_search = raw_use_search is False
+        if disable_search and request.get("search"):
+            raise WebError("已关闭搜索（use_search=false），不能同时传 search 参数")
         show_estimate = request.get("estimate", False)
         if not isinstance(show_estimate, bool):
             raise WebError(f"estimate 需要是布尔值：{show_estimate!r}")
-        policy = self.free_play_policy(
-            opponent.spec or "random", policy_seed(seed, seat), search
-        )
+        if disable_search:
+            search = {}
+            raw_spec = opponent.spec or "random"
+            if raw_spec.startswith("rolloutt:"):
+                raw_spec = "ckpt:" + raw_spec[len("rolloutt:") :]
+            policy = policy_from_spec(
+                raw_spec,
+                self.rules,
+                seed=policy_seed(seed, seat),
+                device=self.web_config.device,
+            )
+            self.free_search_enabled = False
+        else:
+            search = self.normalize_search(
+                request.get("search"), pinned=self.search_configs.get(opponent.id)
+            )
+            policy = self.free_play_policy(
+                opponent.spec or "random", policy_seed(seed, seat), search
+            )
+            self.free_search_enabled = self.web_config.search is not None
         policies: list[Policy | None] = [
             None if index == seat else policy for index in range(self.rules.num_players)
         ]
@@ -644,14 +714,15 @@ class TableSession:
             raise WebError("服务端未加载轨迹先验（--no-trace-prior）")
         if not torch_available():
             for opponent in self.opponents:
-                if opponent.spec and (
-                    opponent.spec.startswith("ckpt:")
-                    or not buildable_by_grammar(opponent.spec)
-                ):
+                if spec_requires_torch(opponent.spec):
                     raise WebError(
                         "定级池含 ckpt/搜索对手，需要 torch；"
                         "用 uv run --group train … 启动"
                     )
+        if not npnet_available():
+            for opponent in self.opponents:
+                if is_npz_spec(opponent.spec):
+                    raise WebError("定级池含 .npz 对手，需要 numpy 推理运行时")
         seed = self._seed_from(request)
         try:
             config = SessionConfig(games=games)
@@ -1083,7 +1154,9 @@ class TableSession:
                 "seed": self.seed,
                 "search": (
                     dict(self.search)
-                    if self.mode == "free" and self.web_config.search is not None
+                    if self.mode == "free"
+                    and self.web_config.search is not None
+                    and self.free_search_enabled
                     else None
                 ),
                 "model_estimate": self.free_play_estimate(),

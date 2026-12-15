@@ -1078,21 +1078,24 @@ def build_transitivity(
             ),
         }
     pairs = [(a, b) for i, a in enumerate(band) for b in band[i + 1 :]]
+    fitted_by_bank: list[MleFit] = []
+    for index in range(len(banks)):
+        others = [
+            game
+            for other_index, (_, other) in enumerate(banks)
+            if other_index != index
+            for game in other
+        ]
+        fitted_by_bank.append(
+            fit_mle(others, anchors=anchors, priors=priors, config=config)
+        )
     stats: dict[str, dict[str, Any]] = {}
     for key in pairs:
         a, b = key
         bank_z: dict[str, float] = {}
         comparisons: dict[str, int] = {}
         for index, (name, games) in enumerate(banks):
-            others = [
-                game
-                for other_index, (_, other) in enumerate(banks)
-                if other_index != index
-                for game in other
-            ]
-            fitted = fit_mle(
-                others, anchors=anchors, priors=priors, config=config
-            )
+            fitted = fitted_by_bank[index]
             if a not in fitted.ratings or b not in fitted.ratings:
                 continue
             if fitted.ratings[a].n == 0 or fitted.ratings[b].n == 0:

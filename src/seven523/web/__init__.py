@@ -38,6 +38,7 @@ from .table import (
     TableSession,
     WebConfig,
     WebError,
+    npnet_available,
     torch_available,
 )
 from .view import (
@@ -68,6 +69,7 @@ __all__ = [
     "load_web_plugin",
     "main",
     "make_handler",
+    "npnet_available",
     "serve",
     "torch_available",
 ]

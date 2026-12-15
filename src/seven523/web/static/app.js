@@ -22,6 +22,7 @@ const S = {
     seed: "",
     games: 10,
     usePrior: true,
+    useSearch: false,
     search: null,
     estimate: false,
     twinPairs: 30,
@@ -87,11 +88,75 @@ function defaultSearch(search) {
   return out;
 }
 
+function baseCkptPath(spec) {
+  if (!spec) return null;
+  if (spec.startsWith("ckpt:")) return spec.slice(5);
+  if (spec.startsWith("rolloutt:")) return spec.slice(9);
+  return null;
+}
+
+function unifiedLadderModels() {
+  const opps = (S.cfg && S.cfg.opponents) || [];
+  const byKey = new Map();
+  const order = [];
+  opps.forEach((entry) => {
+    const spec = entry.spec || "";
+    const isSearch = spec.startsWith("rolloutt:");
+    const ckpt = baseCkptPath(spec);
+    const key = ckpt ? `ckpt:${ckpt}` : `id:${entry.id}`;
+    let group = byKey.get(key);
+    if (!group) {
+      group = { key, id: entry.id, raw: null, search: null, anchor: Boolean(entry.anchor) };
+      byKey.set(key, group);
+      order.push(group);
+    }
+    if (isSearch) {
+      // Keep the highest-mu search variant if multiple exist for the same ckpt.
+      if (!group.search || Number(entry.mu || 0) >= Number(group.search.mu || 0)) {
+        group.search = entry;
+      }
+    } else {
+      group.raw = entry;
+      group.id = entry.id;
+      if (entry.anchor) group.anchor = true;
+    }
+  });
+  order.forEach((g) => {
+    if (!g.raw && g.search) {
+      g.id = g.search.id.replace(/^search_/, "");
+    }
+    g.maxMu = Math.max(
+      g.raw ? Number(g.raw.mu || 0) : -Infinity,
+      g.search ? Number(g.search.mu || 0) : -Infinity,
+      0
+    );
+  });
+  order.sort((a, b) => b.maxMu - a.maxMu);
+  return order;
+}
+
+function selectedModelGroup() {
+  if (S.setup.customSpec) return null;
+  const groups = unifiedLadderModels();
+  return groups.find(
+    (g) =>
+      (g.raw && g.raw.id === S.setup.opponent) ||
+      (g.search && g.search.id === S.setup.opponent)
+  ) || null;
+}
+
 function applyPinnedSearch(opponentId) {
   const search = S.cfg && S.cfg.search;
   if (!search) return;
-  const opponent = (S.cfg.opponents || []).find((entry) => entry.id === opponentId);
-  const pinned = opponent && opponent.search_config;
+  const groups = unifiedLadderModels();
+  const group = groups.find(
+    (g) =>
+      (g.raw && g.raw.id === opponentId) ||
+      (g.search && g.search.id === opponentId)
+  );
+  const pinned =
+    (group && group.search && group.search.search_config) ||
+    ((S.cfg.opponents || []).find((entry) => entry.id === opponentId) || {}).search_config;
   if (!pinned) return;
   const options = search.options || {};
   const next = { ...(S.setup.search || defaultSearch(search)) };
@@ -143,9 +208,19 @@ function resultZh(result) {
   return result === "win" ? "胜" : result === "loss" ? "负" : "平";
 }
 
+function isNpzSpec(spec) {
+  return typeof spec === "string" && spec.startsWith("ckpt:") && spec.toLowerCase().endsWith(".npz");
+}
+
+function isSpecPlayable(spec, anchor) {
+  if (anchor || !spec || spec === "random") return true;
+  if (isNpzSpec(spec)) return Boolean(S.cfg && S.cfg.npnet);
+  return Boolean(S.cfg && S.cfg.torch);
+}
+
 function bestLocalChampion() {
-  if (!S.cfg || !S.cfg.torch) return null;
-  const list = S.checkpoints || [];
+  const list = (S.checkpoints || []).filter((c) => isSpecPlayable(c.spec, false));
+  if (!list.length) return null;
   const preferred = list.find((c) => /F1_actcond/i.test(c.id))
     || list.find((c) => /D_res_h512/i.test(c.id))
     || list.find((c) => c.group === "innov_exp" || c.group === "scale_exp")
@@ -155,8 +230,7 @@ function bestLocalChampion() {
 
 function bestManifestOpponent() {
   const opps = (S.cfg && S.cfg.opponents) || [];
-  const torch = Boolean(S.cfg && S.cfg.torch);
-  const playable = opps.filter((o) => o.anchor || torch);
+  const playable = opps.filter((o) => isSpecPlayable(o.spec, o.anchor));
   if (!playable.length) return null;
   return playable.reduce((best, cur) => (Number(cur.mu || 0) > Number(best.mu || 0) ? cur : best), playable[0]);
 }
@@ -314,6 +388,14 @@ function modeBar(snap) {
       ? `<span class="badge green">模型 ${esc(opp.id)}</span>`
       : `<span class="badge">对手 ${esc(opp.id)} · μ${round2(opp.mu)}</span>`
     : "";
+  const searchBadge =
+    snap.mode === "free" && opp && !opp.anchor
+      ? snap.search
+        ? `<span class="badge sky">Search · ${esc(searchLabel(snap.search))}</span>`
+        : `<span class="badge">Raw 无搜索</span>`
+      : snap.search
+        ? `<span class="badge sky">搜索 ${esc(searchLabel(snap.search))}</span>`
+        : "";
   return (
     `<div class="modebar">` +
     `<span class="badge gold">${modeLabel}</span>` +
@@ -321,7 +403,7 @@ function modeBar(snap) {
     (twin && current
       ? `<span class="badge ${current.arm === "search" ? "red" : ""}">当前臂 ${esc(armLabel(twin, current.arm))}</span>`
       : "") +
-    (snap.search ? `<span class="badge">搜索 ${esc(searchLabel(snap.search))}</span>` : "") +
+    searchBadge +
     `<span class="badge">种子 ${snap.seed == null ? "—" : snap.seed}</span>` +
     `<span class="spacer"></span>` +
     raceMeter(snap) +
@@ -907,13 +989,19 @@ function renderHome() {
   const twin = S.cfg && S.cfg.twin;
   const plugin = S.cfg && S.cfg.plugin;
   const torch = Boolean(S.cfg && S.cfg.torch);
-  const champ = bestLocalChampion();
+  const npnet = Boolean(S.cfg && S.cfg.npnet);
   const topLadder = bestManifestOpponent();
-  const quickTargetLabel = champ
-    ? `一键挑战 ${champ.id}`
-    : topLadder
-      ? `快速开局 · ${topLadder.id}`
-      : "快速开局";
+  const champ = bestLocalChampion();
+  const preferLadder = Boolean(topLadder && Number(topLadder.mu || 0) > 0 && isSpecPlayable(topLadder.spec, topLadder.anchor));
+  const engineBadgeClass = torch || npnet ? "green" : "red";
+  const engineBadgeText = torch ? "PyTorch 就绪" : npnet ? "内置 AI 推理就绪" : "无推理引擎（仅 Random）";
+  const quickTargetLabel = preferLadder
+    ? `一键挑战 ${topLadder.id} (μ ${round2(topLadder.mu)})`
+    : champ
+      ? `一键挑战 ${champ.id}`
+      : topLadder
+        ? `快速开局 · ${topLadder.id}`
+        : "快速开局";
   return (
     `<div class="screen"><div class="wrap">` +
     topNav("7鬼523 · 牌桌", false) +
@@ -927,7 +1015,7 @@ function renderHome() {
     `<button class="btn lg" data-nav="place_setup">开始定级</button>` +
     `</div>` +
     `<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:14px">` +
-    `<span class="badge ${torch ? "green" : "red"}">${torch ? "PyTorch 就绪" : "无 PyTorch（仅 Random）"}</span>` +
+    `<span class="badge ${engineBadgeClass}">${engineBadgeText}</span>` +
     `<span class="badge">天梯 ${(S.cfg && S.cfg.opponents ? S.cfg.opponents.length : 0)} 档</span>` +
     (S.checkpoints.length ? `<span class="badge gold">本地训练模型 ${S.checkpoints.length} 个</span>` : "") +
     (search ? `<span class="badge sky">搜索包装：${esc(search.label)}</span>` : "") +
@@ -968,86 +1056,120 @@ function renderHome() {
 
 function renderFreeSetup() {
   const s = S.setup;
-  const opponents = (S.cfg && S.cfg.opponents) || [];
+  const groups = unifiedLadderModels();
   const torch = Boolean(S.cfg && S.cfg.torch);
+  const npnet = Boolean(S.cfg && S.cfg.npnet);
   const search = S.cfg && S.cfg.search;
-  const maxMu = Math.max(200, ...opponents.map((o) => Number(o.mu || 0)));
+  const maxMu = Math.max(200, ...groups.map((g) => Number(g.maxMu || 0)));
+  let hasUnavailableLadder = false;
 
   const localCards = S.checkpoints.length
     ? S.checkpoints
         .slice(0, 12)
         .map((ckpt) => {
           const selected = s.customSpec === ckpt.spec;
+          const playable = isSpecPlayable(ckpt.spec, false);
           const isTop = /F1_actcond|D_res_h512/i.test(ckpt.id);
           return (
-            `<button class="opp-card featured ${selected ? "selected" : ""}" data-custom-ckpt="${esc(ckpt.spec)}" data-custom-label="${esc(ckpt.id)}" title="${esc(ckpt.path)}" ${torch ? "" : "disabled"}>` +
+            `<button class="opp-card featured ${selected ? "selected" : ""}" data-custom-ckpt="${esc(ckpt.spec)}" data-custom-label="${esc(ckpt.id)}" title="${esc(ckpt.path)}" ${playable ? "" : "disabled"}>` +
             `<div class="id">${esc(ckpt.id)}</div>` +
             `<div class="mu">${isTop ? "★ 强力新模型" : "本地训练模型"}</div>` +
-            `<div class="tag">${esc(ckpt.group)} · agent.pt</div>` +
+            `<div class="tag">${esc(ckpt.group)} · ${isNpzSpec(ckpt.spec) ? "npz" : "agent.pt"}</div>` +
             `</button>`
           );
         })
         .join("")
     : "";
 
-  const ladderCards = opponents
-    .map((opponent) => {
-      const unavailable = !opponent.anchor && !torch;
-      const selected = !s.customSpec && s.opponent === opponent.id;
-      const tag = opponent.anchor
-        ? "RandomBot（0 基准）"
-        : !torch
-          ? "需要 torch"
-          : search
-            ? "搜索包装"
-            : "标准天梯";
-      const pinned = opponent.search_config || {};
+  const ladderCards = groups
+    .map((group) => {
+      const rawPlayable = Boolean(group.raw && isSpecPlayable(group.raw.spec, group.anchor));
+      const searchPlayable = Boolean(group.search && isSpecPlayable(group.search.spec, group.anchor));
+      const unavailable = !group.anchor && !rawPlayable && !searchPlayable;
+      if (unavailable) hasUnavailableLadder = true;
+      const primaryId = (group.raw && group.raw.id) || (group.search && group.search.id) || group.id;
+      const selected =
+        !s.customSpec &&
+        ((group.raw && s.opponent === group.raw.id) ||
+          (group.search && s.opponent === group.search.id));
+      const pills = [];
+      if (group.anchor) {
+        pills.push(`<span class="mu-pill raw">μ 0 · 基准锚</span>`);
+      } else {
+        if (group.raw) {
+          pills.push(`<span class="mu-pill raw">Raw μ ${round2(group.raw.mu)}</span>`);
+        }
+        if (group.search) {
+          const delta = group.raw ? round2(group.search.mu - group.raw.mu) : null;
+          pills.push(
+            `<span class="mu-pill search">Search μ ${round2(group.search.mu)}${delta != null ? ` (+${delta})` : ""}</span>`
+          );
+        }
+      }
+      const pinned = (group.search && group.search.search_config) || {};
       const pinBits = [];
       if (pinned.trunc_ply != null) {
         pinBits.push(Number(pinned.trunc_ply) === 0 ? "t全" : `t${pinned.trunc_ply}`);
       }
       if (pinned.rollout_k != null) pinBits.push(`K${pinned.rollout_k}`);
       if (Number(pinned.outcome_blend) > 0) pinBits.push(`β${pinned.outcome_blend}`);
-      const pin = pinBits.length ? ` · ${pinBits.join("·")}` : "";
-      const pct = Math.max(4, Math.min(100, Math.round((100 * Math.max(0, Number(opponent.mu || 0))) / maxMu)));
+      const tag = group.anchor
+        ? "RandomBot（无搜索）"
+        : unavailable
+          ? "需要 torch"
+          : group.search
+            ? `已标定搜索配置 · ${pinBits.join("·")}`
+            : "标准天梯模型";
+      const pct = Math.max(4, Math.min(100, Math.round((100 * Math.max(0, group.maxMu)) / maxMu)));
+      const isTop = group.maxMu >= 260;
       return (
-        `<button class="opp-card ${selected ? "selected" : ""}" data-opp="${esc(opponent.id)}" ${unavailable ? "disabled" : ""}>` +
-        `<div class="id">${esc(opponent.id)}</div>` +
-        `<div class="mu">μ ${round2(opponent.mu)}${opponent.anchor ? " · 锚" : ""}</div>` +
-        `<div class="tag">${tag}${pin}</div>` +
+        `<button class="opp-card ${isTop ? "featured" : ""} ${selected ? "selected" : ""}" data-opp="${esc(primaryId)}" title="${esc(group.id)}" ${unavailable ? "disabled" : ""}>` +
+        `<div class="id">${esc(group.id)}</div>` +
+        `<div class="mu-row">${pills.join("")}</div>` +
+        `<div class="tag">${tag}</div>` +
         `<div class="mu-bar"><i style="width:${pct}%"></i></div>` +
         `</button>`
       );
     })
     .join("");
 
+  const activeGroup = selectedModelGroup();
+  const isAnchorSelected = !s.customSpec && Boolean(activeGroup && activeGroup.anchor);
   const currentSelectionLabel = s.customSpec
-    ? `自定义模型：${s.customLabel || s.customSpec}`
-    : `天梯对手：${s.opponent}`;
+    ? `模型：${s.customLabel || s.customSpec}`
+    : `模型：${activeGroup ? activeGroup.id : s.opponent}`;
 
   return (
     `<div class="screen"><div class="wrap">` +
     topNav("自由对战", true) +
     `<div class="setup-grid">` +
     `<div style="display:flex;flex-direction:column;gap:16px">` +
+    `<div class="setup-card">` +
+    `<div class="section-label"><span>天梯模型（${groups.length} 个独立模型，按强度排序）</span><span class="badge">Raw / Search 统一视图</span></div>` +
+    `<div class="opp-grid">${ladderCards}</div>` +
+    (hasUnavailableLadder ? `<div class="hint-note bad">部分 .pt 对手需要 PyTorch 运行时；用 <code>uv run --group train 7g523-web</code> 启动，或导出为 <code>.npz</code> 模型。</div>` : "") +
+    `</div>` +
     (localCards
       ? `<div class="setup-card">` +
-        `<div class="section-label"><span>本地新训练模型（${S.checkpoints.length}）</span><span class="badge green">runs/**/agent.pt</span></div>` +
+        `<div class="section-label"><span>其他本地训练模型（${S.checkpoints.length}）</span><span class="badge green">runs/**/agent.pt</span></div>` +
         `<div class="opp-grid">${localCards}</div>` +
         `<div class="custom-ckpt-row">` +
-        `<input type="text" id="custom-ckpt-input" value="${esc(s.customInput)}" placeholder="也可直接粘贴任意路径，如 runs/innov_exp/.../agent.pt">` +
-        `<button class="btn sm" data-nav="apply-custom-ckpt" ${torch ? "" : "disabled"}>选中路径</button>` +
+        `<input type="text" id="custom-ckpt-input" value="${esc(s.customInput)}" placeholder="也可直接粘贴任意路径，如 runs/innov_exp/.../agent.pt 或 models/master.npz">` +
+        `<button class="btn sm" data-nav="apply-custom-ckpt" ${torch || npnet ? "" : "disabled"}>选中路径</button>` +
         `</div>` +
         `</div>`
       : "") +
-    `<div class="setup-card">` +
-    `<div class="section-label"><span>标准天梯池（${opponents.length} 级）</span><span class="badge">RandomBot = 0</span></div>` +
-    `<div class="opp-grid">${ladderCards}</div>` +
-    (torch ? "" : `<div class="hint-note bad">本进程未加载 PyTorch，神经网络对手已禁用；请用 <code>uv run --group train 7g523-web</code> 启动。</div>`) +
-    `</div>` +
     `</div>` +
     `<div class="setup-card">` +
     `<div class="section-label"><span>对局配置</span><span class="badge gold">${esc(currentSelectionLabel)}</span></div>` +
+    (search && !isAnchorSelected
+      ? `<div class="field"><label>推理模式（同一模型自由切换）</label>` +
+        `<div class="seg">` +
+        `<button data-use-search="0" class="${s.useSearch ? "" : "on"}">无搜索（Raw）</button>` +
+        `<button data-use-search="1" class="${s.useSearch ? "on" : ""}">开启搜索（O4-lite）</button>` +
+        `</div><small>${s.useSearch ? "使用 O4-lite 蒙特卡洛搜索增强当前选中模型。" : "直接运行选中模型的神经网络策略（极速响应，零搜索）。"}</small></div>`
+      : "") +
+    (search && !isAnchorSelected && s.useSearch ? searchControls(search) : "") +
     `<div class="field"><label>你的座位</label>` +
     `<div class="seg">` +
     `<button data-seat="0" class="${s.seat === 0 ? "on" : ""}">0 号位</button>` +
@@ -1060,7 +1182,6 @@ function renderFreeSetup() {
     `<button data-estimate="0" class="${s.estimate ? "" : "on"}">关闭</button>` +
     `<button data-estimate="1" class="${s.estimate ? "on" : ""}">开启</button>` +
     `</div><small>对局右侧实时显示模型对当前局面的预估分差与胜率（不含搜索）。</small></div>` +
-    (search ? searchControls(search) : "") +
     `<div style="display:flex;gap:10px;margin-top:20px;flex-wrap:wrap">` +
     `<button class="btn lg primary" style="flex:1" data-nav="start_free" ${S.busy ? "disabled" : ""}>开始对局</button>` +
     `<button class="btn lg ghost" data-nav="home">返回</button>` +
@@ -1479,12 +1600,21 @@ async function playAction(actionId, suit) {
 async function startFree() {
   const s = S.setup;
   const seed = s.seed === "" ? null : s.seed;
+  const activeGroup = selectedModelGroup();
+  const useSearch = Boolean(S.cfg && S.cfg.search && s.useSearch && !(activeGroup && activeGroup.anchor));
+  // When playing a unified manifest model, pick the matching raw or search subject id.
+  let opponentId = s.opponent;
+  if (!s.customSpec && activeGroup) {
+    opponentId = useSearch
+      ? (activeGroup.search ? activeGroup.search.id : activeGroup.raw.id)
+      : (activeGroup.raw ? activeGroup.raw.id : activeGroup.search.id);
+  }
   S.busy = true;
   render();
   try {
     const payload = {
       mode: "free",
-      opponent_id: s.opponent,
+      opponent_id: opponentId,
       seat: s.seat,
       seed,
       estimate: Boolean(s.estimate),
@@ -1493,16 +1623,20 @@ async function startFree() {
       payload.custom_spec = s.customSpec;
       if (s.customLabel) payload.custom_label = s.customLabel;
     }
-    if (S.cfg && S.cfg.search && s.search) payload.search = s.search;
+    if (S.cfg && S.cfg.search) {
+      payload.use_search = useSearch;
+      if (useSearch && s.search) payload.search = s.search;
+    }
     apply(await api("/api/start", payload));
     S.lastStart = {
       mode: "free",
-      opponent_id: s.opponent,
+      opponent_id: opponentId,
       customSpec: s.customSpec,
       customLabel: s.customLabel,
       seat: s.seat,
       seed,
       estimate: s.estimate,
+      useSearch,
       search: s.search,
     };
   } catch (error) {
@@ -1513,21 +1647,32 @@ async function startFree() {
 }
 
 async function quickPlay() {
+  const top = bestManifestOpponent();
+  if (top && Number(top.mu || 0) > 0 && isSpecPlayable(top.spec, top.anchor)) {
+    S.setup.customSpec = "";
+    S.setup.customLabel = "";
+    S.setup.opponent = top.id;
+    S.setup.useSearch = Boolean(top.spec && top.spec.startsWith("rolloutt:"));
+    S.setup.seed = "";
+    applyPinnedSearch(top.id);
+    await startFree();
+    return;
+  }
   const champ = bestLocalChampion();
   if (champ) {
     S.setup.customSpec = champ.spec;
     S.setup.customLabel = champ.id;
+    S.setup.useSearch = false;
     S.setup.seed = "";
     await startFree();
     return;
   }
-  const top = bestManifestOpponent();
   if (top) {
     S.setup.customSpec = "";
     S.setup.customLabel = "";
     S.setup.opponent = top.id;
+    S.setup.useSearch = false;
     S.setup.seed = "";
-    applyPinnedSearch(top.id);
     await startFree();
     return;
   }
@@ -1662,6 +1807,13 @@ function bindEvents() {
     const seatEl = event.target.closest("[data-seat]");
     if (seatEl) {
       S.setup.seat = Number(seatEl.dataset.seat);
+      render();
+      return;
+    }
+    const useSearchEl = event.target.closest("[data-use-search]");
+    if (useSearchEl) {
+      S.setup.useSearch = useSearchEl.dataset.useSearch === "1";
+      if (S.setup.useSearch && !S.setup.customSpec) applyPinnedSearch(S.setup.opponent);
       render();
       return;
     }
@@ -1859,6 +2011,7 @@ function onNav(nav) {
         S.setup.customSpec = S.lastStart.customSpec || "";
         S.setup.customLabel = S.lastStart.customLabel || "";
         S.setup.seat = S.lastStart.seat;
+        S.setup.useSearch = Boolean(S.lastStart.useSearch);
         if (S.lastStart.search) S.setup.search = { ...S.lastStart.search };
       }
       startFree();
@@ -1926,14 +2079,22 @@ async function boot() {
       S.cfg.plugin = null;
       toast("服务端进程较旧（无 v6 插件能力）：请重启 7g523-web；已隐藏插件信息");
     }
+    const top = bestManifestOpponent();
     const champ = bestLocalChampion();
-    if (champ) {
+    if (top && Number(top.mu || 0) > 0 && isSpecPlayable(top.spec, top.anchor)) {
+      S.setup.opponent = top.id;
+      S.setup.customSpec = "";
+      S.setup.customLabel = "";
+      S.setup.useSearch = Boolean(top.spec && top.spec.startsWith("rolloutt:"));
+    } else if (champ) {
       S.setup.customSpec = champ.spec;
       S.setup.customLabel = champ.id;
       S.setup.customInput = champ.path;
+      S.setup.useSearch = false;
     } else {
       const first = (S.cfg.opponents || [])[0];
       S.setup.opponent = first ? first.id : "random";
+      S.setup.useSearch = false;
     }
     S.setup.usePrior = Boolean(S.cfg.prior);
     if (S.cfg.search) S.setup.search = defaultSearch(S.cfg.search);

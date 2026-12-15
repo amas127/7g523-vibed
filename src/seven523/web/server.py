@@ -29,7 +29,13 @@ from pathlib import Path
 from typing import Any
 
 from ..policies import buildable_by_grammar
-from .table import PROTO_VERSION, TableSession, WebError, torch_available
+from .table import (
+    PROTO_VERSION,
+    TableSession,
+    WebError,
+    npnet_available,
+    torch_available,
+)
 
 __all__ = ["make_handler", "serve"]
 
@@ -165,7 +171,9 @@ def serve(
     if torch_available():
         import torch
 
-        print(f"[7g523-web] torch {torch.__version__} 可用：ckpt 对手可加载")
+        print(f"[7g523-web] torch {torch.__version__} 可用：.pt / .npz 对手可加载")
+    elif npnet_available():
+        print("[7g523-web] 内置 NumPy 推理就绪：支持 .npz 模型（.pt 需 torch）")
     else:
         print("[7g523-web] torch 不可用：只能玩 random（uv run --group train …）")
     if table.prior is not None:

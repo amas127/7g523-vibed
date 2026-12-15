@@ -17,6 +17,7 @@ dependencies = [
 7g523-eval = "seven523.eval:main"
 7g523-elo = "seven523.placement:main"
 7g523-web = "seven523.web:main"
+7g523-desktop = "seven523.desktop:main"
 
 [build-system]
 requires = ["uv_build>=0.12.19,<0.13.0"]
@@ -26,6 +27,11 @@ build-backend = "uv_build"
 dev = [
     "pytest>=9.1.1",
     "pytest-xdist>=3.8.0",
+]
+packaging = [
+    "numpy>=1.26",
+    "pyinstaller>=6.10",
+    "pywebview>=5.3",
 ]
 train = [
     "numpy>=1.26",

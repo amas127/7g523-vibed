@@ -756,6 +756,14 @@ small { color: var(--ink-muted); }
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%;
 }
 .opp-card .mu { font-variant-numeric: tabular-nums; color: #ffe082; font-size: 12.5px; font-weight: 600; }
+.opp-card .mu-row { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; margin-top: 2px; }
+.opp-card .mu-pill {
+  display: inline-flex; align-items: center; gap: 3px;
+  padding: 2px 7px; border-radius: 6px; font-size: 11px; font-weight: 600;
+  font-variant-numeric: tabular-nums; white-space: nowrap;
+}
+.opp-card .mu-pill.raw { background: rgba(244, 197, 83, 0.14); color: #ffe082; border: 1px solid rgba(244, 197, 83, 0.34); }
+.opp-card .mu-pill.search { background: rgba(121, 204, 255, 0.14); color: #a7deff; border: 1px solid rgba(121, 204, 255, 0.34); }
 .opp-card .tag {
   font-size: 11px; color: var(--ink-muted);
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%;

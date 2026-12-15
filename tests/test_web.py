@@ -1332,3 +1332,38 @@ def test_http_checkpoints_and_custom_spec_free_play(tmp_path, monkeypatch):
     finally:
         httpd.shutdown()
         httpd.server_close()
+
+
+def test_free_play_use_search_false_bypasses_search_factory(tmp_path, monkeypatch):
+    raw_calls: list[str] = []
+    factory_calls: list[tuple[str, dict]] = []
+    _patch_no_torch_policy(monkeypatch, raw_calls)
+
+    def factory(spec, rules, seed, search):
+        factory_calls.append((spec, dict(search)))
+        return RandomBot(random.Random(seed))
+
+    table = _table(
+        tmp_path,
+        opponents=(
+            Opponent("random", 0.0, anchor=True),
+            Opponent("m_search", 250.0, spec="rolloutt:runs/foo/agent.pt"),
+        ),
+        policy_factory=factory,
+        search={"label": "t/K", "options": SEARCH_OPTIONS},
+    )
+    table.start({"mode": "free", "opponent_id": "m_search", "use_search": False, "seed": 7})
+    assert table.snapshot()["search"] is None
+    assert factory_calls == []
+    assert raw_calls == ["ckpt:runs/foo/agent.pt"]
+
+    # Reject conflicting use_search=False + explicit search parameters.
+    with pytest.raises(Exception):
+        table.start(
+            {
+                "mode": "free",
+                "opponent_id": "m_search",
+                "use_search": False,
+                "search": {"trunc_ply": 5, "rollout_k": 16},
+            }
+        )

@@ -25,6 +25,7 @@ __all__ = [
     "WeightedPolicy",
     "buildable_by_grammar",
     "default_id_for_spec",
+    "is_npz_spec",
     "make_scripted_policies",
     "missing_ckpt_path",
     "pfsp_weights",
@@ -260,6 +261,15 @@ def make_scripted_policies(
 _AGENT_CACHE: dict[tuple[str, str], object] = {}
 
 
+def is_npz_spec(spec: str | None) -> bool:
+    """Whether ``spec`` names a torch-free pure-NumPy ``.npz`` checkpoint."""
+    return bool(
+        spec
+        and spec.startswith("ckpt:")
+        and spec[len("ckpt:") :].strip().lower().endswith(".npz")
+    )
+
+
 def policy_from_spec(
     spec: str,
     rules: Rules = DEFAULT_RULES,
@@ -270,21 +280,31 @@ def policy_from_spec(
 ) -> Policy:
     """Build a policy from the shared ``random`` / ``ckpt:<path>`` grammar.
 
-    The single spec parser for the tracing/rating tools (ADR-0006/0012).  Torch
-    is imported lazily inside the ``ckpt:`` branch, so the default import stays
-    torch-free; agent weights are cached per ``(path, device)``.  ``sample``
-    only affects ``ckpt:`` policies (``NeuralPolicy`` argmax by default); the
-    training league passes the pool's sampling default through it, while every
-    evaluation/rating caller keeps the deterministic argmax.
+    The single spec parser for the tracing/rating tools (ADR-0006/0012).
+    ``.npz`` checkpoints load through :mod:`seven523.npnet` (pure NumPy,
+    torch-free); ``.pt`` checkpoints import torch lazily inside the ``ckpt:``
+    branch so the default import stays torch-free.  Agent weights are cached
+    per ``(path, device)`` (or ``("npz", path)``).  ``sample`` only affects
+    ``ckpt:`` policies (argmax by default).
     """
     if spec == "random":
         return RandomBot(random.Random(seed))
     if spec.startswith("ckpt:"):
-        from .networks import NeuralPolicy, load_agent  # lazy: torch is train-only
-
         path = spec[len("ckpt:") :]
         if not path:
             raise ValueError("ckpt: spec needs a checkpoint path")
+        if path.lower().endswith(".npz"):
+            from .npnet import NumpyNeuralPolicy, load_np_agent
+
+            key = ("npz", path)
+            if key not in _AGENT_CACHE:
+                agent, _ = load_np_agent(path)
+                _AGENT_CACHE[key] = agent
+            return NumpyNeuralPolicy(  # type: ignore[arg-type]
+                _AGENT_CACHE[key], rules, sample=sample, seed=seed
+            )
+        from .networks import NeuralPolicy, load_agent  # lazy: torch is train-only
+
         key = (path, device)
         if key not in _AGENT_CACHE:
             agent, _ = load_agent(path, device=device)
