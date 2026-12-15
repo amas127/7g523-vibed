@@ -12,8 +12,17 @@ from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from enum import Enum
 
-from .actions import action_mask, catalog_for, resolve
-from .cards import Card, card_key, is_point_card, make_deck, point_value
+from .actions import action_mask, catalog_for, resolve_catalog_action
+from .cards import (
+    CARD_KEY_TABLE,
+    CARD_ORDER,
+    CARD_POINT_TABLE,
+    Card,
+    card_key,
+    is_point_card,
+    make_deck,
+    point_value,
+)
 from .combos import Combo, beats
 from .rules import DEFAULT_RULES, Rules
 
@@ -143,15 +152,16 @@ class Game:
 
     def _deal(self, rng: random.Random) -> Deal:
         rules = self.rules
-        deck = list(make_deck())
+        deck = list(CARD_ORDER)
         rng.shuffle(deck)
         hands = tuple(
             frozenset(deck[seat * rules.hand_size : (seat + 1) * rules.hand_size])
             for seat in range(rules.num_players)
         )
         draw_pile = tuple(deck[rules.num_players * rules.hand_size :])
-        revealed = tuple(min(hand, key=card_key) for hand in hands)
-        starter = min(range(rules.num_players), key=lambda s: card_key(revealed[s]))
+        key_get = CARD_KEY_TABLE.__getitem__
+        revealed = tuple(min(hand, key=key_get) for hand in hands)
+        starter = min(range(rules.num_players), key=lambda s: key_get(revealed[s]))
         return Deal(hands=hands, draw_pile=draw_pile, revealed=revealed, starter=starter)
 
     def restore(self, deal: Deal) -> GameState:
@@ -204,12 +214,25 @@ class Game:
 
         action = self.catalog[action_id]
         if action.is_pass:
-            noted = replace(
-                state, plays=(*state.plays, Play(seat, (), False, False))
+            noted = GameState(
+                hands=state.hands,
+                draw_pile=state.draw_pile,
+                scores=state.scores,
+                trick_points=state.trick_points,
+                trick_cards=state.trick_cards,
+                revealed=state.revealed,
+                current=state.current,
+                incumbent=state.incumbent,
+                last_player=state.last_player,
+                collected=state.collected,
+                phase=state.phase,
+                played=state.played,
+                empty_order=state.empty_order,
+                plays=(*state.plays, Play(seat, (), False, False)),
             )
             return self._advance(noted, StepResult())
 
-        combo = resolve(action, state.hands[seat], self.rules, suit=suit)
+        combo = resolve_catalog_action(action, state.hands[seat], self.rules, suit=suit)
         if combo is None or (
             state.incumbent is not None
             and not beats(combo, state.incumbent, self.rules)
@@ -217,7 +240,7 @@ class Game:
             # A suit request can realise a weaker top card than the mask assumed;
             # fall back to the strongest realisation so every joint action stays
             # legal (the template was masked legal, so this cannot be None).
-            combo = resolve(action, state.hands[seat], self.rules)
+            combo = resolve_catalog_action(action, state.hands[seat], self.rules)
         if combo is None:  # the mask guarantees this cannot happen
             raise RuntimeError("legal action failed to resolve")
         hand = state.hands[seat].difference(combo.cards)
@@ -225,14 +248,23 @@ class Game:
         empty_order = state.empty_order
         if not hand and seat not in empty_order:
             empty_order = (*empty_order, seat)
-        points = sum(point_value(card) for card in combo.cards)
-        after = replace(
-            state,
+        pts_table = CARD_POINT_TABLE
+        points = 0
+        for card in combo.cards:
+            points += pts_table[card]
+        after = GameState(
             hands=hands,
+            draw_pile=state.draw_pile,
+            scores=state.scores,
+            trick_points=state.trick_points + points,
+            trick_cards=state.trick_cards + combo.cards,
+            revealed=state.revealed,
+            current=state.current,
             incumbent=combo,
             last_player=seat,
-            trick_cards=state.trick_cards + combo.cards,
-            trick_points=state.trick_points + points,
+            collected=state.collected,
+            phase=state.phase,
+            played=state.played,
             empty_order=empty_order,
             plays=(
                 *state.plays,
@@ -253,7 +285,25 @@ class Game:
             nxt = (nxt + 1) % n
         if nxt == state.last_player:
             return self._end_trick(state, result)
-        return replace(state, current=nxt), result
+        return (
+            GameState(
+                hands=state.hands,
+                draw_pile=state.draw_pile,
+                scores=state.scores,
+                trick_points=state.trick_points,
+                trick_cards=state.trick_cards,
+                revealed=state.revealed,
+                current=nxt,
+                incumbent=state.incumbent,
+                last_player=state.last_player,
+                collected=state.collected,
+                phase=state.phase,
+                played=state.played,
+                empty_order=state.empty_order,
+                plays=state.plays,
+            ),
+            result,
+        )
 
     def _end_trick(
         self,
@@ -319,23 +369,23 @@ class Game:
         # ``winner`` names the seat that collected ``points_taken``: the trick
         # winner normally, the digger when the trick ends in 撬底.
         winner = digger if digger is not None else trick_winner
-        after = replace(
-            state,
+        after = GameState(
             hands=tuple(hands),
             draw_pile=draw_pile,
             scores=tuple(scores),
             trick_points=0,
             trick_cards=(),
+            revealed=state.revealed,
             current=winner,
             incumbent=None,
             last_player=None,
             collected=collected,
+            phase=Phase.DONE if digger is not None else Phase.PLAY,
             played=played,
             empty_order=empty_order,
-            phase=Phase.DONE if digger is not None else Phase.PLAY,
+            plays=state.plays,
         )
-        return after, replace(
-            result,
+        return after, StepResult(
             trick_over=True,
             winner=winner,
             points_taken=state.trick_points + gained,

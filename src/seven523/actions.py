@@ -13,6 +13,8 @@ from dataclasses import dataclass
 from functools import cache, lru_cache
 
 from .cards import (
+    CARD_KEY_TABLE,
+    CARD_RANK_SUIT_BIT,
     NATURAL_ORDER,
     RANK_LABELS,
     STANDARD_RANKS,
@@ -26,6 +28,14 @@ from .rules import DEFAULT_RULES, Rules
 
 #: Size of the suit head: ``♦ ♣ ♥ ♠`` (ADR-0004).
 SUIT_N: int = len(Suit)
+
+#: Precomputed 8-bit boolean expansions for fast :func:`joint_mask_bits`.
+_BYTE_BOOLS: tuple[tuple[bool, ...], ...] = tuple(
+    tuple(bool((byte >> bit) & 1) for bit in range(8)) for byte in range(256)
+)
+
+#: 15-bit mask containing both joker ranks (for 王炸 feasibility).
+_JOKER_BITS: int = (1 << int(Rank.SMALL_JOKER)) | (1 << int(Rank.BIG_JOKER))
 
 
 @dataclass(frozen=True, slots=True)
@@ -121,7 +131,17 @@ def joint_mask_bits(template_mask: int, nvec: Sequence[int]) -> list[bool]:
     valid.  Taking ``nvec`` rather than ``rules`` lets the old single-head
     checkpoints reuse this too.
     """
-    bits = [bool((template_mask >> index) & 1) for index in range(int(nvec[0]))]
+    n0 = int(nvec[0])
+    bits: list[bool] = []
+    full_bytes = n0 >> 3
+    m = template_mask
+    byte_table = _BYTE_BOOLS
+    for _ in range(full_bytes):
+        bits.extend(byte_table[m & 0xFF])
+        m >>= 8
+    rem = n0 & 7
+    if rem:
+        bits.extend(byte_table[m & 0xFF][:rem])
     for size in nvec[1:]:
         bits.extend([True] * int(size))
     return bits
@@ -131,9 +151,15 @@ def index_hand(hand: Iterable[Card]) -> dict[Rank, list[Card]]:
     """Group a hand by rank, strongest suits first, ready for repeated lookups."""
     by_rank: dict[Rank, list[Card]] = {}
     for card in hand:
-        by_rank.setdefault(card.rank, []).append(card)
+        pool = by_rank.get(card.rank)
+        if pool is None:
+            by_rank[card.rank] = [card]
+        else:
+            pool.append(card)
+    key_get = CARD_KEY_TABLE.__getitem__
     for pool in by_rank.values():
-        pool.sort(key=card_key, reverse=True)
+        if len(pool) > 1:
+            pool.sort(key=key_get, reverse=True)
     return by_rank
 
 
@@ -143,6 +169,8 @@ def _resolve_indexed(
     rules: Rules,
     target: Rank | None = None,
     suit: Suit | None = None,
+    *,
+    trusted: bool = False,
 ) -> Combo | None:
     chosen: list[Card] = []
     for rank, count in action.need:
@@ -157,13 +185,18 @@ def _resolve_indexed(
                 held = next((card for card in pool if card.suit is suit), None)
                 if held is not None:
                     preferred = held
-            rest = [card for card in pool if card is not preferred]
             chosen.append(preferred)
-            chosen.extend(rest[::-1][: count - 1])
+            if count > 1:
+                rest = [card for card in pool if card is not preferred]
+                chosen.extend(rest[::-1][: count - 1])
             continue
         # Anywhere else suits are comparison-free, and keeping stronger cards of
         # the same rank weakly dominates: spend the weakest ones first.
         chosen.extend(pool[-count:])
+    if trusted:
+        if len(chosen) > 1:
+            chosen.sort(key=CARD_KEY_TABLE.__getitem__)
+        return Combo(action.kind, tuple(chosen))  # type: ignore[arg-type]
     combo = classify(chosen, rules)
     if combo is None or combo.kind != action.kind:
         return None
@@ -240,6 +273,278 @@ def resolve_indexed(
     return _resolve_indexed(action, by_rank, rules, target, Suit(int(suit)))
 
 
+def resolve_catalog_action(
+    action: Action,
+    hand: Iterable[Card],
+    rules: Rules = DEFAULT_RULES,
+    suit: Suit | int | None = None,
+) -> Combo | None:
+    """Fast :func:`resolve` for actions known to come from :func:`catalog_for`."""
+    if action.kind is None:
+        return None
+    target = top_rank(action)
+    by_rank = index_hand(hand)
+    if suit is None or target is None:
+        return _resolve_indexed(action, by_rank, rules, target, None, trusted=True)
+    return _resolve_indexed(
+        action, by_rank, rules, target, Suit(int(suit)), trusted=True
+    )
+
+
+class _MaskPlan:
+    """Precomputed bitmask tables for O(hand) exact :func:`action_mask`."""
+
+    __slots__ = (
+        "pass_bit",
+        "singles",
+        "pairs",
+        "straights_by_size",
+        "cpairs_by_size",
+        "small_triple_bombs",
+        "joker_bomb_bit",
+        "joker_bomb_rank",
+        "big_bombs",
+    )
+
+    def __init__(self, rules: Rules) -> None:
+        catalog = catalog_for(rules)
+        pass_bit = 0
+        singles: list[tuple[int, int, int]] = []
+        pairs: list[tuple[int, int, int]] = []
+        straights: dict[int, list[tuple[int, int, int]]] = {}
+        cpairs: dict[int, list[tuple[int, int, int]]] = {}
+        small_triples: list[tuple[int, int, int]] = []
+        joker_bomb_bit = 0
+        joker_bomb_rank = int(Rank.BIG_JOKER)
+        big_bombs: list[tuple[int, int, int]] = []
+
+        for index, action in enumerate(catalog):
+            abit = 1 << index
+            kind = action.kind
+            if kind is None:
+                pass_bit = abit
+            elif kind is ComboKind.SINGLE:
+                r = int(action.ranks[0])
+                singles.append((abit, 1 << r, r))
+            elif kind is ComboKind.PAIR:
+                r = int(action.ranks[0])
+                pairs.append((abit, 1 << r, r))
+            elif kind is ComboKind.STRAIGHT:
+                req = 0
+                top_r = -1
+                for rank in action.ranks:
+                    r = int(rank)
+                    req |= 1 << r
+                    if r > top_r:
+                        top_r = r
+                straights.setdefault(len(action.ranks), []).append((abit, req, top_r))
+            elif kind is ComboKind.CONSECUTIVE_PAIRS:
+                req = 0
+                top_r = -1
+                for rank in action.ranks:
+                    r = int(rank)
+                    req |= 1 << r
+                    if r > top_r:
+                        top_r = r
+                cpairs.setdefault(len(action.ranks) * 2, []).append((abit, req, top_r))
+            elif kind is ComboKind.SMALL_BOMB:
+                if len(action.ranks) == 1:
+                    r = int(action.ranks[0])
+                    small_triples.append((abit, 1 << r, r))
+                else:
+                    joker_bomb_bit = abit
+            elif kind is ComboKind.BIG_BOMB:
+                r = int(action.ranks[0])
+                big_bombs.append((abit, 1 << r, r))
+
+        self.pass_bit = pass_bit
+        self.singles = tuple(singles)
+        self.pairs = tuple(pairs)
+        self.straights_by_size = tuple(
+            (size, tuple(entries)) for size, entries in sorted(straights.items())
+        )
+        self.cpairs_by_size = tuple(
+            (size, tuple(entries)) for size, entries in sorted(cpairs.items())
+        )
+        self.small_triple_bombs = tuple(small_triples)
+        self.joker_bomb_bit = joker_bomb_bit
+        self.joker_bomb_rank = joker_bomb_rank
+        self.big_bombs = tuple(big_bombs)
+
+    def compute(self, hand: frozenset[Card], incumbent: Combo | None) -> int:
+        n_hand = len(hand)
+        if n_hand == 0:
+            return self.pass_bit if incumbent is not None else 0
+
+        counts = [0] * 15
+        max_suit = [-2] * 15
+        m1 = m2 = m3 = m4 = 0
+        card_info = CARD_RANK_SUIT_BIT
+        for card in hand:
+            r, s, rbit = card_info[card]
+            c = counts[r] + 1
+            counts[r] = c
+            if s > max_suit[r]:
+                max_suit[r] = s
+            if c == 1:
+                m1 |= rbit
+            elif c == 2:
+                m2 |= rbit
+            elif c == 3:
+                m3 |= rbit
+            elif c == 4:
+                m4 |= rbit
+
+        if incumbent is None:
+            mask = 0
+            for abit, rbit, _ in self.singles:
+                if m1 & rbit:
+                    mask |= abit
+            if m2:
+                for abit, rbit, _ in self.pairs:
+                    if m2 & rbit:
+                        mask |= abit
+            for size, entries in self.straights_by_size:
+                if size > n_hand:
+                    break
+                for abit, req, _ in entries:
+                    if (m1 & req) == req:
+                        mask |= abit
+            if m2:
+                for size, entries in self.cpairs_by_size:
+                    if size > n_hand:
+                        break
+                    for abit, req, _ in entries:
+                        if (m2 & req) == req:
+                            mask |= abit
+            if m3:
+                for abit, rbit, _ in self.small_triple_bombs:
+                    if m3 & rbit:
+                        mask |= abit
+            if (m1 & _JOKER_BITS) == _JOKER_BITS:
+                mask |= self.joker_bomb_bit
+            if m4:
+                for abit, rbit, _ in self.big_bombs:
+                    if m4 & rbit:
+                        mask |= abit
+            return mask
+
+        mask = self.pass_bit
+        if incumbent.is_bomb:
+            inc_top_rank = incumbent.top_rank
+            if incumbent.tier == 3:
+                if m3:
+                    for abit, rbit, top_r in self.small_triple_bombs:
+                        if (m3 & rbit) and top_r > inc_top_rank:
+                            mask |= abit
+                if (
+                    (m1 & _JOKER_BITS) == _JOKER_BITS
+                    and self.joker_bomb_rank > inc_top_rank
+                ):
+                    mask |= self.joker_bomb_bit
+                if m4:
+                    for abit, rbit, _ in self.big_bombs:
+                        if m4 & rbit:
+                            mask |= abit
+            else:
+                if m4:
+                    for abit, rbit, top_r in self.big_bombs:
+                        if (m4 & rbit) and top_r > inc_top_rank:
+                            mask |= abit
+            return mask
+
+        # Non-bomb incumbent: every held bomb beats it.
+        if m3:
+            for abit, rbit, _ in self.small_triple_bombs:
+                if m3 & rbit:
+                    mask |= abit
+        if (m1 & _JOKER_BITS) == _JOKER_BITS:
+            mask |= self.joker_bomb_bit
+        if m4:
+            for abit, rbit, _ in self.big_bombs:
+                if m4 & rbit:
+                    mask |= abit
+
+        inc_family = incumbent.family
+        inc_size = incumbent.size
+        inc_top_rank, inc_top_suit = incumbent.top_key
+
+        if inc_family == 0:
+            if inc_size == 1:
+                for abit, rbit, r in self.singles:
+                    if (m1 & rbit) and (
+                        r > inc_top_rank
+                        or (r == inc_top_rank and max_suit[r] > inc_top_suit)
+                    ):
+                        mask |= abit
+                for size, entries in self.straights_by_size:
+                    if size > n_hand:
+                        break
+                    for abit, req, _ in entries:
+                        if (m1 & req) == req:
+                            mask |= abit
+            else:
+                for size, entries in self.straights_by_size:
+                    if size > n_hand:
+                        break
+                    if size < inc_size:
+                        continue
+                    if size == inc_size:
+                        for abit, req, top_r in entries:
+                            if (m1 & req) == req and (
+                                top_r > inc_top_rank
+                                or (
+                                    top_r == inc_top_rank
+                                    and max_suit[top_r] > inc_top_suit
+                                )
+                            ):
+                                mask |= abit
+                    else:
+                        for abit, req, _ in entries:
+                            if (m1 & req) == req:
+                                mask |= abit
+        elif m2:
+            if inc_size == 2:
+                for abit, rbit, r in self.pairs:
+                    if (m2 & rbit) and (
+                        r > inc_top_rank
+                        or (r == inc_top_rank and max_suit[r] > inc_top_suit)
+                    ):
+                        mask |= abit
+                for size, entries in self.cpairs_by_size:
+                    if size > n_hand:
+                        break
+                    for abit, req, _ in entries:
+                        if (m2 & req) == req:
+                            mask |= abit
+            else:
+                for size, entries in self.cpairs_by_size:
+                    if size > n_hand:
+                        break
+                    if size < inc_size:
+                        continue
+                    if size == inc_size:
+                        for abit, req, top_r in entries:
+                            if (m2 & req) == req and (
+                                top_r > inc_top_rank
+                                or (
+                                    top_r == inc_top_rank
+                                    and max_suit[top_r] > inc_top_suit
+                                )
+                            ):
+                                mask |= abit
+                    else:
+                        for abit, req, _ in entries:
+                            if (m2 & req) == req:
+                                mask |= abit
+        return mask
+
+
+@cache
+def _mask_plan_for(rules: Rules) -> _MaskPlan:
+    return _MaskPlan(rules)
+
+
 def action_mask(
     hand: Iterable[Card],
     incumbent: Combo | None,
@@ -256,25 +561,15 @@ def action_mask(
     projection and the engine's validation, and a bounded cache collapses that
     duplicate to one computation.
     """
-    return _action_mask_cached(frozenset(hand), incumbent, rules)
+    hand_fs = hand if type(hand) is frozenset else frozenset(hand)
+    return _action_mask_cached(hand_fs, incumbent, rules)
 
 
-@lru_cache(maxsize=4096)
+@lru_cache(maxsize=8192)
 def _action_mask_cached(
     hand: frozenset[Card], incumbent: Combo | None, rules: Rules
 ) -> int:
-    catalog = catalog_for(rules)
-    by_rank = index_hand(hand)
-    mask = 0
-    for index, action in enumerate(catalog):
-        if action.is_pass:
-            if incumbent is not None:
-                mask |= 1 << index
-            continue
-        combo = resolve_indexed(action, by_rank, rules)
-        if combo is not None and beats(combo, incumbent, rules):
-            mask |= 1 << index
-    return mask
+    return _mask_plan_for(rules).compute(hand, incumbent)
 
 
 def legal_ids(mask: int) -> list[int]:

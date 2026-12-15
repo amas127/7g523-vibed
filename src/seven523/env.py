@@ -19,7 +19,14 @@ import gymnasium as gym
 import numpy as np
 
 from .actions import joint_mask_bits, nvec_for, split_action
-from .cards import RANK_INDEX, card_id, make_deck, point_value
+from .cards import (
+    CARD_INDEX,
+    CARD_POINT_TABLE,
+    RANK_INDEX,
+    card_id,
+    make_deck,
+    point_value,
+)
 from .combos import ComboKind
 from .game import Game, GameState, View, seat_outcome
 from .match import Match
@@ -163,15 +170,16 @@ def _write_unseen(view: View, rules: Rules, obs: list[float], offset: int) -> No
     union of the opponents' hands and the order-unknown draw pile, so it never
     says *where* a hidden card is -- only that it has not surfaced (ADR-0002).
     """
-    seen = (
-        set(view.hand)
-        | set(view.revealed)
-        | set(view.played)
-        | set(view.trick_cards)
-    )
-    for card in make_deck():
-        if card not in seen:
-            obs[offset + card_id(card)] = 1.0
+    card_idx = CARD_INDEX
+    obs[offset : offset + _NUM_CARDS] = [1.0] * _NUM_CARDS
+    for card in view.hand:
+        obs[offset + card_idx[card]] = 0.0
+    for card in view.revealed:
+        obs[offset + card_idx[card]] = 0.0
+    for card in view.played:
+        obs[offset + card_idx[card]] = 0.0
+    for card in view.trick_cards:
+        obs[offset + card_idx[card]] = 0.0
 
 
 def _write_last_player(view: View, rules: Rules, obs: list[float], offset: int) -> None:
@@ -271,14 +279,147 @@ def observation_dim(num_players: int) -> int:
     return sum(_segment_width(segment, num_players) for segment in _SEGMENTS)
 
 
+def encode_observation_into(
+    view: View, rules: Rules, out: np.ndarray
+) -> np.ndarray:
+    """Fill a preallocated ``float32`` v5 observation array in place (bit-exact)."""
+    n = rules.num_players
+    hand_size = rules.hand_size
+    total_points = rules.total_points
+    card_idx = CARD_INDEX
+    pts_table = CARD_POINT_TABLE
+
+    out.fill(0.0)
+    point_hold = 0
+    for card in view.hand:
+        out[card_idx[card]] = 1.0
+        point_hold += pts_table[card]
+
+    inc = view.incumbent
+    if inc is not None:
+        top = inc.top_card
+        out[54 + int(top.rank)] = 1.0
+        suit = top.suit
+        if suit is not None:
+            out[69 + int(suit)] = 1.0
+        out[73 + _KIND_INDEX[inc.kind]] = 1.0
+        out[79] = inc.size / hand_size
+
+    out[80] = view.draw_count / _NUM_CARDS
+
+    seat = view.seat
+    scores = view.scores
+    scores_sum = 0
+    for k in range(n):
+        sc = scores[(seat + k) % n]
+        out[81 + k] = sc / total_points
+        scores_sum += sc
+
+    off = 81 + n
+    counts = view.counts
+    for k in range(1, n):
+        out[off + k - 1] = counts[(seat + k) % n] / hand_size
+
+    off += n - 1
+    revealed = view.revealed
+    for k in range(1, n):
+        card = revealed[(seat + k) % n]
+        out[off + int(card.rank)] = 1.0
+        if card.suit is not None:
+            out[off + _RANKS + int(card.suit)] = 1.0
+        off += _RANKS + 4
+
+    trick_points = 0
+    for card in view.trick_cards:
+        trick_points += pts_table[card]
+    out[off] = trick_points / total_points
+    out[off + 1] = (total_points - scores_sum - trick_points) / total_points
+    out[off + 2] = point_hold / total_points
+
+    unseen_off = off + 3
+    out[unseen_off : unseen_off + _NUM_CARDS] = 1.0
+    for card in view.hand:
+        out[unseen_off + card_idx[card]] = 0.0
+    for card in revealed:
+        out[unseen_off + card_idx[card]] = 0.0
+    for card in view.played:
+        out[unseen_off + card_idx[card]] = 0.0
+    for card in view.trick_cards:
+        out[unseen_off + card_idx[card]] = 0.0
+
+    if view.last_player is not None:
+        out[unseen_off + _NUM_CARDS] = (view.last_player + 1) / n
+    return out
+
+
 def encode_observation(view: View, rules: Rules = DEFAULT_RULES) -> list[float]:
     """Encode a :class:`View` into the fixed v5 float vector an agent sees."""
-    obs = [0.0] * observation_dim(rules.num_players)
-    offset = 0
-    for segment in _SEGMENTS:
-        segment.write(view, rules, obs, offset)
-        offset += _segment_width(segment, rules.num_players)
-    assert offset == len(obs)
+    n = rules.num_players
+    hand_size = rules.hand_size
+    total_points = rules.total_points
+    card_idx = CARD_INDEX
+    pts_table = CARD_POINT_TABLE
+
+    obs = [0.0] * (119 + 21 * n)
+    point_hold = 0
+    for card in view.hand:
+        obs[card_idx[card]] = 1.0
+        point_hold += pts_table[card]
+
+    inc = view.incumbent
+    if inc is not None:
+        top = inc.top_card
+        obs[54 + int(top.rank)] = 1.0
+        suit = top.suit
+        if suit is not None:
+            obs[69 + int(suit)] = 1.0
+        obs[73 + _KIND_INDEX[inc.kind]] = 1.0
+        obs[79] = inc.size / hand_size
+
+    obs[80] = view.draw_count / _NUM_CARDS
+
+    seat = view.seat
+    scores = view.scores
+    scores_sum = 0
+    for k in range(n):
+        sc = scores[(seat + k) % n]
+        obs[81 + k] = sc / total_points
+        scores_sum += sc
+
+    off = 81 + n
+    counts = view.counts
+    for k in range(1, n):
+        obs[off + k - 1] = counts[(seat + k) % n] / hand_size
+
+    off += n - 1
+    revealed = view.revealed
+    for k in range(1, n):
+        card = revealed[(seat + k) % n]
+        obs[off + int(card.rank)] = 1.0
+        if card.suit is not None:
+            obs[off + _RANKS + int(card.suit)] = 1.0
+        off += _RANKS + 4
+
+    trick_points = 0
+    for card in view.trick_cards:
+        trick_points += pts_table[card]
+    obs[off] = trick_points / total_points
+    obs[off + 1] = (total_points - scores_sum - trick_points) / total_points
+    obs[off + 2] = point_hold / total_points
+
+    unseen_off = off + 3
+    obs[unseen_off : unseen_off + _NUM_CARDS] = [1.0] * _NUM_CARDS
+    for card in view.hand:
+        obs[unseen_off + card_idx[card]] = 0.0
+    for card in revealed:
+        obs[unseen_off + card_idx[card]] = 0.0
+    for card in view.played:
+        obs[unseen_off + card_idx[card]] = 0.0
+    for card in view.trick_cards:
+        obs[unseen_off + card_idx[card]] = 0.0
+
+    if view.last_player is not None:
+        obs[unseen_off + _NUM_CARDS] = (view.last_player + 1) / n
     return obs
 
 
@@ -546,7 +687,6 @@ class Seven523Env(gym.Env):
         # Template head from the legality mask; preference heads stay open
         # (every value is executable: unavailable suits fall back).  ADR-0004.
         self.action_mask = joint_mask_bits(view.mask, self.nvec)
-        return np.asarray(
-            encode_observation(view, self.rules), dtype=np.float32
-        )
+        out = np.empty(self.obs_dim, dtype=np.float32)
+        return encode_observation_into(view, self.rules, out)
 

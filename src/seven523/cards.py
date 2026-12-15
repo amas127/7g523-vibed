@@ -135,14 +135,27 @@ NUM_CARDS: int = len(CARD_ORDER)
 
 POINT_VALUE: dict[Rank, int] = {Rank.R5: 5, Rank.R10: 10, Rank.RK: 10}
 
+#: Precomputed per-card lookup tables for hot paths (masking, encoding, step).
+CARD_KEY_TABLE: dict[Card, tuple[int, int]] = {
+    card: (int(card.rank), -1 if card.suit is None else int(card.suit))
+    for card in CARD_ORDER
+}
+CARD_POINT_TABLE: dict[Card, int] = {
+    card: POINT_VALUE.get(card.rank, 0) for card in CARD_ORDER
+}
+CARD_RANK_SUIT_BIT: dict[Card, tuple[int, int, int]] = {
+    card: (int(card.rank), -1 if card.suit is None else int(card.suit), 1 << int(card.rank))
+    for card in CARD_ORDER
+}
+
 
 def point_value(card: Card) -> int:
     """Scoring value: 5 → 5, 10 → 10, K → 10, everything else → 0."""
-    return POINT_VALUE.get(card.rank, 0)
+    return CARD_POINT_TABLE[card]
 
 
 def is_point_card(card: Card) -> bool:
-    return card.rank in POINT_VALUE
+    return CARD_POINT_TABLE[card] > 0
 
 
 def card_id(card: Card) -> int:

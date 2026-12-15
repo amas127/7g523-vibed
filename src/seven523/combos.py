@@ -11,7 +11,15 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from enum import Enum
 
-from .cards import JOKER_RANKS, NATURAL_INDEX, Card, Rank, card_key, sorted_cards
+from .cards import (
+    CARD_KEY_TABLE,
+    JOKER_RANKS,
+    NATURAL_INDEX,
+    Card,
+    Rank,
+    card_key,
+    sorted_cards,
+)
 from .rules import DEFAULT_RULES, Rules
 
 
@@ -71,11 +79,14 @@ class Combo:
 
     @property
     def top_card(self) -> Card:
-        return max(self.cards, key=card_key)
+        cards = self.cards
+        if len(cards) == 1:
+            return cards[0]
+        return max(cards, key=CARD_KEY_TABLE.__getitem__)
 
     @property
     def top_key(self) -> tuple[int, int]:
-        return card_key(self.top_card)
+        return CARD_KEY_TABLE[self.top_card]
 
     @property
     def top_rank(self) -> int:

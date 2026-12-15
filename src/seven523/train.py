@@ -28,9 +28,16 @@ import numpy as np
 import torch
 import torch.optim as optim
 
-from .actions import nvec_for
-from .env import Seven523Env, observation_dim, validate_reward_cap
+from .actions import nvec_for, split_action
+from .env import (
+    Seven523Env,
+    encode_observation_into,
+    observation_dim,
+    validate_reward_cap,
+)
 from .eval import evaluate
+from .fastenv import FastCVecEnv, _can_use_fast_c
+from .game import View, seat_outcome
 from .history import (
     EVENT_DIM,
     EVENT_ORDERINGS,
@@ -41,6 +48,7 @@ from .history import (
     HistorySequenceWrapper,
 )
 from .league import LeagueConfig, PfspController, build_league, parse_pool_member
+from .match import Match
 from .metrics import MetricsLogger, TensorboardLogger
 from .networks import (
     Agent,
@@ -50,7 +58,13 @@ from .networks import (
     save_agent,
     warm_start_from,
 )
-from .policies import Policy, WeightedPolicy
+from .policies import (
+    EpisodeMixturePolicy,
+    EpisodePolicy,
+    MixturePolicy,
+    Policy,
+    WeightedPolicy,
+)
 from .ppo import PPOConfig, RolloutBatch, compute_gae, ppo_update
 from .rules import Rules
 
@@ -786,6 +800,237 @@ def make_env(
     return thunk
 
 
+_DEFAULT_MAKE_ENV = make_env
+_DEFAULT_ENV_STEP = Seven523Env.step
+
+#: Lookup table expanding each byte to 8 float32 mask entries.
+_BYTE_MASK_F32 = np.array(
+    [[float((b >> bit) & 1) for bit in range(8)] for b in range(256)],
+    dtype=np.float32,
+)
+
+
+def _fill_mask_row(template_mask: int, n0: int, row: np.ndarray) -> None:
+    """Write ``template_mask`` bits into ``row[:n0]``; preference tail stays 1."""
+    table = _BYTE_MASK_F32
+    full_bytes = n0 >> 3
+    m = template_mask
+    pos = 0
+    for _ in range(full_bytes):
+        row[pos : pos + 8] = table[m & 0xFF]
+        m >>= 8
+        pos += 8
+    rem = n0 & 7
+    if rem:
+        row[pos : pos + rem] = table[m & 0xFF, :rem]
+
+
+class _FastVecEnv:
+    """Vectorized ``Seven523Env`` runner with batched opponent neural inference.
+
+    Preserves ``AutoresetMode.SAME_STEP`` semantics, per-env RNG seeding,
+    ``RecordEpisodeStatistics`` episode summaries, and ``EpisodeMixturePolicy``
+    hooks (PFSP) while eliminating ``SyncVectorEnv`` dispatch overhead and
+    batching all opponent ``NeuralPolicy`` calls across environments.
+    """
+
+    def __init__(
+        self,
+        rules: Rules,
+        learner: int,
+        opponents: list[list[Policy]],
+        seed: int,
+        *,
+        reward_shaping: str = "arcsin",
+        win_jump: float = 1.0,
+        arcsin_mix: float = 0.5,
+        reward_cap: float | None = None,
+    ) -> None:
+        self.rules = rules
+        self.num_envs = len(opponents)
+        self.envs = [
+            Seven523Env(
+                rules=rules,
+                opponents=opponents[idx],
+                seed=seed + idx,
+                learner=learner,
+                reward_shaping=reward_shaping,
+                win_jump=win_jump,
+                arcsin_mix=arcsin_mix,
+                reward_cap=reward_cap,
+            )
+            for idx in range(self.num_envs)
+        ]
+        env0 = self.envs[0]
+        self.single_action_space = env0.action_space
+        self.single_observation_space = env0.observation_space
+        self.obs_dim = env0.obs_dim
+        self.nvec = env0.nvec
+        self._n0 = int(self.nvec[0])
+        self._mask_width = int(sum(self.nvec))
+        self.obs_buf = np.empty((self.num_envs, self.obs_dim), dtype=np.float32)
+        self.mask_buf = np.ones((self.num_envs, self._mask_width), dtype=np.float32)
+        self._ep_returns = np.zeros(self.num_envs, dtype=np.float64)
+        self._ep_lengths = np.zeros(self.num_envs, dtype=np.int64)
+
+    def _start_episode(self, idx: int, *, seed: int | None = None) -> None:
+        env = self.envs[idx]
+        if seed is not None:
+            env._rng.seed(seed)
+        assert env._opponents is not None
+        for opponent in env._opponents:
+            if isinstance(opponent, EpisodePolicy):
+                opponent.start_episode()
+        policies: list[Policy | None] = list(env._opponents)
+        policies[env.learner] = None
+        env._match = Match(env.rules, policies, rng=env._rng)
+        self._ep_returns[idx] = 0.0
+        self._ep_lengths[idx] = 0
+
+    def _advance_batched(self, indices: list[int]) -> None:
+        envs = self.envs
+        pending = [i for i in indices if not envs[i]._match.done]  # type: ignore[union-attr]
+        while pending:
+            next_pending: list[int] = []
+            neural_buckets: dict[NeuralPolicy, list[tuple[int, View]]] = {}
+            for i in pending:
+                match = envs[i]._match
+                assert match is not None
+                seat = match.seat
+                policy = match._policies[seat]
+                if policy is None:
+                    continue
+                view = match.view(seat)
+                resolved: Policy = policy
+                if isinstance(policy, EpisodeMixturePolicy):
+                    assert policy._current is not None
+                    resolved = policy._current
+                elif isinstance(policy, MixturePolicy):
+                    total = sum(w for w, _ in policy.members)
+                    roll = policy.rng.random() * total
+                    acc = 0.0
+                    resolved = policy.members[-1][1]
+                    for w, member in policy.members:
+                        acc += w
+                        if roll <= acc:
+                            resolved = member
+                            break
+                if isinstance(resolved, NeuralPolicy):
+                    neural_buckets.setdefault(resolved, []).append((i, view))
+                else:
+                    aid, suit = match._clamp(view, *split_action(resolved.act(view)))
+                    match._state, result = match.game.step(match._state, aid, suit)
+                    match.steps += 1
+                    match.turns[seat] += 1
+                    if match.on_turn is not None:
+                        match.on_turn(seat, aid, suit, view, result)
+                    if not match.done:
+                        next_pending.append(i)
+            for npol, items in neural_buckets.items():
+                chosen = npol.act_batch([v for _, v in items])
+                for (i, view), (aid, suit) in zip(items, chosen):
+                    match = envs[i]._match
+                    assert match is not None
+                    seat = match.seat
+                    aid, suit = match._clamp(view, aid, suit)
+                    match._state, result = match.game.step(match._state, aid, suit)
+                    match.steps += 1
+                    match.turns[seat] += 1
+                    if match.on_turn is not None:
+                        match.on_turn(seat, aid, suit, view, result)
+                    if not match.done:
+                        next_pending.append(i)
+            pending = next_pending
+
+    def _publish_indices(self, indices: range | list[int]) -> None:
+        envs = self.envs
+        rules = self.rules
+        obs_buf = self.obs_buf
+        mask_buf = self.mask_buf
+        n0 = self._n0
+        for i in indices:
+            env = envs[i]
+            view = env._match.view(env.learner)  # type: ignore[union-attr]
+            encode_observation_into(view, rules, obs_buf[i])
+            _fill_mask_row(view.mask, n0, mask_buf[i])
+
+    def reset(self, *, seed: int | None = None) -> tuple[np.ndarray, dict]:
+        for i in range(self.num_envs):
+            self._start_episode(i, seed=None if seed is None else seed + i)
+        self._advance_batched(list(range(self.num_envs)))
+        self._publish_indices(range(self.num_envs))
+        return self.obs_buf, {}
+
+    def step(
+        self, actions: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, dict]:
+        envs = self.envs
+        n = self.num_envs
+        has_suit = actions.ndim > 1 and actions.shape[1] >= 2
+        befores = [0.0] * n
+        active: list[int] = []
+        for i in range(n):
+            env = envs[i]
+            match = env._match
+            assert match is not None
+            befores[i] = env._potential()
+            aid = int(actions[i, 0]) if actions.ndim > 1 else int(actions[i])
+            suit = int(actions[i, 1]) if has_suit else None
+            match.step(aid, suit)
+            if not match.done:
+                active.append(i)
+        if active:
+            self._advance_batched(active)
+
+        rewards = np.empty(n, dtype=np.float32)
+        terminations = np.zeros(n, dtype=np.bool_)
+        truncations = np.zeros(n, dtype=np.bool_)
+        finished_indices: list[int] = []
+        for i in range(n):
+            env = envs[i]
+            match = env._match
+            assert match is not None
+            after = env._potential()
+            r = env._reward(match.state, befores[i], after)
+            rewards[i] = r
+            self._ep_returns[i] += r
+            self._ep_lengths[i] += 1
+            if match.done:
+                terminations[i] = True
+                finished_indices.append(i)
+
+        infos: dict = {}
+        if finished_indices:
+            ep_r = np.zeros(n, dtype=np.float64)
+            ep_l = np.zeros(n, dtype=np.int64)
+            outcomes = np.zeros(n, dtype=np.int64)
+            jumps = np.zeros(n, dtype=np.float64)
+            for i in finished_indices:
+                env = envs[i]
+                match = env._match
+                assert match is not None
+                ep_r[i] = self._ep_returns[i]
+                ep_l[i] = self._ep_lengths[i]
+                outcome = seat_outcome(match.state.scores, env.learner)
+                outcomes[i] = outcome
+                jumps[i] = env.reward_jump_scale * outcome
+                # SAME_STEP auto-reset: start the next episode immediately so
+                # EpisodeMixturePolicy.finished_id carries the finished member.
+                self._start_episode(i)
+            infos["final_info"] = {
+                "episode": {"r": ep_r, "l": ep_l},
+                "outcome": outcomes,
+                "reward_jump": jumps,
+            }
+            self._advance_batched(finished_indices)
+
+        self._publish_indices(range(n))
+        return self.obs_buf, rewards, terminations, truncations, infos
+
+    def close(self) -> None:
+        pass
+
+
 def _episode_info(infos: dict) -> dict | None:
     """Finished-episode stats from a vector-env info dict.
 
@@ -1036,36 +1281,66 @@ def train(args: argparse.Namespace) -> Path:
             "global_step,episodes,member_id,weight,win_rate,wins,draws,losses\n"
         )
 
-    envs = gym.vector.SyncVectorEnv(
-        [
-            make_env(
-                rules,
-                learner,
-                opponents[idx],
-                args.seed,
-                idx,
-                args.reward_shaping,
-                win_jump=args.win_jump,
-                arcsin_mix=args.arcsin_mix,
-                reward_cap=args.reward_cap,
-                seq_len=args.seq_len,
-                seq_order=args.seq_order,
-                event_len=args.event_len,
-                event_order=args.event_order,
-                event_pass=args.event_pass,
-                event_boundary_blind=args.event_boundary_blind,
-                event_went_out=args.event_wentout,
-                event_blind=args.event_blind,
-                event_noisy=args.event_noisy,
-            )
-            for idx in range(args.num_envs)
-        ],
-        # Match the gym 0.21 reference stack (ADR-0003): a finished sub-env is
-        # reset on the same step.  gymnasium's default NEXT_STEP would swallow
-        # the next action, store it with reward=0/done=0, and chain the row
-        # across episodes (~4% chimera transitions on lvlbase).
-        autoreset_mode=gym.vector.AutoresetMode.SAME_STEP,
+    use_fast_vec = (
+        args.seq_len == 0
+        and args.event_len == 0
+        and make_env is _DEFAULT_MAKE_ENV
+        and Seven523Env.step is _DEFAULT_ENV_STEP
     )
+    envs: FastCVecEnv | _FastVecEnv | gym.vector.SyncVectorEnv
+    if use_fast_vec and _can_use_fast_c(rules, opponents):
+        envs = FastCVecEnv(
+            rules,
+            learner,
+            opponents,
+            args.seed,
+            reward_shaping=args.reward_shaping,
+            win_jump=args.win_jump,
+            arcsin_mix=args.arcsin_mix,
+            reward_cap=args.reward_cap,
+        )
+    elif use_fast_vec:
+        envs = _FastVecEnv(
+            rules,
+            learner,
+            opponents,
+            args.seed,
+            reward_shaping=args.reward_shaping,
+            win_jump=args.win_jump,
+            arcsin_mix=args.arcsin_mix,
+            reward_cap=args.reward_cap,
+        )
+    else:
+        envs = gym.vector.SyncVectorEnv(
+            [
+                make_env(
+                    rules,
+                    learner,
+                    opponents[idx],
+                    args.seed,
+                    idx,
+                    args.reward_shaping,
+                    win_jump=args.win_jump,
+                    arcsin_mix=args.arcsin_mix,
+                    reward_cap=args.reward_cap,
+                    seq_len=args.seq_len,
+                    seq_order=args.seq_order,
+                    event_len=args.event_len,
+                    event_order=args.event_order,
+                    event_pass=args.event_pass,
+                    event_boundary_blind=args.event_boundary_blind,
+                    event_went_out=args.event_wentout,
+                    event_blind=args.event_blind,
+                    event_noisy=args.event_noisy,
+                )
+                for idx in range(args.num_envs)
+            ],
+            # Match the gym 0.21 reference stack (ADR-0003): a finished sub-env is
+            # reset on the same step.  gymnasium's default NEXT_STEP would swallow
+            # the next action, store it with reward=0/done=0, and chain the row
+            # across episodes (~4% chimera transitions on lvlbase).
+            autoreset_mode=gym.vector.AutoresetMode.SAME_STEP,
+        )
     assert isinstance(envs.single_action_space, gym.spaces.MultiDiscrete), (
         "only MultiDiscrete action spaces are supported"
     )
@@ -1202,16 +1477,21 @@ def train(args: argparse.Namespace) -> Path:
                 global_step += args.num_envs
                 obs[step] = next_obs
                 dones[step] = next_done
-                action_masks[step] = torch.as_tensor(
-                    np.asarray(
-                        [
-                            env.get_wrapper_attr("action_mask")
-                            for env in envs.envs
-                        ],
-                        dtype=np.float32,
-                    ),
-                    device=device,
-                )
+                if isinstance(envs, (FastCVecEnv, _FastVecEnv)):
+                    action_masks[step].copy_(
+                        torch.from_numpy(envs.mask_buf), non_blocking=True
+                    )
+                else:
+                    action_masks[step] = torch.as_tensor(
+                        np.asarray(
+                            [
+                                env.get_wrapper_attr("action_mask")
+                                for env in envs.envs
+                            ],
+                            dtype=np.float32,
+                        ),
+                        device=device,
+                    )
 
                 # ALGO LOGIC: action logic
                 seq_tokens: torch.Tensor | None = None

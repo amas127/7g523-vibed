@@ -240,14 +240,16 @@ def ppo_update(
     """Run the clipped update over ``batch``; return this update's loss metrics."""
     minibatch_size = batch.size // config.num_minibatches
     b_inds = np.arange(batch.size)
+    device = batch.obs.device
     clipfracs: list[float] = []
     old_approx_kl = approx_kl = pg_loss = v_loss = entropy_loss = torch.tensor(0.0)
     outcome_accuracy = float("nan")
 
     for _epoch in range(config.update_epochs):
         np.random.shuffle(b_inds)
+        b_inds_t = torch.as_tensor(b_inds, dtype=torch.long, device=device)
         for start in range(0, batch.size, minibatch_size):
-            mb_inds = b_inds[start : start + minibatch_size]
+            mb_inds = b_inds_t[start : start + minibatch_size]
 
             _, newlogprob, entropy, newvalue = agent.get_action_and_value(
                 batch.obs[mb_inds],

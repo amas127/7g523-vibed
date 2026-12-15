@@ -93,18 +93,23 @@ class Match:
         if self._state.done:
             raise RuntimeError("the game is over")
         seat = self._state.current
-        view = self.game.view(self._state, seat)
         if action_id is None:
+            view = self.game.view(self._state, seat)
             policy = self._policies[seat]
             if policy is None:
                 raise RuntimeError(
                     f"seat {seat} has no policy; drive it with step(action_id)"
                 )
             action_id, suit = self._clamp(view, *split_action(policy.act(view)))
+        elif self.on_turn is not None:
+            view = self.game.view(self._state, seat)
+        else:
+            view = None
         self._state, result = self.game.step(self._state, action_id, suit)
         self.steps += 1
         self.turns[seat] += 1
         if self.on_turn is not None:
+            assert view is not None
             self.on_turn(seat, action_id, suit, view, result)
         return result
 

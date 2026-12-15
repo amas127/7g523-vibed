@@ -20,7 +20,7 @@ import torch.nn as nn
 from torch.distributions.categorical import Categorical
 
 from .actions import joint_mask_bits
-from .env import OBS_VERSION, encode_observation
+from .env import OBS_VERSION, encode_observation, encode_observation_into
 from .game import View
 from .history import (
     EVENT_DIM,
@@ -179,21 +179,22 @@ class CategoricalMasked(Categorical):
         validate_args: bool | None = None,
         masks: torch.Tensor | None = None,
     ) -> None:
-        self.masks = masks
+        vargs = False if validate_args is None else validate_args
         if masks is None:
-            super().__init__(probs, logits, validate_args)
+            self.masks = None
+            super().__init__(probs, logits, validate_args=vargs)
         else:
-            masks = masks.to(torch.bool)
-            logits = torch.where(
-                masks, logits, torch.tensor(-1e8, device=logits.device)
-            )
-            super().__init__(probs, logits, validate_args)
+            if masks.dtype is not torch.bool:
+                masks = masks.to(torch.bool)
+            self.masks = masks
+            logits = logits.masked_fill(~masks, -1e8)
+            super().__init__(probs, logits, validate_args=vargs)
 
     def entropy(self) -> torch.Tensor:
         if self.masks is None:
             return super().entropy()
         p_log_p = self.logits * self.probs
-        p_log_p = torch.where(self.masks.to(torch.bool), p_log_p, 0.0)
+        p_log_p = p_log_p.masked_fill(~self.masks, 0.0)
         return -p_log_p.sum(-1)
 
 
@@ -553,6 +554,7 @@ class Agent(nn.Module):
             )
         self.obs_dim = int(obs_dim)
         self.nvec = torch.as_tensor(list(nvec), dtype=torch.long)
+        self._nvec_list: list[int] = [int(v) for v in nvec]
         self.hidden = int(hidden)
         self.activation = activation
         #: Trunk topology: the shared checkpoint keys (``network.*``,
@@ -931,8 +933,9 @@ class Agent(nn.Module):
         """
         hidden = self._actor_hidden(x, seqs, events, event_seats, event_mask)
         logits = self.actor(hidden)
-        split_logits = torch.split(logits, self.nvec.tolist(), dim=1)
-        split_masks = torch.split(action_mask, self.nvec.tolist(), dim=1)
+        nvec_list = self._nvec_list
+        split_logits = torch.split(logits, nvec_list, dim=1)
+        split_masks = torch.split(action_mask, nvec_list, dim=1)
         multi_categoricals = [
             CategoricalMasked(logits=head_logits, masks=head_mask)
             for head_logits, head_mask in zip(split_logits, split_masks)
@@ -1363,41 +1366,127 @@ class NeuralPolicy:
         self.device = torch.device(device)
         self.sample = sample
         self.rng = random.Random(seed)
+        self._nvec = [int(v) for v in self.agent.nvec.tolist()]
+        self._n0 = self._nvec[0]
+        self._n0_mask = (1 << self._n0) - 1
+        self._obs_buf = np.empty(self.agent.obs_dim, dtype=np.float32)
 
-    @torch.no_grad()
+    @torch.inference_mode()
     def act(self, view: View) -> tuple[int, int | None]:
         """Pick ``(template_id, suit | None)``; ``suit`` is ``None`` on the old
         single-head checkpoints so they keep working."""
-        nvec = self.agent.nvec.tolist()
-        # Preference heads (the suit head, ADR-0004) stay open; the shared
-        # layout keeps this identical to what the environment publishes.
-        mask = torch.tensor(
-            [joint_mask_bits(view.mask, nvec)],
-            dtype=torch.bool,
-            device=self.device,
-        )
-        if not bool(mask[:, : nvec[0]].any()):
+        nvec = self._nvec
+        n0 = self._n0
+        if (view.mask & self._n0_mask) == 0:
             raise ValueError("NeuralPolicy was asked to act with no legal action")
         obs, seqs, events, event_seats, event_mask = self._observation_inputs(view)
         logits = self.agent.policy_logits(
             obs, seqs, events, event_seats, event_mask
         )
-        choices: list[int] = []
-        for head_logits, head_mask in zip(
-            torch.split(logits, nvec, dim=1), torch.split(mask, nvec, dim=1)
-        ):
-            if self.sample:
-                choice = CategoricalMasked(
-                    logits=head_logits, masks=head_mask
-                ).sample()
+        head0_mask = torch.tensor(
+            joint_mask_bits(view.mask, (n0,)),
+            dtype=torch.bool,
+            device=self.device,
+        ).unsqueeze(0)
+        head0_logits = logits[:, :n0].masked_fill(~head0_mask, -1e8)
+        if self.sample:
+            c0 = int(torch.multinomial(torch.softmax(head0_logits, dim=1), 1).item())
+            if len(nvec) > 1:
+                head1_logits = logits[:, n0 : n0 + nvec[1]]
+                c1: int | None = int(
+                    torch.multinomial(torch.softmax(head1_logits, dim=1), 1).item()
+                )
             else:
-                choice = torch.where(
-                    head_mask,
-                    head_logits,
-                    torch.tensor(-1e8, device=self.device),
-                ).argmax(dim=1)
-            choices.append(int(choice.item()))
-        return choices[0], (choices[1] if len(choices) > 1 else None)
+                c1 = None
+        else:
+            c0 = int(head0_logits.argmax(dim=1).item())
+            if len(nvec) > 1:
+                c1 = int(logits[:, n0 : n0 + nvec[1]].argmax(dim=1).item())
+            else:
+                c1 = None
+        return c0, c1
+
+    @torch.inference_mode()
+    def act_batch(self, views: Sequence[View]) -> list[tuple[int, int | None]]:
+        """Batched version of :meth:`act` for vectorized self-play / league rollout."""
+        b = len(views)
+        if b == 0:
+            return []
+        if (
+            b == 1
+            or getattr(self.agent, "seq_len", 0) > 0
+            or getattr(self.agent, "event_len", 0) > 0
+        ):
+            return [self.act(v) for v in views]
+        nvec = self._nvec
+        n0 = self._n0
+        n0_mask = self._n0_mask
+        obs_np = np.empty((b, self.agent.obs_dim), dtype=np.float32)
+        mask_np = np.empty((b, n0), dtype=np.bool_)
+        rules = self.rules
+        for i, view in enumerate(views):
+            if (view.mask & n0_mask) == 0:
+                raise ValueError("NeuralPolicy was asked to act with no legal action")
+            encode_observation_into(view, rules, obs_np[i])
+            mask_np[i] = joint_mask_bits(view.mask, (n0,))
+        obs = torch.from_numpy(obs_np).to(self.device)
+        head0_mask = torch.from_numpy(mask_np).to(self.device)
+        logits = self.agent.policy_logits(obs)
+        head0_logits = logits[:, :n0].masked_fill(~head0_mask, -1e8)
+        if self.sample:
+            c0_list = (
+                torch.multinomial(torch.softmax(head0_logits, dim=1), 1)
+                .squeeze(1)
+                .tolist()
+            )
+            if len(nvec) > 1:
+                head1_logits = logits[:, n0 : n0 + nvec[1]]
+                c1_list = (
+                    torch.multinomial(torch.softmax(head1_logits, dim=1), 1)
+                    .squeeze(1)
+                    .tolist()
+                )
+                return list(zip(c0_list, c1_list))
+            return [(c0, None) for c0 in c0_list]
+        c0_list = head0_logits.argmax(dim=1).tolist()
+        if len(nvec) > 1:
+            c1_list = logits[:, n0 : n0 + nvec[1]].argmax(dim=1).tolist()
+            return list(zip(c0_list, c1_list))
+        return [(c0, None) for c0 in c0_list]
+
+    @torch.inference_mode()
+    def act_batch_tensors(
+        self, obs_np: np.ndarray, mask_bool_np: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Fast batched inference directly from pre-encoded numpy arrays.
+
+        Returns ``(tpl_int32, suit_int32)`` on CPU (``suit == -1`` for
+        single-head checkpoints).
+        """
+        nvec = self._nvec
+        n0 = self._n0
+        obs = torch.from_numpy(obs_np).to(self.device)
+        head0_mask = torch.from_numpy(mask_bool_np).to(self.device)
+        logits = self.agent.policy_logits(obs)
+        head0_logits = logits[:, :n0].masked_fill(~head0_mask, -1e8)
+        if self.sample:
+            c0 = torch.multinomial(torch.softmax(head0_logits, dim=1), 1).squeeze(1)
+            if len(nvec) > 1:
+                c1 = torch.multinomial(
+                    torch.softmax(logits[:, n0 : n0 + nvec[1]], dim=1), 1
+                ).squeeze(1)
+            else:
+                c1 = torch.full_like(c0, -1)
+        else:
+            c0 = head0_logits.argmax(dim=1)
+            if len(nvec) > 1:
+                c1 = logits[:, n0 : n0 + nvec[1]].argmax(dim=1)
+            else:
+                c1 = torch.full_like(c0, -1)
+        return (
+            c0.to(dtype=torch.int32, device="cpu").numpy(),
+            c1.to(dtype=torch.int32, device="cpu").numpy(),
+        )
 
     def _observation_inputs(
         self, view: View
@@ -1413,11 +1502,8 @@ class NeuralPolicy:
         Shared by :meth:`act` and :meth:`value_and_outcome` so the readout is
         always evaluated on exactly the tensor layout the policy acts on.
         """
-        obs = torch.as_tensor(
-            encode_observation(view, self.rules),
-            dtype=torch.float32,
-            device=self.device,
-        ).unsqueeze(0)
+        encode_observation_into(view, self.rules, self._obs_buf)
+        obs = torch.from_numpy(self._obs_buf).unsqueeze(0).to(self.device)
         seqs = None
         if getattr(self.agent, "seq_len", 0) > 0:
             length = int(self.agent.seq_len)
