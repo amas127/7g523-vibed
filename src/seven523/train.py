@@ -17,6 +17,7 @@ Typical runs::
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import math
 import random
@@ -52,7 +53,9 @@ from .match import Match
 from .metrics import MetricsLogger, TensorboardLogger
 from .networks import (
     Agent,
+    BeliefAuxHead,
     NeuralPolicy,
+    OracleCritic,
     WarmStartLayoutError,
     history_layout,
     save_agent,
@@ -399,6 +402,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "bres213",
             "bres223",
             "bres233",
+            "actcond",
         ],
         default="shared",
         help=(
@@ -577,13 +581,119 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="keep (default) or drop the went_out flag (ablation)",
     )
     parser.add_argument(
+        "--mask-inert-suit",
+        type=_bool,
+        default=False,
+        nargs="?",
+        const=True,
+        help=(
+            "zero out suit-head logprob and entropy whenever the chosen "
+            "template has <2 held suits (or is a bomb/PASS/joker)"
+        ),
+    )
+    parser.add_argument(
+        "--oracle-critic",
+        type=_bool,
+        default=False,
+        nargs="?",
+        const=True,
+        help=(
+            "training-only asymmetric oracle critic (CTDE): uses hidden "
+            "opponent hand + draw pile as an unbiased lambda=1.0 baseline "
+            "while keeping the actor strictly on legal obs v5"
+        ),
+    )
+    parser.add_argument(
+        "--oracle-hidden",
+        type=int,
+        default=256,
+        help="hidden width of the training-only --oracle-critic MLP",
+    )
+    parser.add_argument(
+        "--vf-hl-gauss",
+        type=_bool,
+        default=False,
+        nargs="?",
+        const=True,
+        help=(
+            "distributional HL-Gauss critic (Farebrother et al., ICML 2024): "
+            "trains value head via cross-entropy over --vf-bins histogram bins"
+        ),
+    )
+    parser.add_argument(
+        "--vf-bins",
+        type=int,
+        default=51,
+        help="number of value bins for --vf-hl-gauss (default 51)",
+    )
+    parser.add_argument(
+        "--rnad-coef",
+        type=float,
+        default=0.0,
+        help=(
+            "R-NaD / Magnetic Mirror Descent reverse-KL regularization weight "
+            "toward an EMA anchor policy (0 = off)"
+        ),
+    )
+    parser.add_argument(
+        "--rnad-tau",
+        type=float,
+        default=0.01,
+        help="EMA smoothing rate per update for the --rnad-coef magnet policy",
+    )
+    parser.add_argument(
+        "--belief-aux-coef",
+        type=float,
+        default=0.0,
+        help=(
+            "training-only belief-state auxiliary loss weight: predicts "
+            "opponent hand (masked to unseen) + hidden points from the trunk"
+        ),
+    )
+    parser.add_argument(
         "--opponent",
-        choices=["random", "self", "mix", "pool"],
+        choices=["random", "self", "mix", "pool", "league"],
         default="random",
         help=(
             "stage 1: scripted random bot; stage 2: frozen self-play snapshot; "
             "mix: frozen self + random pool (see --mix-random-prob); "
-            "pool: N-member league (see --pool-member)"
+            "pool: N-member league (see --pool-member); "
+            "league: dynamic self-play reservoir league from scratch"
+        ),
+    )
+    parser.add_argument(
+        "--league-slots",
+        type=int,
+        default=6,
+        help="with --opponent league: active historical snapshot slots",
+    )
+    parser.add_argument(
+        "--league-snapshot-every",
+        type=int,
+        default=20,
+        help="with --opponent league: updates between saving a reservoir snapshot",
+    )
+    parser.add_argument(
+        "--league-latest-frac",
+        type=float,
+        default=0.5,
+        help="with --opponent league: episode probability of facing latest self",
+    )
+    parser.add_argument(
+        "--league-random-frac",
+        type=float,
+        default=0.05,
+        help="with --opponent league: episode probability of facing RandomBot",
+    )
+    parser.add_argument(
+        "--league-pfsp",
+        type=_bool,
+        default=False,
+        nargs="?",
+        const=True,
+        help=(
+            "with --opponent league: dynamically reweight historical slots via "
+            "PFSP (1 - wr)^2 and evict weak slots once learner win rate > 0.70"
         ),
     )
     parser.add_argument(
@@ -1179,6 +1289,8 @@ def train(args: argparse.Namespace) -> Path:
         vf_nll=args.vf_nll,
         vf_sample=args.vf_sample,
         vf_outcome=args.vf_outcome,
+        vf_hl_gauss=args.vf_hl_gauss,
+        vf_bins=args.vf_bins,
         seq_len=args.seq_len,
         seq_emb=args.seq_emb,
         seq_hidden=args.seq_hidden,
@@ -1233,13 +1345,26 @@ def train(args: argparse.Namespace) -> Path:
                 f"{args.load_checkpoint} (arch {warm.arch}->{args.arch}, "
                 f"nvec {warm.nvec} -> {nvec.tolist()})"
             )
+    belief_head: BeliefAuxHead | None = None
+    if getattr(args, "belief_aux_coef", 0.0) > 0.0:
+        belief_head = BeliefAuxHead(args.hidden_size).to(device)
     optimizer_cls = optim.AdamW if args.optimizer == "adamw" else optim.Adam
+    opt_params = (
+        list(agent.parameters()) + list(belief_head.parameters())
+        if belief_head is not None
+        else agent.parameters()
+    )
     optimizer = optimizer_cls(
-        agent.parameters(),
+        opt_params,
         lr=args.learning_rate,
         eps=1e-5,
         weight_decay=args.weight_decay,
     )
+    reg_agent: Agent | None = None
+    if getattr(args, "rnad_coef", 0.0) > 0.0:
+        reg_agent = copy.deepcopy(agent).to(device).eval()
+        for param in reg_agent.parameters():
+            param.requires_grad_(False)
     config = PPOConfig.from_args(args)
 
     league = build_league(
@@ -1253,15 +1378,28 @@ def train(args: argparse.Namespace) -> Path:
             pool_episode=args.pool_episode,
             self_play_sample=args.self_play_sample,
             pool_sample=args.pool_sample,
+            league_slots=args.league_slots,
+            league_latest_frac=args.league_latest_frac,
+            league_random_frac=args.league_random_frac,
         ),
         rules=rules,
         agent=agent,
         device=device,
     )
     frozen = league.frozen
+    history_slots = league.history_slots
     opponents = league.opponents
     member_ids = league.member_ids
     episode_mixtures = league.episode_mixtures
+    league_reservoir: list[dict[str, torch.Tensor]] = []
+    league_rng = random.Random(args.seed + 7919)
+    league_next_slot = 0
+    league_slot_stats: dict[str, list[float]] = {
+        f"hist_{i}": [0.0, 0.0] for i in range(len(history_slots))
+    }
+    use_league_pfsp = bool(getattr(args, "league_pfsp", False)) and bool(
+        history_slots
+    )
 
     # PFSP (direction C): cumulative per-member win/draw/loss record from the
     # learner's seat; every --pfsp-every finished episodes the pool weights are
@@ -1413,6 +1551,37 @@ def train(args: argparse.Namespace) -> Path:
             )
         jump_scale = scale
 
+    oracle_critic: OracleCritic | None = None
+    oracle_optimizer: torch.optim.Optimizer | None = None
+    oracle_obs: torch.Tensor | None = None
+    oracle_values: torch.Tensor | None = None
+    need_oracle_obs = getattr(args, "oracle_critic", False) or (
+        belief_head is not None
+    )
+    if need_oracle_obs:
+        if not isinstance(envs, FastCVecEnv):
+            raise SystemExit(
+                "--oracle-critic / --belief-aux-coef require the 2-player C99 "
+                "FastCVecEnv backend"
+            )
+        oracle_obs = torch.zeros(
+            (args.num_steps, args.num_envs, envs.oracle_dim), device=device
+        )
+    if getattr(args, "oracle_critic", False):
+        assert isinstance(envs, FastCVecEnv)
+        oracle_critic = OracleCritic(
+            obs_dim, oracle_dim=envs.oracle_dim, hidden=args.oracle_hidden
+        ).to(device)
+        oracle_optimizer = optimizer_cls(
+            oracle_critic.parameters(),
+            lr=args.learning_rate,
+            eps=1e-5,
+            weight_decay=args.weight_decay,
+        )
+        oracle_values = torch.zeros(
+            (args.num_steps, args.num_envs), device=device
+        )
+
     num_updates = args.total_timesteps // args.batch_size
     if num_updates < 1:
         raise ValueError(
@@ -1446,14 +1615,91 @@ def train(args: argparse.Namespace) -> Path:
                 )
                 frozen.agent.load_state_dict(agent.state_dict())
 
+            if (
+                history_slots
+                and args.league_snapshot_every
+                and update % args.league_snapshot_every == 0
+            ):
+                cpu_sd = {
+                    k: v.detach().cpu().clone()
+                    for k, v in agent.state_dict().items()
+                }
+                league_reservoir.append(cpu_sd)
+                if league_next_slot < len(history_slots):
+                    target_slot = history_slots[league_next_slot]
+                    target_slot.agent.load_state_dict(cpu_sd)
+                    league_slot_stats[f"hist_{league_next_slot}"] = [0.0, 0.0]
+                    league_next_slot += 1
+                elif use_league_pfsp:
+                    # Evict the easiest (highest learner winrate) historical slot
+                    # or a random slot if none has enough samples yet, replacing
+                    # it with a tough recent snapshot (top 35% of reservoir).
+                    evict_idx = -1
+                    best_wr = 0.70
+                    for s_i in range(len(history_slots)):
+                        w_sum, g_cnt = league_slot_stats[f"hist_{s_i}"]
+                        if g_cnt >= 100.0:
+                            wr = w_sum / g_cnt
+                            if wr > best_wr:
+                                best_wr = wr
+                                evict_idx = s_i
+                    if evict_idx < 0:
+                        evict_idx = league_rng.randrange(len(history_slots))
+                    lo = int(len(league_reservoir) * 0.65)
+                    pick_sd = league_reservoir[
+                        league_rng.randrange(lo, len(league_reservoir))
+                    ]
+                    history_slots[evict_idx].agent.load_state_dict(pick_sd)
+                    league_slot_stats[f"hist_{evict_idx}"] = [0.0, 0.0]
+                else:
+                    # Rotate one slot with a mix of recent and older snapshots.
+                    slot_idx = league_rng.randrange(len(history_slots))
+                    if len(league_reservoir) > 2 and league_rng.random() < 0.5:
+                        lo = len(league_reservoir) // 2
+                        pick_sd = league_reservoir[
+                            league_rng.randrange(lo, len(league_reservoir))
+                        ]
+                    else:
+                        pick_sd = league_rng.choice(league_reservoir)
+                    history_slots[slot_idx].agent.load_state_dict(pick_sd)
+
+                if use_league_pfsp:
+                    # Reweight historical slots via PFSP (1 - wr)^2 while keeping
+                    # latest and random fractions fixed.
+                    latest_w = float(args.league_latest_frac)
+                    rand_w = float(args.league_random_frac)
+                    hist_total = max(0.0, 1.0 - latest_w - rand_w)
+                    raw_scores = []
+                    for s_i in range(len(history_slots)):
+                        w_sum, g_cnt = league_slot_stats[f"hist_{s_i}"]
+                        wr = (w_sum + 5.0) / (g_cnt + 10.0)
+                        raw_scores.append((1.0 - wr) ** 2 + 0.05)
+                    score_sum = sum(raw_scores) or 1.0
+                    new_weights = [latest_w] + [
+                        hist_total * (sc / score_sum) for sc in raw_scores
+                    ]
+                    if rand_w > 0.0:
+                        new_weights.append(rand_w)
+                    for env_mixtures in episode_mixtures:
+                        for pol in env_mixtures:
+                            if isinstance(pol, WeightedPolicy):
+                                pol.set_weights(new_weights)
+                    for s_i in range(len(history_slots)):
+                        st = league_slot_stats[f"hist_{s_i}"]
+                        st[0] *= 0.85
+                        st[1] *= 0.85
+
             if args.anneal_lr:
-                optimizer.param_groups[0]["lr"] = annealed_lr(
+                lr_now = annealed_lr(
                     args.lr_schedule,
                     update,
                     num_updates,
                     args.learning_rate,
                     args.lr_floor,
                 )
+                optimizer.param_groups[0]["lr"] = lr_now
+                if oracle_optimizer is not None:
+                    oracle_optimizer.param_groups[0]["lr"] = lr_now
 
             if args.vf_outcome:
                 jump_rewards = torch.zeros(
@@ -1548,6 +1794,11 @@ def train(args: argparse.Namespace) -> Path:
                     assert event_seats is not None and event_masks is not None
                     event_seats[step] = seat_tensors
                     event_masks[step] = mask_tensors
+                if oracle_obs is not None:
+                    assert isinstance(envs, FastCVecEnv)
+                    oracle_obs[step].copy_(
+                        torch.from_numpy(envs.publish_oracle()), non_blocking=True
+                    )
                 with torch.no_grad():
                     action, logprob, _, value = agent.get_action_and_value(
                         next_obs,
@@ -1556,7 +1807,12 @@ def train(args: argparse.Namespace) -> Path:
                         events=event_tensors,
                         event_seats=seat_tensors,
                         event_mask=mask_tensors,
+                        mask_inert_suit=config.mask_inert_suit,
                     )
+                    if oracle_critic is not None and oracle_values is not None and oracle_obs is not None:
+                        oracle_values[step] = oracle_critic(
+                            next_obs, oracle_obs[step]
+                        ).flatten()
                     if args.vf_outcome:
                         # The critic head is the jump-free value; the outcome
                         # head supplies the jump baseline for the advantages.
@@ -1630,6 +1886,20 @@ def train(args: argparse.Namespace) -> Path:
                             )
                             outcome_mask[start : step + 1, idx] = True
                             segment_start[idx] = step + 1
+                        if use_league_pfsp:
+                            outcome_l = _final_outcome(infos, int(idx))
+                            if outcome_l is not None:
+                                win_credit = (
+                                    1.0
+                                    if outcome_l > 0
+                                    else (0.5 if outcome_l == 0 else 0.0)
+                                )
+                                for pol in episode_mixtures[int(idx)]:
+                                    if isinstance(pol, WeightedPolicy):
+                                        mid = pol.finished_id
+                                        if mid in league_slot_stats:
+                                            league_slot_stats[mid][0] += win_credit
+                                            league_slot_stats[mid][1] += 1.0
                         if pfsp is not None:
                             # The env publishes the terminal win/tie/loss; the
                             # reward sign is only a fallback for exotic wrappers.
@@ -1736,6 +2006,7 @@ def train(args: argparse.Namespace) -> Path:
                     dtype=torch.bool,
                     device=device,
                 )
+            oracle_returns: torch.Tensor | None = None
             with torch.no_grad():
                 if args.vf_outcome:
                     assert jump_rewards is not None and values_jump is not None
@@ -1791,6 +2062,24 @@ def train(args: argparse.Namespace) -> Path:
                         gae_lambda=args.gae_lambda,
                         use_gae=args.gae,
                     )
+                if oracle_critic is not None and oracle_values is not None:
+                    assert isinstance(envs, FastCVecEnv)
+                    next_oracle = torch.from_numpy(envs.publish_oracle()).to(device)
+                    next_oracle_val = oracle_critic(
+                        next_obs, next_oracle
+                    ).reshape(1, -1)
+                    # Unbiased asymmetric baseline: lambda=1.0 MC return minus
+                    # state-only oracle baseline V(s_full).
+                    advantages, oracle_returns = compute_gae(
+                        rewards,
+                        oracle_values,
+                        dones,
+                        next_oracle_val,
+                        next_done,
+                        gamma=args.gamma,
+                        gae_lambda=1.0,
+                        use_gae=True,
+                    )
 
             batch = RolloutBatch.flatten(
                 obs,
@@ -1806,8 +2095,35 @@ def train(args: argparse.Namespace) -> Path:
                 event_masks,
                 outcome_targets,
                 outcome_mask,
+                oracle_obs,
+                oracle_values,
+                oracle_returns,
             )
-            losses = ppo_update(agent, optimizer, batch, config)
+            if (
+                oracle_critic is not None
+                or reg_agent is not None
+                or belief_head is not None
+            ):
+                losses = ppo_update(
+                    agent,
+                    optimizer,
+                    batch,
+                    config,
+                    oracle_critic=oracle_critic,
+                    oracle_optimizer=oracle_optimizer,
+                    reg_agent=reg_agent,
+                    belief_head=belief_head,
+                )
+            else:
+                losses = ppo_update(agent, optimizer, batch, config)
+
+            if reg_agent is not None:
+                tau = float(args.rnad_tau)
+                with torch.no_grad():
+                    for p_reg, p_live in zip(
+                        reg_agent.parameters(), agent.parameters()
+                    ):
+                        p_reg.lerp_(p_live, tau)
 
             sps = int(global_step / (time.time() - start_time))
             metrics: dict[str, float | None] = {
@@ -1886,6 +2202,12 @@ def train(args: argparse.Namespace) -> Path:
             agent,
             extra={"global_step": global_step, "args": vars(args)},
         )
+        if reg_agent is not None:
+            save_agent(
+                run_dir / "agent_ema.pt",
+                reg_agent,
+                extra={"global_step": global_step, "args": vars(args)},
+            )
     finally:
         envs.close()
         tensorboard.close()

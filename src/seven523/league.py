@@ -65,6 +65,10 @@ class LeagueConfig:
     #: actions instead of acting greedily.  Default true is the operator
     #: decision of ADR-0017; ``self``/``mix`` keep ``self_play_sample``.
     pool_sample: bool = True
+    #: Dynamic self-play reservoir league (``--opponent league``).
+    league_slots: int = 6
+    league_latest_frac: float = 0.5
+    league_random_frac: float = 0.05
 
 
 @dataclass(slots=True)
@@ -75,6 +79,11 @@ class League:
     episode_mixtures: list[list[EpisodeMixturePolicy]]
     member_ids: list[str]
     frozen: NeuralPolicy | None
+    history_slots: list[NeuralPolicy] = None  # type: ignore[assignment]
+
+    def __post_init__(self) -> None:
+        if self.history_slots is None:
+            self.history_slots = []
 
 
 def parse_pool_member(raw: str) -> tuple[float, str]:
@@ -146,13 +155,14 @@ def build_league(
     """
     seed = config.seed if seed_rng is None else seed_rng.randrange(1 << 32)
     frozen: NeuralPolicy | None = None
+    history_slots: list[NeuralPolicy] = []
     member_ids: list[str] = []
     episode_mixtures: list[list[EpisodeMixturePolicy]] = [
         [] for _ in range(config.num_envs)
     ]
     opponents: list[list[Policy]]
 
-    if config.opponent in {"self", "mix", "pool"}:
+    if config.opponent in {"self", "mix", "pool", "league"}:
         # Snapshot the learner *with its full second-input config* (seq/event):
         # an explicitly rebuilt MLP loses the encoders and the strict
         # ``load_state_dict`` refresh below would raise.  ``deepcopy`` also
@@ -163,7 +173,7 @@ def build_league(
             device=device,
             sample=(
                 config.pool_sample
-                if config.opponent == "pool"
+                if config.opponent in {"pool", "league"}
                 else config.self_play_sample
             ),
             seed=seed,
@@ -173,7 +183,46 @@ def build_league(
             f"{history_layout(frozen.agent)!r} vs {history_layout(agent)!r}"
         )
         frozen.agent.load_state_dict(agent.state_dict())
-        if config.opponent == "mix":
+        if config.opponent == "league":
+            n_slots = max(1, int(config.league_slots))
+            latest_w = float(config.league_latest_frac)
+            rand_w = float(config.league_random_frac)
+            hist_total = max(0.0, 1.0 - latest_w - rand_w)
+            slot_w = hist_total / n_slots
+            league_members: list[tuple[float, Policy, str]] = [
+                (latest_w, frozen, "latest")
+            ]
+            member_ids = ["latest"]
+            for s_idx in range(n_slots):
+                slot_pol = NeuralPolicy(
+                    copy.deepcopy(agent),
+                    rules,
+                    device=device,
+                    sample=config.pool_sample,
+                    seed=seed + 100 + s_idx,
+                )
+                slot_pol.agent.load_state_dict(agent.state_dict())
+                history_slots.append(slot_pol)
+                slot_id = f"hist_{s_idx}"
+                league_members.append((slot_w, slot_pol, slot_id))
+                member_ids.append(slot_id)
+            if rand_w > 0.0:
+                scripted = make_scripted_policies("random", rules, seed=seed)[0]
+                league_members.append((rand_w, scripted, "random"))
+                member_ids.append("random")
+            # Always episode-scoped so each episode faces one coherent opponent.
+            league_cfg = LeagueConfig(
+                opponent="league",
+                num_envs=config.num_envs,
+                num_players=config.num_players,
+                seed=config.seed,
+                pool_episode=True,
+                pool_sample=config.pool_sample,
+            )
+            opponents = _mixture_opponents(
+                league_cfg, rules, league_members, episode_mixtures, seed
+            )
+        elif config.opponent == "mix":
             scripted = make_scripted_policies("random", rules, seed=seed)[0]
             mix_members: list[tuple[float, Policy, str]] = [
                 (1.0 - config.mix_random_prob, frozen, "self"),
@@ -221,6 +270,7 @@ def build_league(
         episode_mixtures=episode_mixtures,
         member_ids=member_ids,
         frozen=frozen,
+        history_slots=history_slots,
     )
 
 

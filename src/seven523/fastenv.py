@@ -152,6 +152,9 @@ def _load_c_lib() -> ctypes.CDLL | None:
     lib.vec_publish_learner.argtypes = [c_vp, c_f32_p, c_f32_p]
     lib.vec_publish_learner.restype = None
 
+    lib.vec_publish_oracle.argtypes = [c_vp, c_f32_p]
+    lib.vec_publish_oracle.restype = None
+
     lib.vec_get_state_summary.argtypes = [
         c_vp, ctypes.c_int, c_i32_p, c_i32_p, c_i32_p, c_i32_p, c_i32_p
     ]
@@ -321,6 +324,8 @@ class FastCVecEnv:
         n = self.num_envs
         self.obs_buf = np.empty((n, self.obs_dim), dtype=np.float32)
         self.mask_buf = np.ones((n, self._mask_width), dtype=np.float32)
+        self.oracle_dim = 110
+        self.oracle_buf = np.empty((n, self.oracle_dim), dtype=np.float32)
         self._rewards = np.empty(n, dtype=np.float32)
         self._dones_u8 = np.zeros(n, dtype=np.uint8)
         self._truncs = np.zeros(n, dtype=np.bool_)
@@ -340,6 +345,7 @@ class FastCVecEnv:
         # Cached ctypes pointers
         self._p_obs = self.obs_buf.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
         self._p_mask = self.mask_buf.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+        self._p_oracle = self.oracle_buf.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
         self._p_rew = self._rewards.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
         self._p_dones = self._dones_u8.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8))
         self._p_ep_r = self._ep_r.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
@@ -482,6 +488,11 @@ class FastCVecEnv:
             self._truncs,
             infos,
         )
+
+    def publish_oracle(self) -> np.ndarray:
+        """Fill and return the ``(num_envs, 110)`` privileged critic state."""
+        self._lib.vec_publish_oracle(self._ptr, self._p_oracle)
+        return self.oracle_buf
 
     def close(self) -> None:
         if getattr(self, "_ptr", None):

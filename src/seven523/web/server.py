@@ -101,6 +101,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_file(STATIC / "app.js")
             elif route == "/api/config":
                 self.send_json(self.table.config_document())
+            elif route == "/api/checkpoints":
+                self.send_json({"checkpoints": self.table.local_checkpoints()})
             elif route == "/api/state":
                 self.send_json(self.table.snapshot())
             else:

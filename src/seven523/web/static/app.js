@@ -10,19 +10,33 @@ const SUIT_BY_LABEL = { "♦": 0, "♣": 1, "♥": 2, "♠": 3 };
 
 const S = {
   cfg: null,
+  checkpoints: [],
   snap: null,
   screen: "home",
   setup: {
-    opponent: "random", seat: 0, seed: "", games: 10, usePrior: true, search: null,
-    estimate: false, twinPairs: 30, twinSeed: "",
+    opponent: "random",
+    customSpec: "",
+    customLabel: "",
+    customInput: "",
+    seat: 0,
+    seed: "",
+    games: 10,
+    usePrior: true,
+    search: null,
+    estimate: false,
+    twinPairs: 30,
+    twinSeed: "",
   },
   lastStart: null,
   pendingSuit: null, // { actionId }
   selected: [], // card labels tapped in hand
   hoverAction: null,
+  actionFilter: "all", // all | single | pair | seq | bomb
+  handSort: "natural", // natural | power
   busy: false,
   showLogA: false,
   counterOpen: false,
+  showRules: false,
 };
 
 /* -- helpers ---------------------------------------------------------------- */
@@ -55,12 +69,13 @@ async function api(path, body) {
 }
 
 let toastTimer = null;
-function toast(message) {
+function toast(message, ok) {
   const el = $("#toast");
   el.textContent = message;
+  el.classList.toggle("ok", Boolean(ok));
   el.hidden = false;
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => { el.hidden = true; }, 3600);
+  toastTimer = setTimeout(() => { el.hidden = true; }, 3400);
 }
 
 function round2(value) { return Math.round(Number(value)); }
@@ -128,23 +143,62 @@ function resultZh(result) {
   return result === "win" ? "胜" : result === "loss" ? "负" : "平";
 }
 
+function bestLocalChampion() {
+  if (!S.cfg || !S.cfg.torch) return null;
+  const list = S.checkpoints || [];
+  const preferred = list.find((c) => /F1_actcond/i.test(c.id))
+    || list.find((c) => /D_res_h512/i.test(c.id))
+    || list.find((c) => c.group === "innov_exp" || c.group === "scale_exp")
+    || list[0];
+  return preferred || null;
+}
+
+function bestManifestOpponent() {
+  const opps = (S.cfg && S.cfg.opponents) || [];
+  const torch = Boolean(S.cfg && S.cfg.torch);
+  const playable = opps.filter((o) => o.anchor || torch);
+  if (!playable.length) return null;
+  return playable.reduce((best, cur) => (Number(cur.mu || 0) > Number(best.mu || 0) ? cur : best), playable[0]);
+}
+
+function sortHandCards(cards) {
+  const list = (cards || []).slice();
+  if (S.handSort === "power") {
+    list.sort((a, b) => {
+      if (a.order !== b.order) return a.order - b.order;
+      const sa = a.suit == null ? -1 : SUIT_BY_LABEL[a.suit];
+      const sb = b.suit == null ? -1 : SUIT_BY_LABEL[b.suit];
+      return sa - sb;
+    });
+  }
+  return list;
+}
+
 /* -- card primitives -------------------------------------------------------- */
 
 function cardHTML(card, opts) {
   opts = opts || {};
   const cls = ["card"];
   if (card.red) cls.push("red");
-  if (card.joker) cls.push("joker");
+  if (card.joker) {
+    cls.push("joker");
+    if (card.rank === "大王") cls.push("big-joker");
+  }
+  if (card.rank === "7") cls.push("power7");
   if (opts.size) cls.push(opts.size);
   if (opts.highlight) cls.push("hl");
   if (opts.selected) cls.push("sel");
-  const suit = card.suit == null ? "★" : card.suit;
+  const suit = card.suit == null ? (card.rank === "大王" ? "♛" : "★") : card.suit;
+  const showMirrored = !opts.size;
   return (
-    `<div class="${cls.join(" ")}" data-label="${esc(card.label)}" data-card="${esc(card.label)}" title="${esc(card.label)}">` +
+    `<div class="${cls.join(" ")}" data-label="${esc(card.label)}" data-card="${esc(card.label)}" title="${esc(card.label)}${card.points ? `（${card.points}分）` : ""}">` +
     `<span class="card-corner"><span class="card-rank">${esc(card.rank)}</span>` +
     `<span class="card-suit">${suit}</span></span>` +
     `<span class="card-center">${suit}</span>` +
-    (card.points ? `<span class="card-points">${card.points}</span>` : "") +
+    (showMirrored
+      ? `<span class="card-corner-br" aria-hidden="true"><span class="card-rank">${esc(card.rank)}</span><span class="card-suit">${suit}</span></span>`
+      : "") +
+    (card.points ? `<span class="card-points">+${card.points}</span>` : "") +
     `</div>`
   );
 }
@@ -154,14 +208,15 @@ function cardsRow(cards, size) {
 }
 
 function handHTML(cards, highlight, extraClass) {
+  const ordered = sortHandCards(cards);
   const hl = new Set(highlight || []);
   const sel = new Set(S.selected || []);
   return (
     `<div class="hand ${extraClass || ""}">` +
-    cards
+    ordered
       .map((card) =>
         cardHTML(card, {
-          highlight: hl.has(card.label) || sel.has(card.label),
+          highlight: hl.has(card.label) && !sel.has(card.label),
           selected: sel.has(card.label),
         })
       )
@@ -189,7 +244,6 @@ function lastPlayOf(snap, seat) {
 }
 
 function starterSeat(snap) {
-  // 亮牌定先：the seat holding the smallest revealed card (card_key order).
   const revealed = snap.revealed || [];
   if (!revealed.length) return null;
   const key = (entry) => {
@@ -201,12 +255,7 @@ function starterSeat(snap) {
 }
 
 function firstTrickOver(snap) {
-  // The reveal is only the opening ceremony: hide it the moment trick 1 ends,
-  // including while its winner is still deciding what to lead next.
   if (typeof snap.tricks_completed === "number") return snap.tricks_completed >= 1;
-  // Compatibility with a server process started before tricks_completed existed
-  // (static files hot-reload, the Python process does not).  The trick event is
-  // the public marker; a second 开墩 also implies trick 1 is over.
   if ((snap.log || []).some((entry) => entry.type === "trick")) return true;
   return (snap.plays || []).filter((play) => play.opens_trick).length >= 2;
 }
@@ -223,7 +272,7 @@ function revealSlot(snap, seat) {
   const caption = first ? "亮牌 · 先手" : "亮牌";
   return (
     `<div class="reveal-slot ${isPlayed ? "played" : ""} ${first ? "first" : ""}" title="开局亮牌（最小牌）：${esc(entry.card.label)}">` +
-    cardHTML(entry.card) +
+    cardHTML(entry.card, { size: "small" }) +
     `<span class="reveal-cap">${caption}${isPlayed ? " · 已出" : ""}</span>` +
     `</div>`
   );
@@ -231,14 +280,23 @@ function revealSlot(snap, seat) {
 
 /* -- shared game pieces ----------------------------------------------------- */
 
-function scoreChips(snap) {
-  return (snap.scores || [])
-    .map(
-      (score, seat) =>
-        `<span class="badge score-chip ${seat === snap.human_seat ? "gold" : ""}">` +
-        `${esc(snap.names[seat] || "座位" + seat)} <b>${score}</b></span>`
-    )
-    .join("");
+function raceMeter(snap) {
+  const scores = snap.scores || [0, 0];
+  const me = Number(scores[snap.human_seat] || 0);
+  const opp = Number(scores[1 - snap.human_seat] || 0);
+  const mePct = Math.min(100, Math.max(0, me));
+  const oppPct = Math.min(100, Math.max(0, opp));
+  return (
+    `<div class="race-meter" title="双方得分（总分 100，过 50 分获胜）">` +
+    `<span class="rm-side rm-me">你 <b>${me}</b></span>` +
+    `<div class="rm-track">` +
+    `<span class="rm-fill-me" style="width:${mePct}%"></span>` +
+    `<span class="rm-fill-opp" style="width:${oppPct}%"></span>` +
+    `<span class="rm-mid" title="50 分胜负线"></span>` +
+    `</div>` +
+    `<span class="rm-side rm-opp"><b>${opp}</b> 对手</span>` +
+    `</div>`
+  );
 }
 
 function modeBar(snap) {
@@ -251,18 +309,24 @@ function modeBar(snap) {
         ? `定级 ${snap.game_index}/${snap.games_total}`
         : "自由对战";
   const opp = snap.opponent;
+  const oppBadge = opp
+    ? opp.custom
+      ? `<span class="badge green">模型 ${esc(opp.id)}</span>`
+      : `<span class="badge">对手 ${esc(opp.id)} · μ${round2(opp.mu)}</span>`
+    : "";
   return (
     `<div class="modebar">` +
     `<span class="badge gold">${modeLabel}</span>` +
-    (opp ? `<span class="badge">对手 ${esc(opp.id)} · μ${round2(opp.mu)}</span>` : "") +
+    oppBadge +
     (twin && current
       ? `<span class="badge ${current.arm === "search" ? "red" : ""}">当前臂 ${esc(armLabel(twin, current.arm))}</span>`
       : "") +
     (snap.search ? `<span class="badge">搜索 ${esc(searchLabel(snap.search))}</span>` : "") +
     `<span class="badge">种子 ${snap.seed == null ? "—" : snap.seed}</span>` +
     `<span class="spacer"></span>` +
-    scoreChips(snap) +
-    `<button class="btn ghost" data-nav="quit">结束本局</button>` +
+    raceMeter(snap) +
+    `<button class="btn sm ghost" data-nav="toggle-rules" title="规则与快捷键 (?)">? 规则</button>` +
+    `<button class="btn sm danger" data-nav="quit">结束本局</button>` +
     `</div>`
   );
 }
@@ -271,12 +335,13 @@ function seatBox(snap, seat) {
   const count = (snap.hand_counts || [])[seat] || 0;
   const last = lastPlayOf(snap, seat);
   const backs = Array.from({ length: Math.min(count, 7) }, () => `<div class="card back"></div>`).join("");
+  const isTurn = snap.current === seat && snap.phase === "human";
   return (
-    `<div class="seat-box">` +
+    `<div class="seat-box ${isTurn ? "active-turn" : ""}">` +
     `<div class="seat-score"><b>${snap.scores[seat]}</b><small>分</small></div>` +
     `<div>` +
     `<div class="who">${esc(snap.names[seat] || "座位" + seat)}${seat === snap.human_seat ? "（你）" : ""}</div>` +
-    `<div class="meta">手牌 ${count}` +
+    `<div class="meta">剩余手牌 ${count} 张` +
     (last ? ` · 上一手 ${esc(last.label)}` : "") +
     `</div>` +
     `</div>` +
@@ -287,10 +352,50 @@ function seatBox(snap, seat) {
 }
 
 function drawPile(snap) {
+  if (!snap.draw_count) {
+    return (
+      `<div class="draw-pile empty" title="底牌已空：率先出完手牌触发撬底！">` +
+      `<span class="dig-label">撬底时刻</span>` +
+      `<small>底牌已空</small>` +
+      `</div>`
+    );
+  }
+  const layers = Math.min(3, snap.draw_count);
+  const stack = Array.from({ length: layers }, () => `<div class="card back"></div>`).join("");
   return (
-    `<div class="draw-pile">` +
-    `<div class="card back"></div><div class="card back"></div><div class="card back"></div>` +
+    `<div class="draw-pile" title="剩余底牌 ${snap.draw_count} 张">` +
+    stack +
     `<div class="count">底牌 ${snap.draw_count}</div>` +
+    `</div>`
+  );
+}
+
+function lastEventBanner(snap) {
+  const log = snap.log || [];
+  if (!log.length) {
+    const starter = starterSeat(snap);
+    if (starter == null) return "";
+    const who = esc(snap.names[starter] || "座位" + starter);
+    return `<div class="last-event-banner">亮牌定先：${who}先出</div>`;
+  }
+  const last = log[log.length - 1];
+  if (last.type === "trick") {
+    const winner = esc(snap.names[last.winner] || "座位" + last.winner);
+    const refill = (last.refilled || [])
+      .map((seat) => esc(snap.names[seat] || "座位" + seat))
+      .join("、");
+    return (
+      `<div class="last-event-banner trick-win">` +
+      `◆ ${winner} 收走本墩 ${last.points} 分` +
+      (last.dug ? " · 撬底！" : "") +
+      (refill ? ` · 补牌 ${refill}` : "") +
+      `</div>`
+    );
+  }
+  const who = esc(snap.names[last.seat] || "座位" + last.seat);
+  return (
+    `<div class="last-event-banner">` +
+    `${who}：<b>${esc(last.text)}</b>` +
     `</div>`
   );
 }
@@ -299,6 +404,8 @@ function logLines(snap, limit) {
   const log = (snap.log || []).slice(-(limit || 40));
   if (!log.length) return `<small>等待第一步…</small>`;
   return log
+    .slice()
+    .reverse()
     .map((entry) => {
       if (entry.type === "trick") {
         const refill = (entry.refilled || [])
@@ -330,7 +437,7 @@ function placementPanel(snap) {
     .slice(-6)
     .map(
       (r) =>
-        `<div class="record-row"><span>#${r.index + 1} ${esc(r.opponent_id)} · ${r.seat === 0 ? "0 号位" : "1 号位"}</span>` +
+        `<div class="record-row"><span>#${r.index + 1} ${esc(r.opponent_id)} · ${r.seat}号位</span>` +
         `<span class="${r.result === "win" ? "w" : r.result === "loss" ? "l" : "d"}">` +
         `${r.scores[r.seat]}:${r.scores[1 - r.seat]} ${r.result === "win" ? "胜" : r.result === "loss" ? "负" : "平"}</span></div>`
     )
@@ -345,7 +452,7 @@ function placementPanel(snap) {
         `<div class="metric"><span>95% CI</span><b>± ${fmt(est.ci_half_width)}</b></div>` +
         `<div class="metric"><span>最近档</span><b>${esc((est.nearest_level || {}).id || "—")} (${fmt((est.nearest_level || {}).mu)})</b></div>` +
         `<div class="metric"><span>状态</span><b>${est.provisional ? "临时 provisional" : "已达 ±50"}</b></div>`
-      : `<small>第一局结束后给出两通道估计。</small>`) +
+      : `<small>第一局结束后给出双通道估计。</small>`) +
     (rows ? `<div class="record-list">${rows}</div>` : "") +
     `</section>`
   );
@@ -354,16 +461,15 @@ function placementPanel(snap) {
 function estimatePanel(snap) {
   const est = snap.model_estimate;
   if (!est) return "";
-  const win =
-    est.win_prob == null
-      ? "—（该 ckpt 无 outcome 头）"
-      : `${Math.round(Number(est.win_prob) * 100)}%`;
+  const hasWin = est.win_prob != null;
+  const winPct = hasWin ? Math.round(Number(est.win_prob) * 100) : null;
   return (
     `<section class="panel progress-panel">` +
     `<h2>对手模型预估</h2>` +
     `<div class="metric"><span>预估终局分差</span><b>${fmtSigned(est.margin, 1)}</b></div>` +
-    `<div class="metric"><span>你胜率</span><b>${win}</b></div>` +
-    `<small>critic/outcome 头即时读出（不含搜索）；正分差 = 你领先。默认关闭，设置页可开。</small>` +
+    `<div class="metric"><span>你胜率</span><b>${hasWin ? `${winPct}%` : "—（无 outcome 头）"}</b></div>` +
+    (hasWin ? `<div class="bar"><i style="width:${winPct}%"></i></div>` : "") +
+    `<small>critic/outcome 头即时读出；正分差 = 你领先。</small>` +
     `</section>`
   );
 }
@@ -386,7 +492,7 @@ function twinPanel(snap) {
     (t.pairs_incomplete
       ? `<div class="metric"><span>未完成 pair</span><b>${t.pairs_incomplete}</b></div>`
       : "") +
-    `<small>Δ = 对搜索臂 − 对 raw 臂；只在完整 pair 上计算（每 pair 同 seed 同座位）。</small>` +
+    `<small>Δ = 对搜索臂 − 对 raw 臂（完整 pair 统计）。</small>` +
     `</section>`
   );
 }
@@ -396,6 +502,19 @@ function renderCounter(snap) {
   if (!counter) return "";
   const open = Boolean(S.counterOpen);
   const hotRanks = new Set(["7", "大王", "小王"]);
+  const quickRanks = ["7", "大王", "小王", "5", "10", "K"];
+  const byRank = {};
+  (counter.rows || []).forEach((row) => { byRank[row.rank] = row; });
+  const quickCells = quickRanks
+    .map((rk) => {
+      const r = byRank[rk] || { unseen: 0, points: 0 };
+      const gone = r.unseen === 0;
+      return (
+        `<div class="cq-cell ${gone ? "gone" : "hot"}" title="${rk} 未见 ${r.unseen} 张">` +
+        `<span>${rk}</span><b>${r.unseen}</b></div>`
+      );
+    })
+    .join("");
   const rows = (counter.rows || [])
     .map((row) => {
       const hot = row.points > 0 || hotRanks.has(row.rank);
@@ -413,21 +532,24 @@ function renderCounter(snap) {
     .join("");
   return (
     `<section class="panel counter ${open ? "open" : ""}">` +
-    `<button class="counter-head" data-nav="toggle-counter-table" aria-expanded="${open}" title="${open ? "收起记牌器" : "展开记牌器"}">` +
+    `<button class="counter-head" data-nav="toggle-counter-table" aria-expanded="${open}" title="${open ? "收起完整记牌表 (C)" : "展开完整记牌表 (C)"}">` +
     `<span class="counter-title">记牌器</span>` +
     `<span class="counter-summary">` +
-    `<span class="badge gold">未见 ${counter.unseen_cards} 张</span>` +
-    `<span class="badge ${counter.unseen_points ? "red" : "green"}">分牌 ${counter.unseen_points} 分</span>` +
+    `<span class="badge gold">余 ${counter.unseen_cards}</span>` +
+    `<span class="badge ${counter.unseen_points ? "red" : "green"}">分 ${counter.unseen_points}</span>` +
     `</span>` +
     `<span class="counter-caret">${open ? "▾" : "▸"}</span>` +
     `</button>` +
+    `<div class="counter-quick">${quickCells}</div>` +
     (open
-      ? `<table><thead><tr><th>牌</th><th>我</th><th>已出</th><th>余</th></tr></thead><tbody>${rows}</tbody></table>` +
-        `<small class="counter-note">余 = 底牌堆 + 对手手牌（含未打出的亮牌）；已出 = 公开出牌日志</small>`
+      ? `<table><thead><tr><th>牌</th><th>我</th><th>已出</th><th>未见</th></tr></thead><tbody>${rows}</tbody></table>` +
+        `<small class="counter-note">未见 = 底牌堆 + 对手手牌；只由公开信息推算。</small>`
       : "") +
     `</section>`
   );
 }
+
+/* -- selection & action matching -------------------------------------------- */
 
 function matchSelection(snap) {
   const selected = S.selected || [];
@@ -440,7 +562,6 @@ function matchSelection(snap) {
       return { action, suit: suitFromSelection(action, selected) };
     }
   }
-  // Suit-swapped realisation: same rank multiset, top card of a different suit.
   const hand = snap.your_hand || [];
   const selRanks = selected
     .map((label) => (hand.find((c) => c.label === label) || {}).rank)
@@ -468,6 +589,74 @@ function suitFromSelection(action, selected) {
   return action.suits.some((s) => s.value === value) ? value : null;
 }
 
+function actionContainsSelected(action, snap) {
+  const selected = S.selected || [];
+  if (!selected.length || action.kind_key === "pass") return false;
+  const hand = snap.your_hand || [];
+  const selRanks = {};
+  selected.forEach((lbl) => {
+    const c = hand.find((x) => x.label === lbl);
+    if (c) selRanks[c.rank] = (selRanks[c.rank] || 0) + 1;
+  });
+  const actRanks = {};
+  (action.cards || []).forEach((c) => {
+    actRanks[c.rank] = (actRanks[c.rank] || 0) + 1;
+  });
+  return Object.keys(selRanks).every((rk) => (actRanks[rk] || 0) >= selRanks[rk]);
+}
+
+function actionCategory(action) {
+  if (action.kind_key === "pass") return "pass";
+  if (action.bomb) return "bomb";
+  if (action.kind_key === "single") return "single";
+  if (action.kind_key === "pair") return "pair";
+  return "seq";
+}
+
+function visibleActions(snap) {
+  const legal = (snap && snap.legal) || [];
+  const nonPass = legal.filter((a) => a.kind_key !== "pass");
+  const pass = legal.find((a) => a.kind_key === "pass");
+  let list = nonPass;
+  if (S.selected.length) {
+    const matching = nonPass.filter((a) => actionContainsSelected(a, snap));
+    if (matching.length) {
+      const rest = nonPass.filter((a) => !actionContainsSelected(a, snap));
+      list = matching.concat(rest);
+    }
+  } else if (S.actionFilter !== "all") {
+    const filtered = nonPass.filter((a) => actionCategory(a) === S.actionFilter);
+    if (filtered.length) list = filtered;
+  }
+  return pass ? list.concat([pass]) : list;
+}
+
+function actionFilterTabs(snap) {
+  const nonPass = ((snap && snap.legal) || []).filter((a) => a.kind_key !== "pass");
+  if (nonPass.length <= 7 || S.selected.length) return "";
+  const counts = { all: nonPass.length, single: 0, pair: 0, seq: 0, bomb: 0 };
+  nonPass.forEach((a) => { counts[actionCategory(a)] = (counts[actionCategory(a)] || 0) + 1; });
+  const tabs = [
+    ["all", "全部"],
+    ["single", "单牌"],
+    ["pair", "对子"],
+    ["seq", "顺子·连对"],
+    ["bomb", "炸弹"],
+  ].filter(([key]) => key === "all" || counts[key] > 0);
+  if (tabs.length <= 2) return "";
+  return (
+    `<div class="action-filters">` +
+    tabs
+      .map(
+        ([key, label]) =>
+          `<button class="filter-pill ${S.actionFilter === key ? "on" : ""} ${key === "bomb" ? "bomb-tab" : ""}" data-filter="${key}">` +
+          `${label} ${counts[key]}</button>`
+      )
+      .join("") +
+    `</div>`
+  );
+}
+
 function selectionBar(snap) {
   if (!S.selected || !S.selected.length) return "";
   const hand = snap.your_hand || [];
@@ -478,9 +667,9 @@ function selectionBar(snap) {
     `<span class="sel-cards">${cardsRow(cards, "mini")}</span>` +
     (match
       ? `<span class="sel-ok">可出：${esc(match.action.label)}</span>` +
-        `<button class="btn primary" data-nav="play-selection">出牌</button>`
-      : `<span class="sel-bad">这组牌不是合法牌型（或压不过当前顶牌）</span>`) +
-    `<button class="btn ghost" data-nav="clear-selection">清空</button>` +
+        `<button class="btn sm primary" data-nav="play-selection">出牌 <span class="kbd">Enter</span></button>`
+      : `<span class="sel-bad">请继续选牌，或点击下方高亮牌型</span>`) +
+    `<button class="btn sm ghost" data-nav="clear-selection">清空 <span class="kbd">Esc</span></button>` +
     `</div>`
   );
 }
@@ -500,23 +689,21 @@ function pendingSuitBar(snap) {
     )
     .join("");
   return (
-    `<div class="suit-bar"><span>选择顶牌花色：</span>${buttons}` +
-    `<small>默认最强（${esc(action.suits[0].label)}）</small>` +
-    `<button class="btn ghost" data-cancel-suit>取消</button></div>`
+    `<div class="suit-bar"><span>选择顶牌花色（${esc(action.label)}）：</span>${buttons}` +
+    `<small>最强花色 ${esc(action.suits[0].label)}</small>` +
+    `<button class="btn sm ghost" data-cancel-suit>取消</button></div>`
   );
 }
 
 /* -- the table -------------------------------------------------------------- */
 
 function trickBlock(snap) {
-  // The incumbent is already shown as 当前顶牌; show only the earlier plays
-  // of this trick here so the same physical card never appears twice.
   const incumbent = new Set(((snap.incumbent || {}).cards || []).map((card) => card.label));
   const cards = (snap.trick_cards || []).filter((card) => !incumbent.has(card.label));
   if (!cards.length) return "";
   return (
     `<div class="felt-block">` +
-    `<div class="felt-title">本墩弃牌 · ${snap.trick_points} 分</div>` +
+    `<div class="felt-title">本墩弃牌 · <span style="color:var(--gold)">${snap.trick_points} 分</span></div>` +
     `<div class="trick-cards">${cardsRow(cards, "small")}</div>` +
     `</div>`
   );
@@ -526,34 +713,63 @@ function incumbentBlock(snap) {
   const inc = snap.incumbent;
   if (!inc) {
     return (
-      `<div class="felt-block">` +
-      `<div class="felt-title">当前顶牌</div>` +
-      `<div class="turn-hint">${snap.current === snap.human_seat ? "等你领出" : "等待对手领出…"}</div>` +
+      `<div class="felt-block incumbent-box">` +
+      `<div class="felt-title">当前台面</div>` +
+      `<div class="turn-hint ${snap.current === snap.human_seat ? "yours" : ""}">` +
+      `${snap.current === snap.human_seat ? "自由领出任意牌型" : "等待对手领出…"}</div>` +
       `</div>`
     );
   }
   return (
-    `<div class="felt-block">` +
-    `<div class="felt-title">当前顶牌 · ${esc(snap.names[inc.seat] || "")}</div>` +
-    `<div class="trick-cards">${cardsRow(inc.cards, "small")}</div>` +
+    `<div class="felt-block incumbent-box has-cards">` +
+    `<div class="felt-title">当前顶牌 · ${esc(snap.names[inc.seat] || "")}${snap.trick_points ? ` · 墩内 ${snap.trick_points} 分` : ""}</div>` +
+    `<div class="trick-cards hero">${cardsRow(inc.cards, "small")}</div>` +
     `<div class="turn-hint">${esc(inc.label)}</div>` +
     `</div>`
   );
 }
 
 function actionStrip(snap) {
-  const chips = (snap.legal || []).map((action, index) => {
+  const items = visibleActions(snap);
+  const hasSel = S.selected.length > 0;
+  const chips = items.map((action, index) => {
     const isPass = action.kind_key === "pass";
+    const matches = hasSel && actionContainsSelected(action, snap);
+    const keyHint = isPass ? "P" : index < 9 ? String(index + 1) : "";
     const inner = isPass
-      ? `<span>过</span>`
+      ? `<span>过</span><span class="chip-label">Pass</span>`
       : `<span class="chip-cards">${cardsRow(action.cards, "mini")}</span>` +
         `<span class="chip-label">${esc(action.label)}</span>`;
     return (
-      `<button class="action-chip ${isPass ? "pass" : ""} ${action.bomb ? "bomb" : ""}"` +
-      ` data-play="${action.action_id}" title="快捷键 ${index + 1}">${inner}</button>`
+      `<button class="action-chip ${isPass ? "pass" : ""} ${action.bomb ? "bomb" : ""} ${matches ? "matches-sel" : ""}"` +
+      ` data-play="${action.action_id}" title="${keyHint ? `快捷键 ${keyHint} · ` : ""}${esc(action.label)}">` +
+      (keyHint ? `<span class="chip-key">${keyHint}</span>` : "") +
+      `${inner}</button>`
     );
   });
   return `<div class="action-strip">${chips.join("")}</div>`;
+}
+
+function handToolbar(snap) {
+  const canPass = passAction(snap);
+  const match = matchSelection(snap);
+  const turnText = snap.phase === "human"
+    ? (snap.incumbent ? "轮到你压牌（双击单牌快出，或选下方牌型）" : "轮到你领出")
+    : "对手思考中…";
+  return (
+    `<div class="hand-toolbar">` +
+    `<span class="turn-pill ${snap.phase === "human" ? "yours" : ""}">` +
+    (snap.phase === "human" ? `<span class="turn-dot"></span>` : "") +
+    `${turnText}</span>` +
+    `<button class="btn sm" data-nav="toggle-sort" title="切换手牌排序 (S)">理牌：${S.handSort === "natural" ? "自然序 3→2" : "大小序 4→7"}</button>` +
+    (match
+      ? `<button class="btn sm primary" data-nav="play-selection">出牌 · ${esc(match.action.label)}</button>`
+      : "") +
+    (canPass && snap.phase === "human"
+      ? `<button class="btn sm pass-btn" data-play="${canPass.action_id}">过 <span class="kbd">P</span></button>`
+      : "") +
+    `</div>`
+  );
 }
 
 function renderTable(snap) {
@@ -564,36 +780,91 @@ function renderTable(snap) {
     `<div class="va-board">` +
     `<div class="va-opp">${seatBox(snap, oppSeat)}</div>` +
     `<div class="va-felt ${S.showLogA ? "with-log" : ""}">` +
-    `<button class="btn ghost felt-toggle" data-nav="toggle-log">${S.showLogA ? "收起日志" : "日志"}</button>` +
+    lastEventBanner(snap) +
+    `<button class="btn sm ghost felt-toggle" data-nav="toggle-log" title="出牌日志 (L)">${S.showLogA ? "收起日志" : "出牌日志"}</button>` +
     `<div class="felt-center">` +
     drawPile(snap) +
     trickBlock(snap) +
     incumbentBlock(snap) +
     `</div>` +
     (S.showLogA
-      ? `<div class="felt-log"><div class="felt-title">动作日志</div>${logLines(snap, 40)}</div>`
+      ? `<div class="felt-log"><div class="felt-title" style="margin-bottom:6px">最近出牌（新→旧）</div><div class="log-feed">${logLines(snap, 40)}</div></div>`
       : "") +
     `</div>` +
     `<div class="va-side">${placementPanel(snap)}${twinPanel(snap)}${estimatePanel(snap)}${renderCounter(snap)}</div>` +
     `</div>` +
     `<div class="va-bottom">` +
-    `<div class="turn-hint ${snap.phase === "human" ? "yours" : ""}">` +
-    (snap.phase === "human" ? "轮到你出牌 — 从下面选一手" : "等待中…") +
-    `</div>` +
+    handToolbar(snap) +
     pendingSuitBar(snap) +
+    selectionBar(snap) +
     `<div class="va-hand-row">` +
-    `<div class="va-mystat"><span>你</span><b>${snap.scores[snap.human_seat]}</b><small>分</small></div>` +
+    `<div class="va-mystat"><span>你的得分</span><div class="stat-val"><b>${snap.scores[snap.human_seat]}</b><small>分</small></div></div>` +
     `<div class="va-myhand">${handHTML(snap.your_hand, highlightLabels(snap))}</div>` +
     revealSlot(snap, snap.human_seat) +
     `</div>` +
-    selectionBar(snap) +
-    `<div class="va-actions">${actionStrip(snap)}</div>` +
+    `<div class="va-actions">${actionFilterTabs(snap)}${actionStrip(snap)}</div>` +
     `</div>` +
     `</div>`
   );
 }
 
+/* -- rules cheat sheet modal ------------------------------------------------ */
+
+function renderRulesModal() {
+  if (!S.showRules) return "";
+  return (
+    `<div class="modal-backdrop" data-close-modal>` +
+    `<div class="modal-card" role="dialog" aria-modal="true" aria-label="7鬼523 规则速查">` +
+    `<div class="modal-head"><h2>7鬼523 · 规则与操作速查</h2>` +
+    `<button class="btn sm ghost" data-nav="toggle-rules">关闭 <span class="kbd">Esc</span></button></div>` +
+    `<div class="rules-list">` +
+    `<div class="rules-item"><strong>牌力大小顺序</strong>7 &gt; 大王 &gt; 小王 &gt; 5 &gt; 2 &gt; 3 &gt; A &gt; K &gt; Q &gt; J &gt; 10 &gt; 9 &gt; 8 &gt; 6 &gt; 4；同点数花色 ♠ &gt; ♥ &gt; ♣ &gt; ♦。</div>` +
+    `<div class="rules-item"><strong>计分与胜负</strong>5 = 5 分，10 = 10 分，K = 10 分，整副牌共 100 分。每墩最大牌收走该墩全部分牌；游戏结束分数超过 50 分获胜。</div>` +
+    `<div class="rules-item"><strong>合法牌型与炸弹</strong>单牌、对子、顺子（3张以上，自然序 3-4-…-K-A-2 循环）、连对（2对以上）。小炸弹（3张同点或双王）压一切非炸弹，大炸弹（4张同点）压小炸弹。</div>` +
+    `<div class="rules-item"><strong>亮牌定先与撬底</strong>开局各自亮出最小牌，较小者先手。底牌抓完后，率先出完手牌者触发「撬底」，直接收走对手剩余手牌中的分牌。</div>` +
+    `<div class="rules-item"><strong>便捷操作与快捷键</strong>` +
+    `<div class="shortcut-grid">` +
+    `<div class="shortcut-row"><span class="kbd">单击手牌</span> 选牌组型 / 筛选牌型</div>` +
+    `<div class="shortcut-row"><span class="kbd">双击手牌</span> 快速单张出牌</div>` +
+    `<div class="shortcut-row"><span class="kbd">1</span>–<span class="kbd">9</span> 快速点击对应牌型</div>` +
+    `<div class="shortcut-row"><span class="kbd">P</span> / <span class="kbd">0</span> 过（Pass）</div>` +
+    `<div class="shortcut-row"><span class="kbd">Enter</span> 打出已选中的手牌</div>` +
+    `<div class="shortcut-row"><span class="kbd">S</span> 切换自然序 / 大小序理牌</div>` +
+    `<div class="shortcut-row"><span class="kbd">C</span> 展开/收起完整记牌器</div>` +
+    `<div class="shortcut-row"><span class="kbd">L</span> 展开/收起出牌日志</div>` +
+    `</div></div>` +
+    `</div></div></div>`
+  );
+}
+
 /* -- screens: home / setup --------------------------------------------------- */
+
+function topNav(title, showBack) {
+  return (
+    `<div class="topbar-nav">` +
+    `<div class="brand-mark">` +
+    `<div class="brand-icon">7</div>` +
+    `<div class="brand-text"><strong>${esc(title || "7鬼523 · 牌桌")}</strong>` +
+    `<span>实引擎对战 · 自适应定级 · 本地模型挑战</span></div>` +
+    `</div>` +
+    `<div style="display:flex;gap:8px;align-items:center">` +
+    `<button class="btn sm ghost" data-nav="toggle-rules">? 规则速查</button>` +
+    (showBack ? `<button class="btn sm" data-nav="home">返回首页</button>` : "") +
+    `</div>` +
+    `</div>`
+  );
+}
+
+function showcaseFan() {
+  const cards = [
+    { rank: "7", suit: "♠", label: "♠7", points: 0, red: false, joker: false },
+    { rank: "大王", suit: null, label: "大王", points: 0, red: false, joker: true },
+    { rank: "5", suit: "♥", label: "♥5", points: 5, red: true, joker: false },
+    { rank: "2", suit: "♣", label: "♣2", points: 0, red: false, joker: false },
+    { rank: "3", suit: "♦", label: "♦3", points: 0, red: true, joker: false },
+  ];
+  return `<div class="hero-fan" aria-hidden="true">${cards.map((c) => cardHTML(c, { size: "small" })).join("")}</div>`;
+}
 
 function searchControls(search) {
   const options = search.options || {};
@@ -624,7 +895,7 @@ function searchControls(search) {
       ? `<label style="display:inline-flex;align-items:center;gap:4px;font-size:12px" title="${esc(endgame.note || "")}"><input type="checkbox" id="search-endgame" ${Number(current.endgame) ? "checked" : ""}> 终局精确解</label>`
       : "") +
     `</div>` +
-    (presets ? `<div class="seg">${presets}</div>` : "") +
+    (presets ? `<div class="seg" style="margin-right:8px">${presets}</div>` : "") +
     (blend && blendPresets ? `<div class="seg">${blendPresets}</div>` : "") +
     `<small>左 = t（${esc(t.note || "")}），中 = K（${esc(k.note || "")}）` +
     (blend ? `，右 = β（${esc(blend.note || "")}）` : "") + `。</small></div>`
@@ -635,49 +906,62 @@ function renderHome() {
   const search = S.cfg && S.cfg.search;
   const twin = S.cfg && S.cfg.twin;
   const plugin = S.cfg && S.cfg.plugin;
+  const torch = Boolean(S.cfg && S.cfg.torch);
+  const champ = bestLocalChampion();
+  const topLadder = bestManifestOpponent();
+  const quickTargetLabel = champ
+    ? `一键挑战 ${champ.id}`
+    : topLadder
+      ? `快速开局 · ${topLadder.id}`
+      : "快速开局";
   return (
     `<div class="screen"><div class="wrap">` +
-    `<h1>7鬼523 · 牌桌</h1>` +
-    `<div class="sub">7g523-elo 的卡牌交互前端草稿 — 连的是真实引擎与真实定级管线。` +
-    `点手牌或牌型按钮出牌；右栏记牌器只用公开信息推算。</div>` +
+    topNav("7鬼523 · 牌桌", false) +
+    `<section class="hero">` +
+    `<div class="hero-copy">` +
+    `<h1><em>7鬼523</em> 智能牌桌</h1>` +
+    `<p class="sub">直连真实引擎、天梯定级与最新强化学习模型。支持单击组牌、双击快出、自然序/大小序一键理牌与实时公开记牌器。</p>` +
+    `<div class="hero-cta">` +
+    `<button class="btn lg primary" data-nav="quick_play" ${S.busy ? "disabled" : ""}>${esc(quickTargetLabel)}</button>` +
+    `<button class="btn lg" data-nav="free_setup">选择对手</button>` +
+    `<button class="btn lg" data-nav="place_setup">开始定级</button>` +
+    `</div>` +
+    `<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:14px">` +
+    `<span class="badge ${torch ? "green" : "red"}">${torch ? "PyTorch 就绪" : "无 PyTorch（仅 Random）"}</span>` +
+    `<span class="badge">天梯 ${(S.cfg && S.cfg.opponents ? S.cfg.opponents.length : 0)} 档</span>` +
+    (S.checkpoints.length ? `<span class="badge gold">本地训练模型 ${S.checkpoints.length} 个</span>` : "") +
+    (search ? `<span class="badge sky">搜索包装：${esc(search.label)}</span>` : "") +
+    `</div>` +
+    `</div>` +
+    showcaseFan() +
+    `</section>` +
     (plugin && plugin.error
-      ? `<div class="hint-note bad">插件加载失败，已回退 raw-only：${esc(plugin.error)}` +
-        `<br>用 <code>--plugin PATH</code> 显式指定，或检查 <code>${esc(plugin.source || "")}</code>。</div>`
+      ? `<div class="hint-note bad" style="margin-bottom:16px">插件加载失败，已回退 raw-only：${esc(plugin.error)}</div>`
       : "") +
-    (search
-      ? `<div class="hint-note">搜索已启用：${esc(search.label)}。` +
-        `自由对战中的 ckpt 对手由搜索包装，设置页可<b>逐局选择 t / K / β</b>；` +
-        `定级使用 manifest 的<b>单一对手池</b>（raw 档 + 搜索 rung 同表调度，` +
-        `搜索 rung 的固定配置来自 manifest 的 <code>search_config</code>）。</div>`
-      : "") +
-    (twin
-      ? `<div class="hint-note">deal-twin 已启用：${esc(twin.label || "")}。` +
-        `每个 deal 打两局（同 seed 同座位），跨 pair 座位/顺序交替；` +
-        `<b>≥${twin.min_pairs || 30} 对</b>才有分辨力（会话可另选 2..100 偶数），` +
-        `结果只落 <code>traces/twins/</code>。</div>`
-      : `<div class="hint-note">deal-twin 未启用：用 ` +
-        `<code>uv run --group train python runs/o4lite-search/web_twin.py</code> 启动。</div>`) +
     `<div class="mode-cards">` +
+    `<button class="mode-card" data-nav="free_setup">` +
+    `<div class="mode-head"><h2>自由对战</h2><span class="badge gold">含本地新模型</span></div>` +
+    `<p>自由挑选天梯任意档位，或直接加载本地新训练的 checkpoint（如 <code>F1_actcond_h512_40m</code>），可选座位、种子与对手实时胜率读出。</p>` +
+    `<div class="mode-foot">进入选对手 →</div>` +
+    `</button>` +
     `<button class="mode-card" data-nav="place_setup">` +
-    `<h2>定级模式</h2>` +
-    `<p>manifest 单一对手池（锚点 + raw 档 + 可构建的搜索 rung），自适应选档 + 双通道估计，` +
-    `产物与 <code>7g523-elo</code> 一致；搜索 rung 行不进轨迹先验并留有记录。</p>` +
+    `<div class="mode-head"><h2>定级模式</h2><span class="badge sky">自适应 Elo</span></div>` +
+    `<p>按 Thompson + Fisher 信息自适应选档，融合轨迹先验与胜负结果输出诚实 95% CI 水平估计，产物与 <code>7g523-elo</code> 完全一致。</p>` +
+    `<div class="mode-foot">配置定级会话 →</div>` +
     `</button>` +
     (twin
       ? `<button class="mode-card" data-nav="twin_setup">` +
-        `<h2>deal-twin 对比</h2>` +
-        `<p>同一副牌、同一个你：一次对 raw、一次对搜索（t=5 K=32 C=6），两局同 seed 同座位。</p>` +
-        `<p>输出配对 Δ（对搜索 − 对 raw）与 pair-cluster CI；不进评分，只落 <code>traces/twins/</code>。</p>` +
+        `<div class="mode-head"><h2>deal-twin 对比</h2><span class="badge green">配对实验</span></div>` +
+        `<p>同一副牌、同一座位分别对阵 raw 与搜索臂，输出配对分差 Δ 与 bootstrap CI。</p>` +
+        `<div class="mode-foot">进入 deal-twin →</div>` +
         `</button>`
       : "") +
-    `<button class="mode-card" data-nav="free_setup">` +
-    `<h2>自由对战</h2>` +
-    `<p>从当前 10 级池任选对手（random 锚 + lvl1–lvl4 + 顶部平台簇），指定座位直接开打。</p>` +
-    `<p>每局都是可回放的真实 trace，落到 <code>traces/web/</code>。</p>` +
-    `</button>` +
     `</div>` +
-    `<div class="hint-note">对手强度是 RandomBot=0 的 probit-MLE 绝对表口径（manifest 契约值）。` +
-    `本页是 throwaway 原型：无测试、无鉴权、单会话。</div>` +
+    `<details class="tech-note"><summary>▸ 环境与技术口径说明</summary><div class="tech-body">` +
+    `对手强度采用 RandomBot=0 的 probit-MLE 绝对表口径；自由对战每局 trace 保存至 <code>traces/web/</code>（可用 <code>7g523-play --replay</code> 回放校验）。` +
+    (search ? `<br>搜索包装已启用（${esc(search.label)}），自由对战设置页可逐局调节 t / K / β。` : "") +
+    (twin ? `<br>deal-twin 已启用（${esc(twin.label || "")}），结果写入 <code>traces/twins/</code>。` : "") +
+    `</div></details>` +
     `</div></div>`
   );
 }
@@ -687,16 +971,36 @@ function renderFreeSetup() {
   const opponents = (S.cfg && S.cfg.opponents) || [];
   const torch = Boolean(S.cfg && S.cfg.torch);
   const search = S.cfg && S.cfg.search;
-  const cards = opponents
+  const maxMu = Math.max(200, ...opponents.map((o) => Number(o.mu || 0)));
+
+  const localCards = S.checkpoints.length
+    ? S.checkpoints
+        .slice(0, 12)
+        .map((ckpt) => {
+          const selected = s.customSpec === ckpt.spec;
+          const isTop = /F1_actcond|D_res_h512/i.test(ckpt.id);
+          return (
+            `<button class="opp-card featured ${selected ? "selected" : ""}" data-custom-ckpt="${esc(ckpt.spec)}" data-custom-label="${esc(ckpt.id)}" title="${esc(ckpt.path)}" ${torch ? "" : "disabled"}>` +
+            `<div class="id">${esc(ckpt.id)}</div>` +
+            `<div class="mu">${isTop ? "★ 强力新模型" : "本地训练模型"}</div>` +
+            `<div class="tag">${esc(ckpt.group)} · agent.pt</div>` +
+            `</button>`
+          );
+        })
+        .join("")
+    : "";
+
+  const ladderCards = opponents
     .map((opponent) => {
       const unavailable = !opponent.anchor && !torch;
+      const selected = !s.customSpec && s.opponent === opponent.id;
       const tag = opponent.anchor
         ? "RandomBot（0 基准）"
         : !torch
-          ? "需要 torch（--group train）"
+          ? "需要 torch"
           : search
             ? "搜索包装"
-            : "checkpoint 梯级";
+            : "标准天梯";
       const pinned = opponent.search_config || {};
       const pinBits = [];
       if (pinned.trunc_ply != null) {
@@ -705,50 +1009,61 @@ function renderFreeSetup() {
       if (pinned.rollout_k != null) pinBits.push(`K${pinned.rollout_k}`);
       if (Number(pinned.outcome_blend) > 0) pinBits.push(`β${pinned.outcome_blend}`);
       const pin = pinBits.length ? ` · ${pinBits.join("·")}` : "";
+      const pct = Math.max(4, Math.min(100, Math.round((100 * Math.max(0, Number(opponent.mu || 0))) / maxMu)));
       return (
-        `<button class="opp-card ${s.opponent === opponent.id ? "selected" : ""}" data-opp="${esc(opponent.id)}" ${unavailable ? "disabled" : ""}>` +
+        `<button class="opp-card ${selected ? "selected" : ""}" data-opp="${esc(opponent.id)}" ${unavailable ? "disabled" : ""}>` +
         `<div class="id">${esc(opponent.id)}</div>` +
         `<div class="mu">μ ${round2(opponent.mu)}${opponent.anchor ? " · 锚" : ""}</div>` +
         `<div class="tag">${tag}${pin}</div>` +
+        `<div class="mu-bar"><i style="width:${pct}%"></i></div>` +
         `</button>`
       );
     })
     .join("");
+
+  const currentSelectionLabel = s.customSpec
+    ? `自定义模型：${s.customLabel || s.customSpec}`
+    : `天梯对手：${s.opponent}`;
+
   return (
     `<div class="screen"><div class="wrap">` +
-    `<h1>自由对战</h1>` +
-    `<div class="sub">选一个对手、指定座位，直接开打。每局都记录真实 trace（可用 7g523-play --replay 校验）。</div>` +
-    (search
-      ? `<div class="hint-note">搜索已启用：${esc(search.label)}。` +
-        `ckpt 对手由 O4-lite 搜索包装（random 锚不包装） · ${esc(search.note || "")}</div>`
-      : "") +
-    (search ? searchControls(search) : "") +
-    (search
-      ? ""
-      : `<div class="hint-note">当前服务进程未启用搜索包装（没有逐局 t/K）。` +
-        `用 <code>uv run --group train python runs/o4lite-search/web_search.py</code> ` +
-        `启动即可启用。</div>`) +
+    topNav("自由对战", true) +
     `<div class="setup-grid">` +
-    `<div><div class="field"><label>对手（${opponents.length} 级）</label><div class="opp-grid">${cards}</div>` +
-    (torch ? "" : `<div class="hint-note">本进程没有 torch，ckpt 对手已禁用；用 <code>uv run --group train python …</code> 启动即可启用。</div>`) +
-    `</div></div>` +
-    `<div>` +
-    `<div class="field"><label>座位</label>` +
+    `<div style="display:flex;flex-direction:column;gap:16px">` +
+    (localCards
+      ? `<div class="setup-card">` +
+        `<div class="section-label"><span>本地新训练模型（${S.checkpoints.length}）</span><span class="badge green">runs/**/agent.pt</span></div>` +
+        `<div class="opp-grid">${localCards}</div>` +
+        `<div class="custom-ckpt-row">` +
+        `<input type="text" id="custom-ckpt-input" value="${esc(s.customInput)}" placeholder="也可直接粘贴任意路径，如 runs/innov_exp/.../agent.pt">` +
+        `<button class="btn sm" data-nav="apply-custom-ckpt" ${torch ? "" : "disabled"}>选中路径</button>` +
+        `</div>` +
+        `</div>`
+      : "") +
+    `<div class="setup-card">` +
+    `<div class="section-label"><span>标准天梯池（${opponents.length} 级）</span><span class="badge">RandomBot = 0</span></div>` +
+    `<div class="opp-grid">${ladderCards}</div>` +
+    (torch ? "" : `<div class="hint-note bad">本进程未加载 PyTorch，神经网络对手已禁用；请用 <code>uv run --group train 7g523-web</code> 启动。</div>`) +
+    `</div>` +
+    `</div>` +
+    `<div class="setup-card">` +
+    `<div class="section-label"><span>对局配置</span><span class="badge gold">${esc(currentSelectionLabel)}</span></div>` +
+    `<div class="field"><label>你的座位</label>` +
     `<div class="seg">` +
     `<button data-seat="0" class="${s.seat === 0 ? "on" : ""}">0 号位</button>` +
     `<button data-seat="1" class="${s.seat === 1 ? "on" : ""}">1 号位</button>` +
-    `</div><small>座位只影响谁先手（先手由亮牌定），与强弱无关。</small></div>` +
-    `<div class="field"><label>随机种子（可留空）</label>` +
-    `<input type="text" id="seed-input" value="${esc(s.seed)}" placeholder="例如 42"></div>` +
-    `<div class="field"><label>对手模型预估（逐局）</label>` +
+    `</div><small>先手由开局亮牌最小者决定，座位不影响强弱。</small></div>` +
+    `<div class="field"><label>发牌种子（可留空）</label>` +
+    `<input type="text" id="seed-input" value="${esc(s.seed)}" placeholder="留空则随机，如 42"></div>` +
+    `<div class="field"><label>对手价值头实时读出</label>` +
     `<div class="seg">` +
     `<button data-estimate="0" class="${s.estimate ? "" : "on"}">关闭</button>` +
     `<button data-estimate="1" class="${s.estimate ? "on" : ""}">开启</button>` +
-    `</div><small>实时显示对手模型对终局分差/你胜率的即时读出（critic/outcome 头，不含搜索）；` +
-    `random 锚与无 torch 的进程没有模型，开了也不显示。</small></div>` +
-    `<div class="actions">` +
-    `<button class="btn primary" data-nav="start_free" ${S.busy ? "disabled" : ""}>开始对局</button>` +
-    `<button class="btn ghost" data-nav="home">返回</button>` +
+    `</div><small>对局右侧实时显示模型对当前局面的预估分差与胜率（不含搜索）。</small></div>` +
+    (search ? searchControls(search) : "") +
+    `<div style="display:flex;gap:10px;margin-top:20px;flex-wrap:wrap">` +
+    `<button class="btn lg primary" style="flex:1" data-nav="start_free" ${S.busy ? "disabled" : ""}>开始对局</button>` +
+    `<button class="btn lg ghost" data-nav="home">返回</button>` +
     `</div>` +
     `</div>` +
     `</div>` +
@@ -765,43 +1080,38 @@ function renderPlaceSetup() {
       .join("");
   return (
     `<div class="screen"><div class="wrap">` +
-    `<h1>定级模式</h1>` +
-    `<div class="sub">manifest 单一对手池：锚点 + raw 档 + 可构建的搜索 rung，同一联合拟合尺度。` +
-    `产物与 <code>7g523-elo</code> 一致（<code>traces/sessions/</code>）。</div>` +
+    topNav("定级模式", true) +
     `<div class="setup-grid">` +
-    `<div>` +
-    `<div class="field"><label>局数（偶数，5/5 座位轮换）</label><div class="seg">${gameButtons([2, 4, 6, 10])}</div></div>` +
+    `<div class="setup-card">` +
+    `<div class="section-label"><span>定级参数</span><span class="badge sky">与 7g523-elo 一致</span></div>` +
+    `<div class="field"><label>对局数（偶数，0/1 号位轮换）</label><div class="seg">${gameButtons([2, 4, 6, 10])}</div></div>` +
     `<div class="field"><label>估计通道</label>` +
     `<div class="seg">` +
     `<button data-prior="1" class="${s.usePrior ? "on" : ""}" ${prior ? "" : "disabled"}>轨迹先验 + 结果（推荐）</button>` +
     `<button data-prior="0" class="${s.usePrior ? "" : "on"}">只用结果（冷启动）</button>` +
     `</div>` +
     (prior
-      ? `<small>先验 ${esc(prior.path)} · v${prior.version}${prior.kind ? " · " + esc(prior.kind) : ""}</small>`
-      : `<small>服务端以 --no-trace-prior 启动，只能冷启动。</small>`) +
-    `<div><small>${S.cfg && S.cfg.torch ? "本进程 torch 可用：定级池的 ckpt 对手会真实加载。" : "本进程无 torch：ckpt 对手不可用。"}</small></div>` +
+      ? `<small>先验：<code>${esc(prior.path)}</code> · v${prior.version}${prior.kind ? " · " + esc(prior.kind) : ""}</small>`
+      : `<small>服务端以 --no-trace-prior 启动，仅支持冷启动。</small>`) +
     `</div>` +
-    `<div>` +
     `<div class="field"><label>随机种子（可留空）</label>` +
-    `<input type="text" id="seed-input" value="${esc(s.seed)}" placeholder="例如 42"></div>` +
-    `<div class="actions">` +
-    `<button class="btn primary" data-nav="start_placement" ${S.busy ? "disabled" : ""}>开始定级</button>` +
-    `<button class="btn ghost" data-nav="home">返回</button>` +
+    `<input type="text" id="seed-input" value="${esc(s.seed)}" placeholder="留空则随机"></div>` +
+    `<div style="display:flex;gap:10px;margin-top:20px">` +
+    `<button class="btn lg primary" data-nav="start_placement" ${S.busy ? "disabled" : ""}>开始定级</button>` +
+    `<button class="btn lg ghost" data-nav="home">返回</button>` +
     `</div>` +
-    `<div class="hint-note">` +
-    `<b>流程</b>：前 2 局 Thompson 探索（防先验偏），之后按 Fisher 信息选最难分辨的档；` +
-    `每局结束更新两通道估计，CI ≤ 50 可提前收尾。<br>` +
-    `<b>搜索 rung</b>：按 manifest 的 <code>search_config</code> 固定测量身份；` +
-    `该局的行不会进入轨迹先验（ADR-0013），报告里会有 <code>prior_off_reason</code> 记录。<br>` +
-    `<b>注意</b>：10 局只承诺点估计 + 诚实 CI（历史研究 RMSE ≈ 54–72），provisional 是正常状态。` +
+    `</div>` +
+    `<div class="setup-card">` +
+    `<div class="section-label"><span>定级说明</span></div>` +
+    `<div class="hint-note" style="margin-top:0">` +
+    `<b>调度机制</b>：前 2 局 Thompson 探索，后续按 Fisher 信息挑选最能区分水平的档位；若 95% CI 收敛到 ±50 以内会提前结束。<br><br>` +
+    `<b>诚实区间</b>：10 局给出点估计与 95% CI（provisional 属正常状态），所有 trace 与报告写入 <code>traces/sessions/</code>。` +
     `</div>` +
     `</div>` +
     `</div>` +
     `</div></div>`
   );
 }
-
-/* -- screens: results -------------------------------------------------------- */
 
 function renderTwinSetup() {
   const twin = S.cfg && S.cfg.twin;
@@ -820,43 +1130,39 @@ function renderTwinSetup() {
     .join("");
   return (
     `<div class="screen"><div class="wrap">` +
-    `<h1>deal-twin 对比</h1>` +
-    `<div class="sub">同一副牌、同一个你：每个 deal 打两局（同 seed、同座位），一次对 raw、一次对搜索。` +
-    `Δ = 对搜索臂分差 − 对 raw 臂分差；座位与先后顺序跨 pair 交替。</div>` +
+    topNav("deal-twin 对比", true) +
     `<div class="setup-grid">` +
-    `<div>` +
+    `<div class="setup-card">` +
+    `<div class="section-label"><span>对照两臂（由启动器固定）</span></div>` +
     `<div class="field"><label>raw 臂（对照）</label>` +
-    `<div class="hint-note"><b>${esc(raw.label || raw.id || "raw")}</b><br>` +
+    `<div class="hint-note" style="margin-top:0"><b>${esc(raw.label || raw.id || "raw")}</b><br>` +
     `<code>${esc(raw.spec || "")}</code></div></div>` +
     `<div class="field"><label>搜索臂</label>` +
-    `<div class="hint-note"><b>${esc(search.label || search.id || "search")}</b><br>` +
+    `<div class="hint-note" style="margin-top:0"><b>${esc(search.label || search.id || "search")}</b><br>` +
     `<code>${esc(search.identity || search.base_spec || "")}</code><br>` +
-    `t=${esc(params.trunc_ply)} · K=${esc(params.rollout_k)} · C=${esc(params.max_candidates)} · ` +
-    `value <code>${esc(search.value_ckpt || "")}</code></div></div>` +
+    `t=${esc(params.trunc_ply)} · K=${esc(params.rollout_k)} · C=${esc(params.max_candidates)}</div></div>` +
     `</div>` +
-    `<div>` +
-    `<div class="field"><label>pair 数（每 pair 两局，2..100 偶数）</label><div class="seg">${pairs}</div>` +
+    `<div class="setup-card">` +
+    `<div class="section-label"><span>会话设置</span></div>` +
+    `<div class="field"><label>pair 数（2..100 偶数）</label><div class="seg" style="margin-bottom:8px">${pairs}</div>` +
     `<input type="number" id="twin-pairs-input" min="2" max="100" step="2" value="${esc(s.twinPairs)}">` +
     (s.twinPairs < minPairs
-      ? `<small class="bad">只有 ${s.twinPairs} 对（<${minPairs}）：点估计/CI 只作流程验证。</small>`
-      : `<small>≥${minPairs} 对（${minPairs * 2} 局）才有分辨力；默认 ${twin.default_pairs || 30}。</small>`) +
+      ? `<small style="color:var(--red-ink)">只有 ${s.twinPairs} 对（&lt;${minPairs}）：点估计/CI 仅作流程验证。</small>`
+      : `<small>≥${minPairs} 对（${minPairs * 2} 局）具备统计分辨力。</small>`) +
     `</div>` +
     `<div class="field"><label>调度种子（可留空）</label>` +
     `<input type="text" id="twin-seed-input" value="${esc(s.twinSeed)}" placeholder="例如 7"></div>` +
-    `<div class="actions">` +
-    `<button class="btn primary" data-nav="start_twin" ${S.busy ? "disabled" : ""}>开始 twin 会话</button>` +
-    `<button class="btn ghost" data-nav="home">返回</button>` +
+    `<div style="display:flex;gap:10px;margin-top:20px">` +
+    `<button class="btn lg primary" style="flex:1" data-nav="start_twin" ${S.busy ? "disabled" : ""}>开始 twin 会话</button>` +
+    `<button class="btn lg ghost" data-nav="home">返回</button>` +
     `</div>` +
-    `<div class="hint-note">` +
-    `<b>读数口径</b>：只用完整 pair，pair-cluster bootstrap（B=${esc(twin.bootstrap || 4000)}）出 CI；` +
-    `open-label、单 bank、CRN 记忆等 caveats 见结算页。<br>` +
-    `<b>产物</b>：<code>traces/twins/</code>（serve）或 <code>--out</code>（simulate）；` +
-    `不进 manifest / prior / 评分。</div>` +
     `</div>` +
     `</div>` +
     `</div></div>`
   );
 }
+
+/* -- screens: results -------------------------------------------------------- */
 
 function maybeProbabilisticTag(est) {
   if (!est) return "";
@@ -870,22 +1176,27 @@ function renderResult() {
   const result = snap.result || {};
   const aborted = snap.phase === "aborted";
   const scores = snap.scores || [];
+  const humanWon = !aborted && result.winner === snap.human_seat;
+  const oppWon = !aborted && result.winner != null && result.winner !== snap.human_seat;
+  const opp = snap.opponent || {};
   return (
-    `<div class="screen"><div class="wrap"><div class="result-card">` +
-    `<div class="big-outcome">${aborted ? "本局已中止" : esc(result.outcome || "对局结束")}</div>` +
+    `<div class="screen"><div class="wrap">` +
+    topNav("对局结算", true) +
+    `<div class="result-card">` +
+    `<div class="big-outcome ${humanWon ? "win" : oppWon ? "loss" : ""}">${aborted ? "本局已中止" : esc(result.outcome || "对局结束")}</div>` +
     `<div class="scores">${scores.map((score, seat) => `<div>${esc(snap.names[seat])} <b>${score}</b></div>`).join("")}</div>` +
     `<dl class="kv">` +
-    `<dt>对手</dt><dd>${esc((snap.opponent || {}).id)} (μ ${round2((snap.opponent || {}).mu)})</dd>` +
-    `<dt>你坐</dt><dd>${snap.human_seat} 号位</dd>` +
-    `<dt>种子</dt><dd>${snap.seed == null ? "—" : snap.seed}</dd>` +
-    (snap.search ? `<dt>搜索</dt><dd>${esc(searchLabel(snap.search))}</dd>` : "") +
-    (result.steps ? `<dt>步数</dt><dd>${result.steps}</dd>` : "") +
-    (result.trace_path || snap.trace_path ? `<dt>轨迹</dt><dd><code>${esc(result.trace_path || snap.trace_path)}</code></dd>` : "") +
+    `<dt>对手</dt><dd>${esc(opp.id)}${opp.custom ? "（本地模型）" : ` (μ ${round2(opp.mu)})`}</dd>` +
+    `<dt>你的座位</dt><dd>${snap.human_seat} 号位</dd>` +
+    `<dt>发牌种子</dt><dd>${snap.seed == null ? "—" : snap.seed}</dd>` +
+    (snap.search ? `<dt>搜索配置</dt><dd>${esc(searchLabel(snap.search))}</dd>` : "") +
+    (result.steps ? `<dt>总步数</dt><dd>${result.steps}</dd>` : "") +
+    (result.trace_path || snap.trace_path ? `<dt>回放文件</dt><dd><code>${esc(result.trace_path || snap.trace_path)}</code></dd>` : "") +
     `</dl>` +
     `<div class="actions">` +
-    `<button class="btn primary" data-nav="rematch">再打一局</button>` +
-    `<button class="btn" data-nav="free_setup">换对手</button>` +
-    `<button class="btn ghost" data-nav="home">返回首页</button>` +
+    `<button class="btn lg primary" data-nav="rematch">再来一局</button>` +
+    `<button class="btn lg" data-nav="free_setup">换对手</button>` +
+    `<button class="btn lg ghost" data-nav="home">返回首页</button>` +
     `</div></div></div></div>`
   );
 }
@@ -908,20 +1219,19 @@ function renderRound() {
     .join("");
   return (
     `<div class="screen"><div class="wrap"><div class="result-card">` +
-    `<div class="big-outcome">第 ${(last.index || 0) + 1}/${p.games_total} 局 · ${label}</div>` +
+    `<div class="big-outcome ${last.result === "win" ? "win" : last.result === "loss" ? "loss" : ""}">第 ${(last.index || 0) + 1}/${p.games_total} 局 · ${label}</div>` +
     `<div class="scores"><div>你 <b>${(last.scores || [])[last.seat]}</b></div><div>${esc(last.opponent_id)} <b>${(last.scores || [])[1 - last.seat]}</b></div></div>` +
-    `<div class="modebar">` +
+    `<div class="modebar" style="padding:4px 0">` +
     `<span class="badge gold">当前估计 ${est ? fmt(est.mu) + " ± " + fmt(est.ci_half_width) : "—"}</span>` +
     (est && est.nearest_level ? `<span class="badge">最近档 ${esc(est.nearest_level.id)} (${fmt(est.nearest_level.mu)})</span>` : "") +
     maybeProbabilisticTag(est) +
     `</div>` +
     `<div class="bar"><i style="width:${p.games_total ? Math.round((100 * p.games_played) / p.games_total) : 0}%"></i></div>` +
-    `<table class="games"><thead><tr><th>局</th><th>对手</th><th>座位</th><th>比分</th><th></th></tr></thead><tbody>${rows}</tbody></table>` +
+    `<table class="games"><thead><tr><th>局</th><th>对手</th><th>座位</th><th>比分</th><th>结果</th></tr></thead><tbody>${rows}</tbody></table>` +
     `<div class="actions">` +
-    `<button class="btn primary" data-nav="continue">继续下一局</button>` +
-    `<button class="btn" data-nav="quit">提前结束并出报告</button>` +
+    `<button class="btn lg primary" data-nav="continue">继续下一局</button>` +
+    `<button class="btn lg" data-nav="quit">提前结束并出报告</button>` +
     `</div>` +
-    `<div class="hint-note">每局结束都写入 trace 并更新 OpenSkill 后验；继续 = 按同一调度打下一条。</div>` +
     `</div></div></div>`
   );
 }
@@ -948,7 +1258,7 @@ function renderTwinRound() {
       .map((score, seat) => `<div>${esc((snap.names || [])[seat] || "座位" + seat)} <b>${score}</b></div>`)
       .join("") +
     `</div>` +
-    `<div class="modebar">` +
+    `<div class="modebar" style="padding:4px 0">` +
     `<span class="badge gold">pair ${last.pair != null ? last.pair + 1 : "—"} · ${esc(armLabel(t, last.arm))}</span>` +
     `<span class="badge">完成 pair ${t.pairs_complete || 0}/${t.pairs_total || 0}</span>` +
     `<span class="badge">Δ 分差 ${fmtSigned(interim.margin_points_delta)}</span>` +
@@ -956,10 +1266,9 @@ function renderTwinRound() {
     `</div>` +
     pairTable +
     `<div class="actions">` +
-    `<button class="btn primary" data-nav="continue">继续下一局</button>` +
-    `<button class="btn" data-nav="quit">提前结束并出报告</button>` +
+    `<button class="btn lg primary" data-nav="continue">继续下一局</button>` +
+    `<button class="btn lg" data-nav="quit">提前结束并出报告</button>` +
     `</div>` +
-    `<div class="hint-note">同一 pair 内两局的初始手牌与座位完全一致（硬 CRN）；第二局打完给出本 pair 的 Δ。</div>` +
     `</div></div></div>`
   );
 }
@@ -972,8 +1281,8 @@ function renderTwinSummary() {
     return (
       `<div class="screen"><div class="wrap"><div class="result-card">` +
       `<div class="big-outcome">未完成任何 pair</div>` +
-      `<div class="actions"><button class="btn primary" data-nav="twin_setup">重新开始</button>` +
-      `<button class="btn ghost" data-nav="home">返回首页</button></div></div></div></div>`
+      `<div class="actions"><button class="btn lg primary" data-nav="twin_setup">重新开始</button>` +
+      `<button class="btn lg ghost" data-nav="home">返回首页</button></div></div></div></div>`
     );
   }
   const delta = report.delta || {};
@@ -993,30 +1302,28 @@ function renderTwinSummary() {
     `<div class="screen"><div class="wrap"><div class="result-card">` +
     `<div class="big-outcome">deal-twin 报告${resolution.ok ? "" : "（样本不足）"}</div>` +
     `<div class="ci-big">Δ 分差 ${fmtSigned(margin.value)} ${esc(fmtCi(margin.ci95))}` +
-    `<small> 分（对搜索 − 对 raw，95% CI）</small></div>` +
-    `<div class="modebar">` +
+    `<small> 分（95% CI）</small></div>` +
+    `<div class="modebar" style="padding:6px 0">` +
     okBadge +
     `<span class="badge">完成 pair ${counts.pairs_complete || 0}/${counts.pairs_total || 0}</span>` +
     `<span class="badge ${counts.pairs_incomplete ? "red" : ""}">未完成 ${counts.pairs_incomplete || 0}</span>` +
     `<span class="badge">中途放弃 ${counts.abandoned_games || 0}</span>` +
     `</div>` +
     `<dl class="kv">` +
-    `<dt>Δ 胜率（期望得分）</dt><dd>${fmtSigned(winrate.value, 3)} ${esc(fmtCi(winrate.ci95))}</dd>` +
+    `<dt>Δ 胜率</dt><dd>${fmtSigned(winrate.value, 3)} ${esc(fmtCi(winrate.ci95))}</dd>` +
     `<dt>raw / search 胜率</dt><dd>${fmt(winrate.raw_winrate, 2)} / ${fmt(winrate.search_winrate, 2)}</dd>` +
     `<dt>Δ Elo（描述）</dt><dd>${fmtSigned(elo.value, 1)} ${esc(fmtCi(elo.ci95))}</dd>` +
     `<dt>pair 符号</dt><dd>${signCounts(sign)} · p=${fmt(sign.p_value, 4)}</dd>` +
     `<dt>胜负翻转</dt><dd>更好 ${swing.better || 0} / 不变 ${swing.same || 0} / 更差 ${swing.worse || 0}</dd>` +
     `<dt>MDE80</dt><dd>${fmt(resolution.mde80_points)} 分</dd>` +
     `<dt>raw 臂</dt><dd><code>${esc((arms.raw || {}).spec || "")}</code></dd>` +
-    `<dt>search 臂</dt><dd><code>${esc((arms.search || {}).identity || "")}</code><br>` +
-    `<small>${esc(JSON.stringify((arms.search || {}).params || {}))}</small></dd>` +
-    `<dt>会话目录</dt><dd><code>${esc((report.session || {}).directory || t.session_dir || "")}</code></dd>` +
+    `<dt>search 臂</dt><dd><code>${esc((arms.search || {}).identity || "")}</code></dd>` +
     `<dt>报告文件</dt><dd><code>${esc((report.session || {}).report || "")}</code></dd>` +
     `</dl>` +
-    `<div class="hint-note"><b>读数提醒</b>：${esc(resolution.note || "")}<ul>${caveats}</ul></div>` +
+    `<details class="tech-note"><summary>▸ 读数提醒与 caveats</summary><div class="tech-body">${esc(resolution.note || "")}<ul>${caveats}</ul></div></details>` +
     `<div class="actions">` +
-    `<button class="btn primary" data-nav="twin_setup">再测一次</button>` +
-    `<button class="btn ghost" data-nav="home">返回首页</button>` +
+    `<button class="btn lg primary" data-nav="twin_setup">再测一次</button>` +
+    `<button class="btn lg ghost" data-nav="home">返回首页</button>` +
     `</div>` +
     `</div></div></div>`
   );
@@ -1030,8 +1337,8 @@ function renderPlacementSummary() {
     return (
       `<div class="screen"><div class="wrap"><div class="result-card">` +
       `<div class="big-outcome">未完成任何一局</div>` +
-      `<div class="actions"><button class="btn primary" data-nav="place_setup">重新开始</button>` +
-      `<button class="btn ghost" data-nav="home">返回首页</button></div></div></div></div>`
+      `<div class="actions"><button class="btn lg primary" data-nav="place_setup">重新开始</button>` +
+      `<button class="btn lg ghost" data-nav="home">返回首页</button></div></div></div></div>`
     );
   }
   const human = report.human;
@@ -1051,25 +1358,22 @@ function renderPlacementSummary() {
     `<div class="screen"><div class="wrap"><div class="result-card">` +
     `<div class="big-outcome">定级报告</div>` +
     `<div class="ci-big">${fmt(human.mu)} ± ${fmt(human.ci_half_width)}<small> （95% CI，${human.n} 局）</small></div>` +
-    `<div class="modebar">` +
+    `<div class="modebar" style="padding:6px 0">` +
     `<span class="badge gold">${bandLabel}</span>` +
     `<span class="badge">最近档 ${esc(nearest.id || "—")} (${fmt(nearest.mu)})</span>` +
     `<span class="badge">停止原因 ${esc((report.stop || {}).reason || "—")}</span>` +
     `</div>` +
     `<dl class="kv">` +
-    `<dt>轨迹通道权重</dt><dd>${weights.trace == null ? "—" : fmt(weights.trace, 2)}</dd>` +
-    `<dt>结果通道权重</dt><dd>${weights.result == null ? "—" : fmt(weights.result, 2)}</dd>` +
+    `<dt>轨迹 / 结果权重</dt><dd>${weights.trace == null ? "—" : fmt(weights.trace, 2)} / ${weights.result == null ? "—" : fmt(weights.result, 2)}</dd>` +
     `<dt>会话目录</dt><dd><code>${esc((report.session || {}).directory || p.session_dir || "")}</code></dd>` +
     `<dt>报告文件</dt><dd><code>${esc((report.session || {}).report || "")}</code></dd>` +
     `</dl>` +
-    `<table class="games"><thead><tr><th>局</th><th>对手</th><th>座位</th><th>比分</th><th></th><th>后验 μ</th></tr></thead><tbody>${rows}</tbody></table>` +
+    `<table class="games"><thead><tr><th>局</th><th>对手</th><th>座位</th><th>比分</th><th>结果</th><th>后验 μ</th></tr></thead><tbody>${rows}</tbody></table>` +
     `<div class="actions">` +
-    `<button class="btn primary" data-nav="place_setup">再测一次</button>` +
-    `<button class="btn" data-nav="free_setup">去自由对战</button>` +
-    `<button class="btn ghost" data-nav="home">返回首页</button>` +
+    `<button class="btn lg primary" data-nav="place_setup">再测一次</button>` +
+    `<button class="btn lg" data-nav="free_setup">去自由对战</button>` +
+    `<button class="btn lg ghost" data-nav="home">返回首页</button>` +
     `</div>` +
-    `<div class="hint-note">provisional 很正常：研究结论是 10 局 RMSE ≈ 54–72、95% CI ±100–133；` +
-    `要收进 ±50 需继续对局（加局数或重复会话）。</div>` +
     `</div></div></div>`
   );
 }
@@ -1078,9 +1382,9 @@ function renderError() {
   const snap = S.snap || {};
   return (
     `<div class="screen"><div class="wrap"><div class="result-card">` +
-    `<div class="big-outcome">出错了</div>` +
+    `<div class="big-outcome loss">出错了</div>` +
     `<p>${esc(snap.error || "未知错误")}</p>` +
-    `<div class="actions"><button class="btn primary" data-nav="home">返回首页</button></div>` +
+    `<div class="actions"><button class="btn lg primary" data-nav="home">返回首页</button></div>` +
     `</div></div></div>`
   );
 }
@@ -1105,16 +1409,21 @@ function screenHTML() {
 
 function render() {
   const app = $("#app");
-  app.innerHTML = screenHTML() + (S.busy ? `<div class="busy">对手思考中…</div>` : "");
+  app.innerHTML =
+    screenHTML() +
+    renderRulesModal() +
+    (S.busy ? `<div class="busy"><div class="busy-pill"><span class="spinner"></span>对手思考中…</div></div>` : "");
   applyHighlight();
 }
 
 function applyHighlight() {
   const snap = S.snap;
   if (!snap || !snap.your_hand) return;
+  const sel = new Set(S.selected || []);
   const labels = new Set(highlightLabels(snap));
   document.querySelectorAll("#app .hand .card").forEach((el) => {
-    el.classList.toggle("hl", labels.has(el.dataset.label));
+    const lbl = el.dataset.label;
+    el.classList.toggle("hl", labels.has(lbl) && !sel.has(lbl));
   });
 }
 
@@ -1126,6 +1435,7 @@ function apply(snap) {
   S.pendingSuit = null;
   S.hoverAction = null;
   S.selected = [];
+  S.actionFilter = "all";
   const phase = snap.phase;
   if (phase === "human") S.screen = "game";
   else if (phase === "game_over" || phase === "aborted") S.screen = "result";
@@ -1173,18 +1483,55 @@ async function startFree() {
   render();
   try {
     const payload = {
-      mode: "free", opponent_id: s.opponent, seat: s.seat, seed, estimate: Boolean(s.estimate),
+      mode: "free",
+      opponent_id: s.opponent,
+      seat: s.seat,
+      seed,
+      estimate: Boolean(s.estimate),
     };
+    if (s.customSpec) {
+      payload.custom_spec = s.customSpec;
+      if (s.customLabel) payload.custom_label = s.customLabel;
+    }
     if (S.cfg && S.cfg.search && s.search) payload.search = s.search;
     apply(await api("/api/start", payload));
     S.lastStart = {
-      mode: "free", opponent_id: s.opponent, seat: s.seat, seed, estimate: s.estimate,
+      mode: "free",
+      opponent_id: s.opponent,
+      customSpec: s.customSpec,
+      customLabel: s.customLabel,
+      seat: s.seat,
+      seed,
+      estimate: s.estimate,
       search: s.search,
     };
   } catch (error) {
     toast(error.message);
   }
   S.busy = false;
+  render();
+}
+
+async function quickPlay() {
+  const champ = bestLocalChampion();
+  if (champ) {
+    S.setup.customSpec = champ.spec;
+    S.setup.customLabel = champ.id;
+    S.setup.seed = "";
+    await startFree();
+    return;
+  }
+  const top = bestManifestOpponent();
+  if (top) {
+    S.setup.customSpec = "";
+    S.setup.customLabel = "";
+    S.setup.opponent = top.id;
+    S.setup.seed = "";
+    applyPinnedSearch(top.id);
+    await startFree();
+    return;
+  }
+  S.screen = "free_setup";
   render();
 }
 
@@ -1242,13 +1589,41 @@ async function postControl(path) {
 function bindEvents() {
   const app = $("#app");
 
+  app.addEventListener("dblclick", (event) => {
+    const cardEl = event.target.closest("[data-card]");
+    if (!cardEl || !cardEl.closest(".hand") || cardEl.closest("[data-play]")) return;
+    if (!S.snap || S.snap.phase !== "human" || S.busy) return;
+    const label = cardEl.dataset.card;
+    const prevSel = S.selected;
+    S.selected = [label];
+    const match = matchSelection(S.snap);
+    if (match) {
+      playAction(match.action.action_id, match.suit);
+    } else {
+      S.selected = prevSel;
+      render();
+    }
+  });
+
   app.addEventListener("click", (event) => {
+    if (event.target.hasAttribute && event.target.hasAttribute("data-close-modal")) {
+      S.showRules = false;
+      render();
+      return;
+    }
     const cardEl = event.target.closest("[data-card]");
     if (cardEl && cardEl.closest(".hand") && !cardEl.closest("[data-play]")) {
       const label = cardEl.dataset.card;
       const index = S.selected.indexOf(label);
       if (index >= 0) S.selected.splice(index, 1);
       else S.selected.push(label);
+      S.pendingSuit = null;
+      render();
+      return;
+    }
+    const filterEl = event.target.closest("[data-filter]");
+    if (filterEl) {
+      S.actionFilter = filterEl.dataset.filter;
       render();
       return;
     }
@@ -1267,8 +1642,18 @@ function bindEvents() {
       render();
       return;
     }
+    const ckptEl = event.target.closest("[data-custom-ckpt]");
+    if (ckptEl) {
+      S.setup.customSpec = ckptEl.dataset.customCkpt;
+      S.setup.customLabel = ckptEl.dataset.customLabel || "";
+      S.setup.customInput = S.setup.customSpec.replace(/^ckpt:/, "");
+      render();
+      return;
+    }
     const oppEl = event.target.closest("[data-opp]");
     if (oppEl) {
+      S.setup.customSpec = "";
+      S.setup.customLabel = "";
       S.setup.opponent = oppEl.dataset.opp;
       applyPinnedSearch(S.setup.opponent);
       render();
@@ -1345,6 +1730,7 @@ function bindEvents() {
 
   app.addEventListener("input", (event) => {
     if (event.target.id === "seed-input") S.setup.seed = event.target.value;
+    if (event.target.id === "custom-ckpt-input") S.setup.customInput = event.target.value;
     if (event.target.id === "twin-seed-input") S.setup.twinSeed = event.target.value;
     if (event.target.id === "twin-pairs-input") S.setup.twinPairs = Number(event.target.value);
     if (S.cfg && S.cfg.search && S.setup.search) {
@@ -1366,10 +1752,50 @@ function bindEvents() {
   document.addEventListener("keydown", (event) => {
     const tag = (event.target.tagName || "").toLowerCase();
     const typing = tag === "input" || tag === "textarea" || event.target.isContentEditable;
+    if (typing) return;
+    if (event.key === "Escape") {
+      if (S.showRules) { S.showRules = false; render(); return; }
+      if (S.pendingSuit) { S.pendingSuit = null; render(); return; }
+      if (S.selected.length) { S.selected = []; render(); return; }
+      return;
+    }
+    if (event.key === "?") {
+      event.preventDefault();
+      S.showRules = !S.showRules;
+      render();
+      return;
+    }
     const snap = S.snap;
-    if (typing || S.screen !== "game" || !snap || snap.phase !== "human" || S.busy) return;
+    if (S.screen !== "game" || !snap || snap.phase !== "human" || S.busy || S.showRules) return;
+    if (event.key === "s" || event.key === "S") {
+      event.preventDefault();
+      S.handSort = S.handSort === "natural" ? "power" : "natural";
+      render();
+      return;
+    }
+    if (event.key === "c" || event.key === "C") {
+      event.preventDefault();
+      S.counterOpen = !S.counterOpen;
+      render();
+      return;
+    }
+    if (event.key === "l" || event.key === "L") {
+      event.preventDefault();
+      S.showLogA = !S.showLogA;
+      render();
+      return;
+    }
+    if ((event.key === "Enter" || event.key === " ") && S.selected.length) {
+      const match = matchSelection(snap);
+      if (match) {
+        event.preventDefault();
+        playAction(match.action.action_id, match.suit);
+      }
+      return;
+    }
     if (/^[1-9]$/.test(event.key)) {
-      const action = (snap.legal || [])[Number(event.key) - 1];
+      const items = visibleActions(snap).filter((a) => a.kind_key !== "pass");
+      const action = items[Number(event.key) - 1];
       if (action) {
         event.preventDefault();
         chooseAction(action.action_id);
@@ -1380,9 +1806,6 @@ function bindEvents() {
         event.preventDefault();
         chooseAction(pass.action_id);
       }
-    } else if (event.key === "Escape" && S.pendingSuit) {
-      S.pendingSuit = null;
-      render();
     }
   });
 }
@@ -1405,6 +1828,9 @@ function onNav(nav) {
       S.screen = "twin_setup";
       render();
       break;
+    case "quick_play":
+      quickPlay();
+      break;
     case "start_free":
       startFree();
       break;
@@ -1414,9 +1840,24 @@ function onNav(nav) {
     case "start_twin":
       startTwin();
       break;
+    case "apply-custom-ckpt": {
+      const raw = (S.setup.customInput || "").trim();
+      if (!raw) {
+        toast("请输入 checkpoint 路径，例如 runs/innov_exp/.../agent.pt");
+        return;
+      }
+      S.setup.customSpec = raw.startsWith("ckpt:") ? raw : `ckpt:${raw}`;
+      const clean = S.setup.customSpec.replace(/^ckpt:/, "").split("/").slice(-2, -1)[0] || "custom";
+      S.setup.customLabel = clean.split("__", 1)[0];
+      toast(`已选中自定义模型：${S.setup.customLabel}`, true);
+      render();
+      break;
+    }
     case "rematch":
       if (S.lastStart) {
         S.setup.opponent = S.lastStart.opponent_id;
+        S.setup.customSpec = S.lastStart.customSpec || "";
+        S.setup.customLabel = S.lastStart.customLabel || "";
         S.setup.seat = S.lastStart.seat;
         if (S.lastStart.search) S.setup.search = { ...S.lastStart.search };
       }
@@ -1437,12 +1878,20 @@ function onNav(nav) {
       if (match) playAction(match.action.action_id, match.suit);
       break;
     }
+    case "toggle-sort":
+      S.handSort = S.handSort === "natural" ? "power" : "natural";
+      render();
+      break;
     case "toggle-log":
       S.showLogA = !S.showLogA;
       render();
       break;
     case "toggle-counter-table":
       S.counterOpen = !S.counterOpen;
+      render();
+      break;
+    case "toggle-rules":
+      S.showRules = !S.showRules;
       render();
       break;
     default:
@@ -1457,7 +1906,13 @@ async function boot() {
   try {
     S.cfg = await api("/api/config");
   } catch (error) {
-    toast("无法连接原型服务器：" + error.message);
+    toast("无法连接牌桌服务器：" + error.message);
+  }
+  try {
+    const ck = await api("/api/checkpoints");
+    S.checkpoints = Array.isArray(ck.checkpoints) ? ck.checkpoints : [];
+  } catch (_err) {
+    S.checkpoints = [];
   }
   if (S.cfg) {
     if (Number(S.cfg.proto_version || 0) < 2) {
@@ -1471,8 +1926,15 @@ async function boot() {
       S.cfg.plugin = null;
       toast("服务端进程较旧（无 v6 插件能力）：请重启 7g523-web；已隐藏插件信息");
     }
-    const first = (S.cfg.opponents || [])[0];
-    S.setup.opponent = first ? first.id : "random";
+    const champ = bestLocalChampion();
+    if (champ) {
+      S.setup.customSpec = champ.spec;
+      S.setup.customLabel = champ.id;
+      S.setup.customInput = champ.path;
+    } else {
+      const first = (S.cfg.opponents || [])[0];
+      S.setup.opponent = first ? first.id : "random";
+    }
     S.setup.usePrior = Boolean(S.cfg.prior);
     if (S.cfg.search) S.setup.search = defaultSearch(S.cfg.search);
     if (S.cfg.twin) S.setup.twinPairs = Number(S.cfg.twin.default_pairs || 30);

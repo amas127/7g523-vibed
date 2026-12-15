@@ -1285,3 +1285,50 @@ def test_cli_defaults():
 def test_pyproject_declares_the_web_entry_point():
     pyproject = (ROOT / "pyproject.toml").read_text()
     assert '7g523-web = "seven523.web:main"' in pyproject
+
+
+def test_http_checkpoints_and_custom_spec_free_play(tmp_path, monkeypatch):
+    _patch_no_torch_policy(monkeypatch)
+    fake_run = tmp_path / "runs" / "exp" / "demo_model__1__123"
+    fake_run.mkdir(parents=True)
+    ckpt = fake_run / "agent.pt"
+    ckpt.write_bytes(b"placeholder")
+    monkeypatch.chdir(tmp_path)
+
+    table = _table(tmp_path)
+    httpd, base = _serve(table)
+    try:
+        status, payload = _get(base, "/api/checkpoints")
+        assert status == 200
+        assert len(payload["checkpoints"]) == 1
+        entry = payload["checkpoints"][0]
+        assert entry["id"] == "demo_model"
+        assert entry["spec"] == "ckpt:runs/exp/demo_model__1__123/agent.pt"
+
+        status, snap = _post(
+            base,
+            "/api/start",
+            {
+                "mode": "free",
+                "custom_spec": entry["spec"],
+                "custom_label": entry["id"],
+                "seat": 0,
+                "seed": 7,
+            },
+        )
+        assert status == 200
+        assert snap["phase"] == "human"
+        assert snap["opponent"]["id"] == "demo_model"
+        assert snap["opponent"]["custom"] is True
+
+        # Path traversal outside cwd must be rejected.
+        status, err = _post(
+            base,
+            "/api/start",
+            {"mode": "free", "custom_spec": "ckpt:../outside.pt"},
+        )
+        assert status == 400
+        assert "当前项目目录" in err["error"]
+    finally:
+        httpd.shutdown()
+        httpd.server_close()

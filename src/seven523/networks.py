@@ -19,7 +19,9 @@ import torch
 import torch.nn as nn
 from torch.distributions.categorical import Categorical
 
-from .actions import joint_mask_bits
+from .actions import CATALOG, joint_mask_bits, top_rank
+from .cards import CARD_ORDER, NATURAL_INDEX, POINT_VALUE, Rank
+from .combos import ComboKind
 from .env import OBS_VERSION, encode_observation, encode_observation_into
 from .game import View
 from .history import (
@@ -34,10 +36,14 @@ from .rules import DEFAULT_RULES, Rules
 
 __all__ = [
     "Agent",
+    "ActionConditionedHead",
+    "BeliefAuxHead",
     "CategoricalMasked",
     "EventSequenceEncoder",
     "NeuralPolicy",
+    "OracleCritic",
     "SequenceEncoder",
+    "hl_gauss_loss",
     "WarmStart",
     "WarmStartLayoutError",
     "history_layout",
@@ -52,7 +58,8 @@ __all__ = [
 def layer_init(layer: nn.Linear, std: float = 2**0.5, bias_const: float = 0.0) -> nn.Linear:
     """Orthogonal init from the reference implementation (PPO detail #1)."""
     nn.init.orthogonal_(layer.weight, std)
-    nn.init.constant_(layer.bias, bias_const)
+    if layer.bias is not None:
+        nn.init.constant_(layer.bias, bias_const)
     return layer
 
 
@@ -162,6 +169,7 @@ _ARCHITECTURES = (
     "bres213",
     "bres223",
     "bres233",
+    "actcond",
 )
 
 
@@ -475,6 +483,327 @@ class ResidualHead(nn.Module):
         return self.out(x)
 
 
+def _build_card_action_tables() -> dict[str, torch.Tensor]:
+    """Static lookup tensors mapping 54-card hands and 134 templates to rank features."""
+    card_to_rank = torch.zeros(54, 15, dtype=torch.float32)
+    card_to_nat = torch.zeros(54, 13, dtype=torch.float32)
+    for cid, card in enumerate(CARD_ORDER):
+        card_to_rank[cid, int(card.rank)] = 1.0
+        if card.rank in NATURAL_INDEX:
+            card_to_nat[cid, NATURAL_INDEX[card.rank]] = 1.0
+
+    rank_pts = torch.zeros(15, dtype=torch.float32)
+    for rank, pts in POINT_VALUE.items():
+        rank_pts[int(rank)] = pts / 100.0
+
+    n_act = len(CATALOG)
+    act_need = torch.zeros(n_act, 15, dtype=torch.float32)
+    act_size = torch.zeros(n_act, dtype=torch.float32)
+    act_static = torch.zeros(n_act, 24, dtype=torch.float32)
+    act_top_rank = torch.zeros(n_act, dtype=torch.long)
+    act_is_single = torch.zeros(n_act, dtype=torch.float32)
+    act_is_non_bomb = torch.zeros(n_act, dtype=torch.bool)
+    act_suit_eligible = torch.zeros(n_act, dtype=torch.bool)
+
+    kind_map = {
+        ComboKind.SINGLE: 0,
+        ComboKind.PAIR: 1,
+        ComboKind.STRAIGHT: 2,
+        ComboKind.CONSECUTIVE_PAIRS: 3,
+        ComboKind.SMALL_BOMB: 4,
+        ComboKind.BIG_BOMB: 5,
+        None: 6,
+    }
+    for i, action in enumerate(CATALOG):
+        k = action.kind
+        act_static[i, kind_map[k]] = 1.0
+        if k is None:
+            continue
+        tot = 0
+        pts_spent = 0.0
+        for rank, count in action.need:
+            act_need[i, int(rank)] = float(count)
+            tot += count
+            pts_spent += POINT_VALUE.get(rank, 0) * count
+            if rank in NATURAL_INDEX:
+                act_static[i, 11 + NATURAL_INDEX[rank]] = 1.0
+        act_size[i] = float(tot)
+        tr = top_rank(action)
+        tr_int = int(tr) if tr is not None else max(int(r) for r in action.ranks)
+        act_top_rank[i] = tr_int
+        is_bomb = k in (ComboKind.SMALL_BOMB, ComboKind.BIG_BOMB)
+        act_static[i, 7] = tot / 7.0
+        act_static[i, 8] = tr_int / 14.0
+        act_static[i, 9] = pts_spent / 40.0
+        act_static[i, 10] = 1.0 if is_bomb else 0.0
+        if k is ComboKind.SINGLE:
+            act_is_single[i] = 1.0
+        if not is_bomb:
+            act_is_non_bomb[i] = True
+            if tr is not None and tr not in (Rank.SMALL_JOKER, Rank.BIG_JOKER):
+                act_suit_eligible[i] = True
+
+    return {
+        "card_to_rank": card_to_rank,
+        "card_to_nat": card_to_nat,
+        "rank_pts": rank_pts,
+        "act_need": act_need,
+        "act_size": act_size,
+        "act_static": act_static,
+        "act_top_rank": act_top_rank,
+        "act_is_single": act_is_single,
+        "act_is_non_bomb": act_is_non_bomb,
+        "act_suit_eligible": act_suit_eligible,
+    }
+
+
+_SUIT_MASK_CACHE: dict[torch.device, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+
+
+def _suit_mask_tables(
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    cached = _SUIT_MASK_CACHE.get(device)
+    if cached is None:
+        tables = _build_card_action_tables()
+        cached = (
+            tables["card_to_rank"].to(device),
+            tables["act_top_rank"].to(device),
+            tables["act_suit_eligible"].to(device),
+        )
+        _SUIT_MASK_CACHE[device] = cached
+    return cached
+
+
+class ActCondTrunk(nn.Module):
+    """Pre-Norm residual trunk enriched with rank-count and natural-order card views."""
+
+    def __init__(self, in_dim: int, hidden: int, activation: str, blocks: int = 3) -> None:
+        super().__init__()
+        tables = _build_card_action_tables()
+        self.register_buffer("card_to_rank", tables["card_to_rank"], persistent=False)
+        self.register_buffer("card_to_nat", tables["card_to_nat"], persistent=False)
+        make_act = _ACTIVATIONS[activation]
+        # Enriched input: original obs + hand_ranks(15) + unseen_ranks(15)
+        # + hand_natural_present(13) + hand_size(1) + draw_empty(1) = in_dim + 45
+        self.in_proj = nn.Sequential(
+            layer_init(nn.Linear(in_dim + 45, hidden)),
+            make_act(),
+        )
+        self.blocks = nn.ModuleList(
+            [
+                nn.Sequential(
+                    nn.LayerNorm(hidden),
+                    layer_init(nn.Linear(hidden, hidden)),
+                    make_act(),
+                    layer_init(nn.Linear(hidden, hidden), std=0.5),
+                )
+                for _ in range(blocks)
+            ]
+        )
+        self.out_norm = nn.LayerNorm(hidden)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        hand54 = x[:, :54]
+        # Unseen 54-d block ends at index -1 (just before last_player) in v5
+        unseen54 = x[:, -55:-1]
+        hand_ranks = (hand54 @ self.card_to_rank) / 4.0
+        unseen_ranks = (unseen54 @ self.card_to_rank) / 4.0
+        hand_nat = ((hand54 @ self.card_to_nat) > 0.5).float()
+        hand_size = hand54.sum(dim=1, keepdim=True) / 7.0
+        draw_empty = (x[:, 80:81] <= 1e-6).float()
+        enriched = torch.cat(
+            [x, hand_ranks, unseen_ranks, hand_nat, hand_size, draw_empty], dim=-1
+        )
+        h = self.in_proj(enriched)
+        for block in self.blocks:
+            h = h + block(h)
+        return self.out_norm(h)
+
+
+class ActionConditionedHead(nn.Module):
+    """Shared-weight FiLM action scorer over all 134 templates + suit head.
+
+    Computes the post-play residual hand, immediate 撬底 trigger, remaining
+    point cards, pair/bomb breaking flags, and natural-order combo span for
+    every template in one vectorized GPU pass, giving full weight sharing
+    across rare and common combos while staying 100% compatible with v5 obs.
+    """
+
+    def __init__(
+        self,
+        hidden: int,
+        nvec: Sequence[int],
+        out_std: float = 0.01,
+        act_dim: int = 64,
+    ) -> None:
+        super().__init__()
+        tables = _build_card_action_tables()
+        self.register_buffer("card_to_rank", tables["card_to_rank"], persistent=False)
+        self.register_buffer("rank_pts", tables["rank_pts"], persistent=False)
+        self.register_buffer("act_need", tables["act_need"], persistent=False)
+        self.register_buffer("act_size", tables["act_size"], persistent=False)
+        self.register_buffer("act_static", tables["act_static"], persistent=False)
+        self.register_buffer("act_is_single", tables["act_is_single"], persistent=False)
+        self.register_buffer(
+            "act_is_non_bomb", tables["act_is_non_bomb"].float(), persistent=False
+        )
+        self.n_tpl = int(nvec[0])
+        self.n_extra = sum(int(v) for v in nvec[1:])
+        self.act_dim = int(act_dim)
+
+        # Split static (134 x 24, computed once per batch) + dynamic (B x 134 x 23)
+        self.static_proj = layer_init(nn.Linear(24, act_dim))
+        self.dyn_proj = layer_init(nn.Linear(23, act_dim, bias=False))
+        self.act_out = layer_init(nn.Linear(act_dim, act_dim))
+        self.state_film = layer_init(nn.Linear(hidden, act_dim * 2), std=0.5)
+        self.score_out = layer_init(nn.Linear(act_dim, 1), std=out_std)
+        self.direct_head = layer_init(nn.Linear(hidden, self.n_tpl), std=out_std)
+        if self.n_extra > 0:
+            self.extra_head: nn.Module | None = layer_init(
+                nn.Linear(hidden, self.n_extra), std=out_std
+            )
+        else:
+            self.extra_head = None
+
+    def forward(self, hidden: torch.Tensor, obs: torch.Tensor) -> torch.Tensor:
+        hand54 = obs[:, :54]
+        hand_counts = hand54 @ self.card_to_rank  # (B, 15)
+        hand_size = hand54.sum(dim=1, keepdim=True)  # (B, 1)
+        draw_empty = (obs[:, 80:81] <= 1e-6).float()  # (B, 1)
+
+        # Post-play residual hand across all 134 templates simultaneously
+        res_counts = (hand_counts.unsqueeze(1) - self.act_need.unsqueeze(0)).clamp(
+            min=0.0
+        )  # (B, 134, 15)
+        cards_left = (
+            hand_size.unsqueeze(1) - self.act_size.view(1, self.n_tpl, 1)
+        ).clamp(min=0.0)
+        empties_hand = (cards_left <= 0.5).float()
+        triggers_dig = empties_hand * draw_empty.unsqueeze(1)
+        pts_left = (res_counts @ self.rank_pts).unsqueeze(-1)
+        pairs_before = (hand_counts >= 1.5).float().sum(dim=-1, keepdim=True)
+        pairs_after = (res_counts >= 1.5).float().sum(dim=-1, keepdim=True)
+        bombs_before = (hand_counts >= 2.5).float().sum(dim=-1, keepdim=True)
+        bombs_after = (res_counts >= 2.5).float().sum(dim=-1, keepdim=True)
+        breaks_pair = (
+            ((pairs_before.unsqueeze(1) - pairs_after) > 0.5).float()
+            * self.act_is_single.view(1, self.n_tpl, 1)
+        )
+        breaks_bomb = (
+            ((bombs_before.unsqueeze(1) - bombs_after) > 0.5).float()
+            * self.act_is_non_bomb.view(1, self.n_tpl, 1)
+        )
+        singletons_after = (
+            (res_counts == 1.0).float().sum(dim=-1, keepdim=True) / 7.0
+        )
+
+        dyn_feat = torch.cat(
+            [
+                res_counts * 0.25,
+                cards_left * (1.0 / 7.0),
+                empties_hand,
+                triggers_dig,
+                pts_left,
+                pairs_after * (1.0 / 3.0),
+                breaks_pair,
+                breaks_bomb,
+                singletons_after,
+            ],
+            dim=-1,
+        )  # (B, 134, 23)
+
+        h_act = torch.nn.functional.silu(
+            self.static_proj(self.act_static).unsqueeze(0) + self.dyn_proj(dyn_feat)
+        )
+        act_emb = self.act_out(h_act)  # (B, 134, act_dim)
+        gate, bias = self.state_film(hidden).chunk(2, dim=-1)
+        fused = torch.nn.functional.silu(
+            act_emb * (1.0 + gate.unsqueeze(1)) + bias.unsqueeze(1)
+        )
+        tpl_logits = self.score_out(fused).squeeze(-1) + self.direct_head(hidden)
+        if self.extra_head is not None:
+            return torch.cat([tpl_logits, self.extra_head(hidden)], dim=-1)
+        return tpl_logits
+
+
+class OracleCritic(nn.Module):
+    """Training-only privileged critic taking ``concat(obs_v5, oracle_110)``."""
+
+    def __init__(self, obs_dim: int, oracle_dim: int = 110, hidden: int = 256) -> None:
+        super().__init__()
+        self.in_proj = nn.Sequential(
+            layer_init(nn.Linear(obs_dim + oracle_dim, hidden)),
+            nn.SiLU(),
+        )
+        self.blocks = nn.ModuleList(
+            [
+                nn.Sequential(
+                    nn.LayerNorm(hidden),
+                    layer_init(nn.Linear(hidden, hidden)),
+                    nn.SiLU(),
+                    layer_init(nn.Linear(hidden, hidden), std=0.5),
+                )
+                for _ in range(2)
+            ]
+        )
+        self.out = nn.Sequential(
+            nn.LayerNorm(hidden),
+            layer_init(nn.Linear(hidden, 1), std=1.0),
+        )
+
+    def forward(self, obs: torch.Tensor, oracle: torch.Tensor) -> torch.Tensor:
+        h = self.in_proj(torch.cat([obs, oracle], dim=-1))
+        for block in self.blocks:
+            h = h + block(h)
+        return self.out(h)
+
+
+class BeliefAuxHead(nn.Module):
+    """Training-only auxiliary head predicting opponent hand + hidden points from trunk.
+
+    Cards are supervised via BCE masked strictly to ``unseen`` cards so the
+    shared trunk must learn genuine hidden-state belief rather than copying
+    already-visible card flags.
+    """
+
+    def __init__(self, hidden: int) -> None:
+        super().__init__()
+        self.card_logits = layer_init(nn.Linear(hidden, 54), std=0.1)
+        self.points_pred = layer_init(nn.Linear(hidden, 2), std=0.1)
+
+    def loss(
+        self, hidden: torch.Tensor, obs: torch.Tensor, oracle: torch.Tensor
+    ) -> torch.Tensor:
+        logits = self.card_logits(hidden)  # (B, 54)
+        targets = oracle[:, :54]  # (B, 54) opponent hand multi-hot
+        unseen_mask = (obs[:, -55:-1] > 0.5).to(logits.dtype)
+        bce = torch.nn.functional.binary_cross_entropy_with_logits(
+            logits, targets, reduction="none"
+        )
+        denom = unseen_mask.sum().clamp(min=1.0)
+        card_loss = (bce * unseen_mask).sum() / denom
+        pts_pred = self.points_pred(hidden)
+        pts_loss = ((pts_pred - oracle[:, 108:110]) ** 2).mean()
+        return card_loss + pts_loss
+
+
+def hl_gauss_loss(
+    logits: torch.Tensor,
+    targets: torch.Tensor,
+    edges: torch.Tensor,
+    sigma: float,
+) -> torch.Tensor:
+    """HL-Gauss histogram classification loss (Farebrother et al., ICML 2024)."""
+    # targets: (B,), edges: (K+1,)
+    y = targets.clamp(float(edges[0].item()), float(edges[-1].item())).unsqueeze(-1)
+    cdf = 0.5 * (1.0 + torch.erf((edges.unsqueeze(0) - y) / (math.sqrt(2.0) * sigma)))
+    probs = (cdf[:, 1:] - cdf[:, :-1]).clamp(min=0.0)
+    probs = probs / probs.sum(dim=-1, keepdim=True).clamp(min=1e-8)
+    log_probs = torch.nn.functional.log_softmax(logits, dim=-1)
+    return -(probs * log_probs).sum(dim=-1).mean()
+
+
 class Agent(nn.Module):
     """MLP actor-critic with one masked categorical head per action dimension.
 
@@ -519,6 +848,10 @@ class Agent(nn.Module):
         vf_nll: bool = False,
         vf_sample: bool = False,
         vf_outcome: bool = False,
+        vf_hl_gauss: bool = False,
+        vf_bins: int = 51,
+        vf_min: float = -2.2,
+        vf_max: float = 2.2,
     ) -> None:
         super().__init__()
         if activation not in _ACTIVATIONS:
@@ -588,6 +921,18 @@ class Agent(nn.Module):
                 "head decomposition is only defined for the mean-only critic"
             )
         self.vf_outcome = bool(vf_outcome)
+        if vf_hl_gauss and vf_nll:
+            raise ValueError("vf_hl_gauss and vf_nll are mutually exclusive")
+        self.vf_hl_gauss = bool(vf_hl_gauss)
+        self.vf_bins = int(vf_bins)
+        self.vf_min = float(vf_min)
+        self.vf_max = float(vf_max)
+        if self.vf_hl_gauss:
+            edges = torch.linspace(self.vf_min, self.vf_max, self.vf_bins + 1)
+            centers = 0.5 * (edges[:-1] + edges[1:])
+            self.register_buffer("hl_edges", edges, persistent=False)
+            self.register_buffer("hl_centers", centers, persistent=False)
+            self.hl_sigma = 0.75 * (self.vf_max - self.vf_min) / self.vf_bins
         self.seq_len = int(seq_len)
         self.seq_emb = int(seq_emb)
         self.seq_hidden = int(seq_hidden)
@@ -668,6 +1013,8 @@ class Agent(nn.Module):
                 layer_init(nn.Linear(hidden, hidden)),
                 make_activation(),
             )
+        elif arch == "actcond":
+            self.network = ActCondTrunk(trunk_input, hidden, activation)
         elif arch in {"deep_res", "deep_lnres"}:
             # O2 Amendment A1: deep/deep_ln plus residual skips on blocks 2-3.
             self.network = ResidualTrunk(
@@ -757,8 +1104,17 @@ class Agent(nn.Module):
                 hidden, out_dim, out_std, activation, layers, ln=head_ln
             )
 
-        self.actor = make_head(int(self.nvec.sum()), actor_out_std, actor_layers)
-        if self.vf_nll:
+        if arch == "actcond":
+            self.actor = ActionConditionedHead(
+                hidden, self._nvec_list, out_std=actor_out_std
+            )
+        else:
+            self.actor = make_head(
+                int(self.nvec.sum()), actor_out_std, actor_layers
+            )
+        if self.vf_hl_gauss:
+            self.critic = make_head(self.vf_bins, 0.01, critic_layers)
+        elif self.vf_nll:
             # (mean, logvar); logvar starts at 0 so the initial variance is 1.
             self.critic = make_head(2, 1.0, critic_layers)
             final = (
@@ -843,8 +1199,26 @@ class Agent(nn.Module):
         event_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Raw (unmasked) action logits from the policy trunk and head."""
-        return self.actor(
-            self._actor_hidden(x, seqs, events, event_seats, event_mask)
+        hidden = self._actor_hidden(x, seqs, events, event_seats, event_mask)
+        if self.arch == "actcond":
+            return self.actor(hidden, x)
+        return self.actor(hidden)
+
+    def _hl_expected_value(self, logits: torch.Tensor) -> torch.Tensor:
+        probs = torch.softmax(logits, dim=-1)
+        return (probs * self.hl_centers).sum(dim=-1, keepdim=True)
+
+    def get_value_logits(
+        self,
+        x: torch.Tensor,
+        seqs: torch.Tensor | None = None,
+        events: torch.Tensor | None = None,
+        event_seats: torch.Tensor | None = None,
+        event_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Raw distributional critic logits ``(B, vf_bins)`` for HL-Gauss."""
+        return self.critic(
+            self._critic_hidden(x, seqs, events, event_seats, event_mask)
         )
 
     def get_value(
@@ -858,6 +1232,8 @@ class Agent(nn.Module):
         out = self.critic(
             self._critic_hidden(x, seqs, events, event_seats, event_mask)
         )
+        if self.vf_hl_gauss:
+            return self._hl_expected_value(out)
         return out[:, :1] if self.vf_nll else out
 
     def get_value_dist(
@@ -924,15 +1300,20 @@ class Agent(nn.Module):
         events: torch.Tensor | None = None,
         event_seats: torch.Tensor | None = None,
         event_mask: torch.Tensor | None = None,
+        *,
+        mask_inert_suit: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Return ``(action, logprob, entropy, value)``.
 
         ``action`` is ``(num_heads, batch)`` when given (the training path);
         the sampled action is returned as ``(batch, num_heads)``, matching the
-        reference script.
+        reference script.  When ``mask_inert_suit=True``, head 1's log-prob and
+        entropy are zeroed whenever the chosen template has <2 held suits (or
+        is a bomb/PASS/joker), preventing inert suit-head noise from polluting
+        PPO ratios and entropy bonuses.
         """
         hidden = self._actor_hidden(x, seqs, events, event_seats, event_mask)
-        logits = self.actor(hidden)
+        logits = self.actor(hidden, x) if self.arch == "actcond" else self.actor(hidden)
         nvec_list = self._nvec_list
         split_logits = torch.split(logits, nvec_list, dim=1)
         split_masks = torch.split(action_mask, nvec_list, dim=1)
@@ -946,15 +1327,31 @@ class Agent(nn.Module):
             )
         else:
             action = action.long()
-        logprob = torch.stack(
-            [
-                categorical.log_prob(head_action)
-                for head_action, categorical in zip(action, multi_categoricals)
-            ]
-        ).sum(0)
-        entropy = torch.stack(
-            [categorical.entropy() for categorical in multi_categoricals]
-        ).sum(0)
+        if mask_inert_suit and len(multi_categoricals) >= 2:
+            c2r, act_tr, act_elig = _suit_mask_tables(x.device)
+            tpl = action[0]
+            hand_counts = x[:, :54] @ c2r
+            top_r = act_tr[tpl]
+            suit_active = (
+                act_elig[tpl]
+                & (hand_counts.gather(1, top_r.unsqueeze(1)).squeeze(1) >= 1.5)
+            ).to(logits.dtype)
+            lp0 = multi_categoricals[0].log_prob(tpl)
+            lp1 = multi_categoricals[1].log_prob(action[1]) * suit_active
+            logprob = lp0 + lp1
+            ent0 = multi_categoricals[0].entropy()
+            ent1 = multi_categoricals[1].entropy() * suit_active
+            entropy = ent0 + ent1
+        else:
+            logprob = torch.stack(
+                [
+                    categorical.log_prob(head_action)
+                    for head_action, categorical in zip(action, multi_categoricals)
+                ]
+            ).sum(0)
+            entropy = torch.stack(
+                [categorical.entropy() for categorical in multi_categoricals]
+            ).sum(0)
         # The shared trunk (also the new O2 layouts) reuses the hidden state
         # it already computed for the policy; towers computes its independent
         # critic trunk here.
@@ -965,7 +1362,9 @@ class Agent(nn.Module):
                 self._critic_hidden(x, seqs, events, event_seats, event_mask)
             )
         )
-        if self.vf_nll:
+        if self.vf_hl_gauss:
+            value = self._hl_expected_value(value)
+        elif self.vf_nll:
             mean = value[:, 0]
             if self.vf_sample:
                 logvar = value[:, 1].clamp(-10.0, 10.0)
@@ -1034,6 +1433,10 @@ def save_agent(path: str | Path, agent: Agent, extra: dict[str, Any] | None = No
         "vf_nll": getattr(agent, "vf_nll", False),
         "vf_sample": getattr(agent, "vf_sample", False),
         "vf_outcome": getattr(agent, "vf_outcome", False),
+        "vf_hl_gauss": getattr(agent, "vf_hl_gauss", False),
+        "vf_bins": getattr(agent, "vf_bins", 51),
+        "vf_min": getattr(agent, "vf_min", -2.2),
+        "vf_max": getattr(agent, "vf_max", 2.2),
         "gn_groups": getattr(agent, "gn_groups", 8),
         "res_expansion": getattr(agent, "res_expansion", 3),
         "history_layout": history_layout(agent),
@@ -1090,6 +1493,10 @@ def load_agent(
         vf_nll=payload.get("vf_nll", False),
         vf_sample=payload.get("vf_sample", False),
         vf_outcome=payload.get("vf_outcome", False),
+        vf_hl_gauss=payload.get("vf_hl_gauss", False),
+        vf_bins=payload.get("vf_bins", 51),
+        vf_min=payload.get("vf_min", -2.2),
+        vf_max=payload.get("vf_max", 2.2),
         gn_groups=payload.get("gn_groups", 8),
         res_expansion=payload.get("res_expansion", 3),
     )

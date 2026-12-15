@@ -995,6 +995,37 @@ void vec_publish_learner(VecEnv *v, float *out_obs, float *out_mask_f32) {
     }
 }
 
+/* Publish privileged hidden state (110 floats/env) for training-only oracle critic:
+ *   [0..53]   opponent hand multi-hot
+ *   [54..107] remaining draw pile multi-hot
+ *   [108]     opponent hand points / 100
+ *   [109]     remaining draw pile points / 100
+ */
+void vec_publish_oracle(VecEnv *v, float *out_oracle) {
+    int opp = 1 - v->learner;
+    for (int i = 0; i < v->num_envs; ++i) {
+        const EnvState *e = &v->envs[i];
+        float *row = out_oracle + (size_t)i * 110;
+        memset(row, 0, 110 * sizeof(float));
+        uint64_t h = e->hands[opp];
+        int opp_pts = 0;
+        while (h) {
+            int cid = __builtin_ctzll(h);
+            row[cid] = 1.0f;
+            opp_pts += CARD_PTS[cid];
+            h &= h - 1;
+        }
+        int draw_pts = 0;
+        for (int p = e->draw_pos; p < NUM_CARDS; ++p) {
+            int cid = e->draw_pile[p];
+            row[54 + cid] = 1.0f;
+            draw_pts += CARD_PTS[cid];
+        }
+        row[108] = (float)((double)opp_pts / (double)TOTAL_POINTS);
+        row[109] = (float)((double)draw_pts / (double)TOTAL_POINTS);
+    }
+}
+
 /* Single-env query helpers for bit-exact parity testing */
 void vec_get_state_summary(
     const VecEnv *v,

@@ -14,7 +14,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 
-from .networks import Agent
+from .networks import Agent, BeliefAuxHead, CategoricalMasked, hl_gauss_loss
 
 __all__ = [
     "PPOConfig",
@@ -43,6 +43,10 @@ class PPOConfig:
     vf_decoupled: bool = False
     vf_outcome: bool = False
     outcome_coef: float = 1.0
+    mask_inert_suit: bool = False
+    vf_hl_gauss: bool = False
+    rnad_coef: float = 0.0
+    belief_aux_coef: float = 0.0
 
     @classmethod
     def from_args(cls, args: Any) -> "PPOConfig":
@@ -60,6 +64,10 @@ class PPOConfig:
             vf_decoupled=getattr(args, "vf_decoupled", False),
             vf_outcome=getattr(args, "vf_outcome", False),
             outcome_coef=getattr(args, "outcome_coef", 1.0),
+            mask_inert_suit=getattr(args, "mask_inert_suit", False),
+            vf_hl_gauss=getattr(args, "vf_hl_gauss", False),
+            rnad_coef=getattr(args, "rnad_coef", 0.0),
+            belief_aux_coef=getattr(args, "belief_aux_coef", 0.0),
         )
 
 
@@ -87,6 +95,11 @@ class RolloutBatch:
     #: rollout).  Always set/absent together.
     outcome_targets: torch.Tensor | None = None
     outcome_mask: torch.Tensor | None = None
+    #: Training-only privileged critic state ``(batch, oracle_dim)``, old
+    #: predictions ``(batch,)``, and target returns ``(batch,)``.
+    oracle_obs: torch.Tensor | None = None
+    oracle_values: torch.Tensor | None = None
+    oracle_returns: torch.Tensor | None = None
 
     @property
     def size(self) -> int:
@@ -108,6 +121,9 @@ class RolloutBatch:
         event_mask: torch.Tensor | None = None,
         outcome_targets: torch.Tensor | None = None,
         outcome_mask: torch.Tensor | None = None,
+        oracle_obs: torch.Tensor | None = None,
+        oracle_values: torch.Tensor | None = None,
+        oracle_returns: torch.Tensor | None = None,
     ) -> "RolloutBatch":
         """Collapse the ``(steps, envs, ...)`` storage into flat batches."""
         return cls(
@@ -143,6 +159,17 @@ class RolloutBatch:
             ),
             outcome_mask=(
                 None if outcome_mask is None else outcome_mask.reshape(-1)
+            ),
+            oracle_obs=(
+                None
+                if oracle_obs is None
+                else oracle_obs.reshape((-1, oracle_obs.shape[-1]))
+            ),
+            oracle_values=(
+                None if oracle_values is None else oracle_values.reshape(-1)
+            ),
+            oracle_returns=(
+                None if oracle_returns is None else oracle_returns.reshape(-1)
             ),
         )
 
@@ -236,6 +263,11 @@ def ppo_update(
     optimizer: torch.optim.Optimizer,
     batch: RolloutBatch,
     config: PPOConfig,
+    *,
+    oracle_critic: nn.Module | None = None,
+    oracle_optimizer: torch.optim.Optimizer | None = None,
+    reg_agent: Agent | None = None,
+    belief_head: BeliefAuxHead | None = None,
 ) -> dict[str, float]:
     """Run the clipped update over ``batch``; return this update's loss metrics."""
     minibatch_size = batch.size // config.num_minibatches
@@ -265,6 +297,7 @@ def ppo_update(
                 event_mask=(
                     None if batch.event_mask is None else batch.event_mask[mb_inds]
                 ),
+                mask_inert_suit=config.mask_inert_suit,
             )
             logratio = newlogprob - batch.logprobs[mb_inds]
             ratio = logratio.exp()
@@ -292,7 +325,29 @@ def ppo_update(
 
             # Value loss
             newvalue = newvalue.view(-1)
-            if config.vf_nll:
+            if config.vf_hl_gauss:
+                v_logits = agent.get_value_logits(
+                    batch.obs[mb_inds],
+                    seqs=None if batch.seqs is None else batch.seqs[mb_inds],
+                    events=None if batch.events is None else batch.events[mb_inds],
+                    event_seats=(
+                        None
+                        if batch.event_seats is None
+                        else batch.event_seats[mb_inds]
+                    ),
+                    event_mask=(
+                        None
+                        if batch.event_mask is None
+                        else batch.event_mask[mb_inds]
+                    ),
+                )
+                v_loss = hl_gauss_loss(
+                    v_logits,
+                    batch.returns[mb_inds],
+                    agent.hl_edges,
+                    agent.hl_sigma,
+                )
+            elif config.vf_nll:
                 # Amendment A2: heteroscedastic critic.  The head predicts
                 # (mean, logvar) and the loss is the Gaussian NLL; the clipped
                 # MSE (config.clip_vloss) is defined for the mean-only head
@@ -376,17 +431,100 @@ def ppo_update(
                         )
 
             entropy_loss = entropy.mean()
+            rnad_loss = torch.tensor(0.0, device=device)
+            if reg_agent is not None and config.rnad_coef > 0.0:
+                n0 = agent._nvec_list[0]
+                mb_obs = batch.obs[mb_inds]
+                mb_seqs = None if batch.seqs is None else batch.seqs[mb_inds]
+                mb_ev = None if batch.events is None else batch.events[mb_inds]
+                mb_es = (
+                    None
+                    if batch.event_seats is None
+                    else batch.event_seats[mb_inds]
+                )
+                mb_em = (
+                    None
+                    if batch.event_mask is None
+                    else batch.event_mask[mb_inds]
+                )
+                mask0 = batch.action_masks[mb_inds, :n0].to(torch.bool)
+                live_l0 = agent.policy_logits(
+                    mb_obs, mb_seqs, mb_ev, mb_es, mb_em
+                )[:, :n0]
+                with torch.no_grad():
+                    reg_l0 = reg_agent.policy_logits(
+                        mb_obs, mb_seqs, mb_ev, mb_es, mb_em
+                    )[:, :n0]
+                live_c0 = CategoricalMasked(logits=live_l0, masks=mask0)
+                reg_c0 = CategoricalMasked(logits=reg_l0, masks=mask0)
+                rnad_loss = (
+                    (live_c0.probs * (live_c0.logits - reg_c0.logits))
+                    .masked_fill(~mask0, 0.0)
+                    .sum(dim=-1)
+                    .mean()
+                )
+
+            belief_loss = torch.tensor(0.0, device=device)
+            if (
+                belief_head is not None
+                and config.belief_aux_coef > 0.0
+                and batch.oracle_obs is not None
+            ):
+                trunk_h = agent._actor_hidden(
+                    batch.obs[mb_inds],
+                    seqs=None if batch.seqs is None else batch.seqs[mb_inds],
+                    events=None if batch.events is None else batch.events[mb_inds],
+                    event_seats=(
+                        None
+                        if batch.event_seats is None
+                        else batch.event_seats[mb_inds]
+                    ),
+                    event_mask=(
+                        None
+                        if batch.event_mask is None
+                        else batch.event_mask[mb_inds]
+                    ),
+                )
+                belief_loss = belief_head.loss(
+                    trunk_h, batch.obs[mb_inds], batch.oracle_obs[mb_inds]
+                )
+
             loss = (
                 pg_loss
                 - config.ent_coef * entropy_loss
                 + v_loss * config.vf_coef
                 + config.outcome_coef * outcome_loss
+                + config.rnad_coef * rnad_loss
+                + config.belief_aux_coef * belief_loss
             )
 
             optimizer.zero_grad()
             loss.backward()
-            nn.utils.clip_grad_norm_(agent.parameters(), config.max_grad_norm)
+            if belief_head is not None:
+                nn.utils.clip_grad_norm_(
+                    list(agent.parameters()) + list(belief_head.parameters()),
+                    config.max_grad_norm,
+                )
+            else:
+                nn.utils.clip_grad_norm_(agent.parameters(), config.max_grad_norm)
             optimizer.step()
+
+            if (
+                oracle_critic is not None
+                and oracle_optimizer is not None
+                and batch.oracle_obs is not None
+                and batch.oracle_returns is not None
+            ):
+                ov_pred = oracle_critic(
+                    batch.obs[mb_inds], batch.oracle_obs[mb_inds]
+                ).view(-1)
+                ov_loss = 0.5 * ((ov_pred - batch.oracle_returns[mb_inds]) ** 2).mean()
+                oracle_optimizer.zero_grad()
+                ov_loss.backward()
+                nn.utils.clip_grad_norm_(
+                    oracle_critic.parameters(), config.max_grad_norm
+                )
+                oracle_optimizer.step()
 
         if config.target_kl is not None and approx_kl > config.target_kl:
             break

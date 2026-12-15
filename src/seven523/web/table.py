@@ -273,6 +273,7 @@ class TableSession:
         self.state: GameState | None = None
         self.human_seat = 0
         self.opponent: Opponent | None = None
+        self.opponent_is_custom = False
         self.seed: int | None = None
         self.names: list[str] = ["你", "对手"]
         self.log: list[dict[str, Any]] = []
@@ -489,12 +490,102 @@ class TableSession:
 
         return build
 
+    def local_checkpoints(self) -> list[dict[str, Any]]:
+        """Discover local ``runs/**/agent.pt`` checkpoints for free play."""
+        root = Path.cwd().resolve()
+        runs_dir = root / "runs"
+        if not runs_dir.is_dir():
+            return []
+        found: list[tuple[float, dict[str, Any]]] = []
+        manifest_specs = {
+            opponent.spec for opponent in self.opponents if opponent.spec
+        }
+        for path in runs_dir.rglob("agent.pt"):
+            if not path.is_file():
+                continue
+            try:
+                rel = path.relative_to(root).as_posix()
+            except ValueError:
+                continue
+            run_name = path.parent.name
+            if run_name.startswith(("smoke_", "bench_")):
+                continue
+            spec = f"ckpt:{rel}"
+            if spec in manifest_specs:
+                continue
+            clean_id = run_name.split("__", 1)[0]
+            group = (
+                path.parent.parent.name
+                if path.parent.parent != runs_dir
+                else "runs"
+            )
+            try:
+                mtime = path.stat().st_mtime
+            except OSError:
+                mtime = 0.0
+            found.append(
+                (
+                    mtime,
+                    {
+                        "id": clean_id,
+                        "run": run_name,
+                        "group": group,
+                        "path": rel,
+                        "spec": spec,
+                        "mtime": int(mtime),
+                    },
+                )
+            )
+        found.sort(key=lambda item: item[0], reverse=True)
+        return [entry for _, entry in found[:40]]
+
+    def _resolve_custom_opponent(
+        self, custom_spec: str, custom_label: str | None = None
+    ) -> Opponent:
+        """Validate a user-chosen ``ckpt:<path>`` spec inside the workspace."""
+        spec = custom_spec.strip()
+        if not spec.startswith("ckpt:"):
+            raise WebError("自定义对手必须以 ckpt: 开头（例如 ckpt:runs/.../agent.pt）")
+        raw_path = spec[5:].strip()
+        if not raw_path:
+            raise WebError("自定义 ckpt 路径不能为空")
+        root = Path.cwd().resolve()
+        candidate = (root / raw_path).resolve()
+        try:
+            rel = candidate.relative_to(root)
+        except ValueError as exc:
+            raise WebError("自定义 ckpt 必须位于当前项目目录内") from exc
+        if candidate.suffix != ".pt" or not candidate.is_file():
+            raise WebError(f"找不到 checkpoint 文件：{raw_path}")
+        label = (custom_label or "").strip()
+        if not label:
+            parent_name = candidate.parent.name
+            label = (
+                parent_name.split("__", 1)[0]
+                if candidate.name == "agent.pt" and parent_name
+                else candidate.stem
+            )
+        return Opponent(id=label[:48], mu=0.0, spec=f"ckpt:{rel.as_posix()}")
+
     def _start_free(self, request: Mapping[str, Any]) -> None:
         self.reset()
-        opponent_id = str(request.get("opponent_id") or "random")
-        opponent = self.opponent_by_id.get(opponent_id)
-        if opponent is None:
-            raise WebError(f"未知对手 {opponent_id!r}")
+        custom_spec = request.get("custom_spec")
+        is_custom = False
+        if custom_spec not in (None, ""):
+            if not isinstance(custom_spec, str):
+                raise WebError("custom_spec 需要是字符串")
+            custom_label = request.get("custom_label")
+            opponent = self._resolve_custom_opponent(
+                custom_spec,
+                custom_label if isinstance(custom_label, str) else None,
+            )
+            is_custom = True
+        else:
+            opponent_id = str(request.get("opponent_id") or "random")
+            found_opp = self.opponent_by_id.get(opponent_id)
+            if found_opp is None:
+                raise WebError(f"未知对手 {opponent_id!r}")
+            opponent = found_opp
         require_torch(opponent.spec, opponent.id)
         try:
             seat = int(request.get("seat", 0))
@@ -518,6 +609,7 @@ class TableSession:
         self.mode = "free"
         self.human_seat = seat
         self.opponent = opponent
+        self.opponent_is_custom = is_custom
         self.seed = seed
         self.search = search
         self.free_policy = policy
@@ -985,6 +1077,7 @@ class TableSession:
                         "sigma": self.opponent.sigma,
                         "anchor": bool(self.opponent.anchor),
                         "spec": self.opponent.spec,
+                        **({"custom": True} if self.opponent_is_custom else {}),
                     }
                 ),
                 "seed": self.seed,
