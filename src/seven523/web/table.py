@@ -220,6 +220,7 @@ class TableSession:
         anchors: Mapping[str, float],
         prior: TracePrior | None,
         search_configs: Mapping[str, Mapping[str, Any]] | None = None,
+        opponent_labels: Mapping[str, str] | None = None,
         rules: Rules = DEFAULT_RULES,
         rng: random.Random | None = None,
         run_id: str | None = None,
@@ -233,6 +234,12 @@ class TableSession:
         self.search_configs = {
             str(id_): dict(config)
             for id_, config in (search_configs or {}).items()
+        }
+        #: Optional human-friendly display labels per opponent id.
+        self.opponent_labels = {
+            str(id_): str(label).strip()
+            for id_, label in (opponent_labels or {}).items()
+            if str(label).strip()
         }
         self.anchors = {str(key): float(value) for key, value in anchors.items()}
         self.prior = prior
@@ -267,6 +274,14 @@ class TableSession:
             and entry.get("id") is not None
             and "search_config" in entry
         }
+        opponent_labels = {
+            str(entry["id"]): str(entry["label"]).strip()
+            for entry in manifest.get("subjects") or []
+            if isinstance(entry, Mapping)
+            and entry.get("id") is not None
+            and isinstance(entry.get("label"), str)
+            and entry["label"].strip()
+        }
         prior = None
         if web_config.prior is not None:
             prior = TracePrior.load(web_config.prior)
@@ -276,6 +291,7 @@ class TableSession:
             anchors=anchors,
             prior=prior,
             search_configs=search_configs,
+            opponent_labels=opponent_labels,
         )
         session.manifest_warnings = [str(warning.message) for warning in caught]
         return session
@@ -321,12 +337,21 @@ class TableSession:
 
     # -- config ------------------------------------------------------------
 
+    def opponent_label(self, opponent_id: str) -> str:
+        """Display label for ``opponent_id`` (falls back to the raw id)."""
+        return self.opponent_labels.get(opponent_id, opponent_id)
+
     def config_document(self) -> dict[str, Any]:
         """The ``GET /api/config`` payload: the pool, prior and capabilities."""
         with self.lock:
             opponents = [
                 {
                     "id": opponent.id,
+                    **(
+                        {"label": self.opponent_labels[opponent.id]}
+                        if opponent.id in self.opponent_labels
+                        else {}
+                    ),
                     "mu": opponent.mu,
                     "sigma": opponent.sigma,
                     "anchor": bool(opponent.anchor),
@@ -688,7 +713,11 @@ class TableSession:
         self.search = search
         self.free_policy = policy
         self.show_estimate = show_estimate
-        self.names = seat_names(seat, self.rules.num_players, opponent.id)
+        self.names = seat_names(
+            seat,
+            self.rules.num_players,
+            opponent.id if is_custom else self.opponent_label(opponent.id),
+        )
         self.game_index = 1
         self.games_total = 1
         self.begin_match(Match(self.rules, policies, rng=random.Random(seed)))
@@ -1194,6 +1223,12 @@ class TableSession:
                     if self.opponent is None
                     else {
                         "id": self.opponent.id,
+                        **(
+                            {"label": self.opponent_labels[self.opponent.id]}
+                            if not self.opponent_is_custom
+                            and self.opponent.id in self.opponent_labels
+                            else {}
+                        ),
                         "mu": self.opponent.mu,
                         "sigma": self.opponent.sigma,
                         "anchor": bool(self.opponent.anchor),
@@ -1328,7 +1363,9 @@ class _PlacementDriver:
             table.seed = scheduled.seed
             table.human_seat = scheduled.seat
             table.names = seat_names(
-                scheduled.seat, session.rules.num_players, scheduled.opponent.id
+                scheduled.seat,
+                session.rules.num_players,
+                table.opponent_label(scheduled.opponent.id),
             )
             table.begin_match(match, self.current.record)
             table.advance()

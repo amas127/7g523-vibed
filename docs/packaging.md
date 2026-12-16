@@ -10,16 +10,16 @@
 
 已按当前 active-only probit-MLE 联合拟合（`traces/pool10/manifest.json`）导出全量 `fp16` `.npz` 权重与轨迹先验（`prior.json`）：
 
-| 对手 ID | Probit-MLE μ | 模式 | 权重文件 |
-|---|---:|---|---|
-| `random` | 0.0 | 脚本基准锚 | — |
-| `lvl1` | 81.6 | 纯 NumPy | `models/lvl1.npz` (103 KiB) |
-| `lvl2` | 108.0 | 纯 NumPy | `models/lvl2.npz` (103 KiB) |
-| `lvl3` | 122.0 | 纯 NumPy | `models/lvl3.npz` (103 KiB) |
-| `lvl4` | 169.1 | 纯 NumPy | `models/lvl4.npz` (104 KiB) |
-| `bres221_9M` | 197.9 | 纯 NumPy + outcome 头 | `models/bres221_9M.npz` (36 KiB) |
-| `F1_actcond_h512_40m` | 265.4 | 纯 NumPy（ActCond h512） | `models/F1_actcond_h512_40m.npz` (3.3 MiB) |
-| `search_F1_actcond_h512_40m` | 272.0 | C99 Expectimax + 精确终局 | 复用 `models/F1_actcond_h512_40m.npz` + `_fastmcts.dll` |
+| 界面显示名称 | 内部 ID | Probit-MLE μ | 模式 | 权重文件 |
+|---|---|---:|---|---|
+| `Lv.0 随机` | `lv0` | 0.0 | 脚本基准锚 | — |
+| `Lv.1 入门` | `lv1` | 81.6 | 纯 NumPy | `models/lvl1.npz` (103 KiB) |
+| `Lv.2 初级` | `lv2` | 108.0 | 纯 NumPy | `models/lvl2.npz` (104 KiB) |
+| `Lv.3 中级` | `lv3` | 122.0 | 纯 NumPy | `models/lvl3.npz` (104 KiB) |
+| `Lv.4 进阶` | `lv4` | 169.1 | 纯 NumPy | `models/lvl4.npz` (104 KiB) |
+| `Lv.5 高手` | `lv5` | 197.9 | 纯 NumPy + outcome 头 | `models/bres221_9M.npz` (37 KiB) |
+| `Lv.6 大师` | `lv6` | 265.4 | 纯 NumPy（ActCond h512） | `models/F1_actcond_h512_40m.npz` (3.3 MiB) |
+| `Lv.7 地狱` | `lv7` | 272.0 | C99 Expectimax + 精确终局 | 复用 `models/F1_actcond_h512_40m.npz` + `_fastmcts.dll` |
 
 ## 目录结构
 

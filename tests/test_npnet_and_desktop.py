@@ -302,24 +302,22 @@ def test_production_bundle_all_eight_opponents_and_placement_torch_free(
     )
     table = TableSession.from_config(cfg)
     ids = {o.id for o in table.opponents}
-    expected = {
-        "random",
-        "lvl1",
-        "lvl2",
-        "lvl3",
-        "lvl4",
-        "bres221_9M",
-        "F1_actcond_h512_40m",
-    }
+    expected = {"lv0", "lv1", "lv2", "lv3", "lv4", "lv5", "lv6"}
     if load_mcts_lib() is not None:
-        expected.add("search_F1_actcond_h512_40m")
+        expected.add("lv7")
     assert expected <= ids
 
-    # Live readout on bres221_9M (has vf_outcome -> win_prob is not None).
+    labels = {e["id"]: e.get("label") for e in table.config_document()["opponents"]}
+    assert labels["lv0"] == "Lv.0 随机"
+    assert labels["lv6"] == "Lv.6 大师"
+    if load_mcts_lib() is not None:
+        assert labels["lv7"] == "Lv.7 地狱"
+
+    # Live readout on lv5 (bres221_9M, has vf_outcome -> win_prob is not None).
     table.start(
         {
             "mode": "free",
-            "opponent_id": "bres221_9M",
+            "opponent_id": "lv5",
             "seat": 1,
             "seed": 12,
             "use_search": False,
@@ -328,6 +326,8 @@ def test_production_bundle_all_eight_opponents_and_placement_torch_free(
     )
     snap = table.snapshot()
     assert snap["phase"] in ("human", "round_over")
+    assert snap["opponent"]["label"] == "Lv.5 高手"
+    assert snap["names"][0] == "Lv.5 高手"
     assert snap["model_estimate"] is not None
     assert snap["model_estimate"]["win_prob"] is not None
     table.quit_session()

@@ -95,6 +95,17 @@ function baseCkptPath(spec) {
   return null;
 }
 
+function oppLabel(entryOrId) {
+  if (!entryOrId) return "";
+  if (typeof entryOrId === "object") {
+    return entryOrId.label || oppLabel(entryOrId.id);
+  }
+  const id = String(entryOrId);
+  const opps = (S.cfg && S.cfg.opponents) || [];
+  const found = opps.find((o) => o.id === id);
+  return (found && found.label) || id;
+}
+
 function unifiedLadderModels() {
   const opps = (S.cfg && S.cfg.opponents) || [];
   const byKey = new Map();
@@ -103,10 +114,21 @@ function unifiedLadderModels() {
     const spec = entry.spec || "";
     const isSearch = spec.startsWith("rolloutt:");
     const ckpt = baseCkptPath(spec);
-    const key = ckpt ? `ckpt:${ckpt}` : `id:${entry.id}`;
+    // If a search rung has its own explicit player-facing label (e.g. "Lv.7 地狱"),
+    // render it as its own top-level difficulty card instead of merging it
+    // under the raw model's card.
+    const standaloneLabelledSearch = isSearch && Boolean(entry.label);
+    const key = ckpt && !standaloneLabelledSearch ? `ckpt:${ckpt}` : `id:${entry.id}`;
     let group = byKey.get(key);
     if (!group) {
-      group = { key, id: entry.id, raw: null, search: null, anchor: Boolean(entry.anchor) };
+      group = {
+        key,
+        id: entry.id,
+        label: entry.label || entry.id,
+        raw: null,
+        search: null,
+        anchor: Boolean(entry.anchor),
+      };
       byKey.set(key, group);
       order.push(group);
     }
@@ -114,16 +136,21 @@ function unifiedLadderModels() {
       // Keep the highest-mu search variant if multiple exist for the same ckpt.
       if (!group.search || Number(entry.mu || 0) >= Number(group.search.mu || 0)) {
         group.search = entry;
+        if (!group.raw) {
+          group.label = entry.label || entry.id.replace(/^search_/, "");
+        }
       }
     } else {
       group.raw = entry;
       group.id = entry.id;
+      group.label = entry.label || entry.id;
       if (entry.anchor) group.anchor = true;
     }
   });
   order.forEach((g) => {
     if (!g.raw && g.search) {
       g.id = g.search.id.replace(/^search_/, "");
+      g.label = g.search.label || g.id;
     }
     g.maxMu = Math.max(
       g.raw ? Number(g.raw.mu || 0) : -Infinity,
@@ -389,8 +416,8 @@ function modeBar(snap) {
   const opp = snap.opponent;
   const oppBadge = opp
     ? opp.custom
-      ? `<span class="badge green">模型 ${esc(opp.id)}</span>`
-      : `<span class="badge">对手 ${esc(opp.id)} · μ${round2(opp.mu)}</span>`
+      ? `<span class="badge green">模型 ${esc(oppLabel(opp))}</span>`
+      : `<span class="badge">对手 ${esc(oppLabel(opp))} · μ${round2(opp.mu)}</span>`
     : "";
   const searchBadge =
     snap.mode === "free" && opp && !opp.anchor
@@ -523,7 +550,7 @@ function placementPanel(snap) {
     .slice(-6)
     .map(
       (r) =>
-        `<div class="record-row"><span>#${r.index + 1} ${esc(r.opponent_id)} · ${r.seat}号位</span>` +
+        `<div class="record-row"><span>#${r.index + 1} ${esc(oppLabel(r.opponent_id))} · ${r.seat}号位</span>` +
         `<span class="${r.result === "win" ? "w" : r.result === "loss" ? "l" : "d"}">` +
         `${r.scores[r.seat]}:${r.scores[1 - r.seat]} ${r.result === "win" ? "胜" : r.result === "loss" ? "负" : "平"}</span></div>`
     )
@@ -536,7 +563,7 @@ function placementPanel(snap) {
     (est
       ? `<div class="metric"><span>当前估计</span><b>${fmt(est.mu)}</b></div>` +
         `<div class="metric"><span>95% CI</span><b>± ${fmt(est.ci_half_width)}</b></div>` +
-        `<div class="metric"><span>最近档</span><b>${esc((est.nearest_level || {}).id || "—")} (${fmt((est.nearest_level || {}).mu)})</b></div>` +
+        `<div class="metric"><span>最近档</span><b>${esc(oppLabel((est.nearest_level || {}).id) || "—")} (${fmt((est.nearest_level || {}).mu)})</b></div>` +
         `<div class="metric"><span>状态</span><b>${est.provisional ? "临时 provisional" : "已达 ±50"}</b></div>`
       : `<small>第一局结束后给出双通道估计。</small>`) +
     (rows ? `<div class="record-list">${rows}</div>` : "") +
@@ -1000,11 +1027,11 @@ function renderHome() {
   const engineBadgeClass = torch || npnet ? "green" : "red";
   const engineBadgeText = torch ? "PyTorch 就绪" : npnet ? "内置 AI 推理就绪" : "无推理引擎（仅 Random）";
   const quickTargetLabel = preferLadder
-    ? `一键挑战 ${topLadder.id} (μ ${round2(topLadder.mu)})`
+    ? `一键挑战 ${oppLabel(topLadder)} (μ ${round2(topLadder.mu)})`
     : champ
       ? `一键挑战 ${champ.id}`
       : topLadder
-        ? `快速开局 · ${topLadder.id}`
+        ? `快速开局 · ${oppLabel(topLadder)}`
         : "快速开局";
   return (
     `<div class="screen"><div class="wrap">` +
@@ -1127,8 +1154,8 @@ function renderFreeSetup() {
       const pct = Math.max(4, Math.min(100, Math.round((100 * Math.max(0, group.maxMu)) / maxMu)));
       const isTop = group.maxMu >= 260;
       return (
-        `<button class="opp-card ${isTop ? "featured" : ""} ${selected ? "selected" : ""}" data-opp="${esc(primaryId)}" title="${esc(group.id)}" ${unavailable ? "disabled" : ""}>` +
-        `<div class="id">${esc(group.id)}</div>` +
+        `<button class="opp-card ${isTop ? "featured" : ""} ${selected ? "selected" : ""}" data-opp="${esc(primaryId)}" title="${esc(group.label || group.id)}" ${unavailable ? "disabled" : ""}>` +
+        `<div class="id">${esc(group.label || group.id)}</div>` +
         `<div class="mu-row">${pills.join("")}</div>` +
         `<div class="tag">${tag}</div>` +
         `<div class="mu-bar"><i style="width:${pct}%"></i></div>` +
@@ -1141,7 +1168,7 @@ function renderFreeSetup() {
   const isAnchorSelected = !s.customSpec && Boolean(activeGroup && activeGroup.anchor);
   const currentSelectionLabel = s.customSpec
     ? `模型：${s.customLabel || s.customSpec}`
-    : `模型：${activeGroup ? activeGroup.id : s.opponent}`;
+    : `模型：${activeGroup ? (activeGroup.label || activeGroup.id) : oppLabel(s.opponent)}`;
 
   return (
     `<div class="screen"><div class="wrap">` +
@@ -1311,7 +1338,7 @@ function renderResult() {
     `<div class="big-outcome ${humanWon ? "win" : oppWon ? "loss" : ""}">${aborted ? "本局已中止" : esc(result.outcome || "对局结束")}</div>` +
     `<div class="scores">${scores.map((score, seat) => `<div>${esc(snap.names[seat])} <b>${score}</b></div>`).join("")}</div>` +
     `<dl class="kv">` +
-    `<dt>对手</dt><dd>${esc(opp.id)}${opp.custom ? "（本地模型）" : ` (μ ${round2(opp.mu)})`}</dd>` +
+    `<dt>对手</dt><dd>${esc(oppLabel(opp))}${opp.custom ? "（本地模型）" : ` (μ ${round2(opp.mu)})`}</dd>` +
     `<dt>你的座位</dt><dd>${snap.human_seat} 号位</dd>` +
     `<dt>发牌种子</dt><dd>${snap.seed == null ? "—" : snap.seed}</dd>` +
     (snap.search ? `<dt>搜索配置</dt><dd>${esc(searchLabel(snap.search))}</dd>` : "") +
@@ -1337,7 +1364,7 @@ function renderRound() {
   const rows = records
     .map(
       (r) =>
-        `<tr><td>#${r.index + 1}</td><td>${esc(r.opponent_id)} (μ${round2(r.opponent_mu)})</td>` +
+        `<tr><td>#${r.index + 1}</td><td>${esc(oppLabel(r.opponent_id))} (μ${round2(r.opponent_mu)})</td>` +
         `<td>${r.seat} 号位</td><td>${r.scores[r.seat]}:${r.scores[1 - r.seat]}</td>` +
         `<td>${r.result === "win" ? "胜" : r.result === "loss" ? "负" : "平"}</td></tr>`
     )
@@ -1345,10 +1372,10 @@ function renderRound() {
   return (
     `<div class="screen"><div class="wrap"><div class="result-card">` +
     `<div class="big-outcome ${last.result === "win" ? "win" : last.result === "loss" ? "loss" : ""}">第 ${(last.index || 0) + 1}/${p.games_total} 局 · ${label}</div>` +
-    `<div class="scores"><div>你 <b>${(last.scores || [])[last.seat]}</b></div><div>${esc(last.opponent_id)} <b>${(last.scores || [])[1 - last.seat]}</b></div></div>` +
+    `<div class="scores"><div>你 <b>${(last.scores || [])[last.seat]}</b></div><div>${esc(oppLabel(last.opponent_id))} <b>${(last.scores || [])[1 - last.seat]}</b></div></div>` +
     `<div class="modebar" style="padding:4px 0">` +
     `<span class="badge gold">当前估计 ${est ? fmt(est.mu) + " ± " + fmt(est.ci_half_width) : "—"}</span>` +
-    (est && est.nearest_level ? `<span class="badge">最近档 ${esc(est.nearest_level.id)} (${fmt(est.nearest_level.mu)})</span>` : "") +
+    (est && est.nearest_level ? `<span class="badge">最近档 ${esc(oppLabel(est.nearest_level.id))} (${fmt(est.nearest_level.mu)})</span>` : "") +
     maybeProbabilisticTag(est) +
     `</div>` +
     `<div class="bar"><i style="width:${p.games_total ? Math.round((100 * p.games_played) / p.games_total) : 0}%"></i></div>` +
@@ -1474,7 +1501,7 @@ function renderPlacementSummary() {
   const rows = (report.plan && report.plan.played ? report.plan.played : [])
     .map(
       (r) =>
-        `<tr><td>#${r.index + 1}</td><td>${esc(r.opponent_id)}</td><td>${r.seat}</td>` +
+        `<tr><td>#${r.index + 1}</td><td>${esc(oppLabel(r.opponent_id))}</td><td>${r.seat}</td>` +
         `<td>${r.scores[r.seat]}:${r.scores[1 - r.seat]}</td><td>${r.result === "win" ? "胜" : r.result === "loss" ? "负" : "平"}</td>` +
         `<td>${r.posterior_mu == null ? "—" : fmt(r.posterior_mu)}</td></tr>`
     )
@@ -1485,7 +1512,7 @@ function renderPlacementSummary() {
     `<div class="ci-big">${fmt(human.mu)} ± ${fmt(human.ci_half_width)}<small> （95% CI，${human.n} 局）</small></div>` +
     `<div class="modebar" style="padding:6px 0">` +
     `<span class="badge gold">${bandLabel}</span>` +
-    `<span class="badge">最近档 ${esc(nearest.id || "—")} (${fmt(nearest.mu)})</span>` +
+    `<span class="badge">最近档 ${esc(oppLabel(nearest.id) || "—")} (${fmt(nearest.mu)})</span>` +
     `<span class="badge">停止原因 ${esc((report.stop || {}).reason || "—")}</span>` +
     `</div>` +
     `<dl class="kv">` +
@@ -1804,6 +1831,12 @@ function bindEvents() {
       S.setup.customSpec = "";
       S.setup.customLabel = "";
       S.setup.opponent = oppEl.dataset.opp;
+      const pickedGroup = selectedModelGroup();
+      if (pickedGroup && !pickedGroup.raw && pickedGroup.search) {
+        S.setup.useSearch = true;
+      } else if (pickedGroup && pickedGroup.raw && !pickedGroup.search) {
+        S.setup.useSearch = false;
+      }
       applyPinnedSearch(S.setup.opponent);
       render();
       return;
