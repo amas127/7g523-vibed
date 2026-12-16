@@ -519,6 +519,10 @@ class TableSession:
         manifest_specs = {
             opponent.spec for opponent in self.opponents if opponent.spec
         }
+        for sc in self.search_configs.values():
+            ro = sc.get("rollout_opponent")
+            if isinstance(ro, str) and ro:
+                manifest_specs.add(ro)
         runs_dir = root / "runs"
         if runs_dir.is_dir():
             for path in runs_dir.rglob("agent.pt"):

@@ -38,26 +38,18 @@ EXPECTED_IDS = [
     "lvl2",
     "lvl3",
     "lvl4",
-    "ws_s2",
-    "pself_s2",
-    "w2m_low",
-    "w2m_plain",
-    "w2m_ctl",
+    "bres221_9M",
+    "F1_actcond_h512_40m",
 ]
 
-#: Rounded homoscedastic probit-MLE manifest levels of the 2026-09-29
-#: ``search_leafq`` joint republish (T17 values 83/107/148/185 and the
-#: pre-search table 85/114/134/188/186/187/190/190/191 are superseded).
+#: Rounded homoscedastic probit-MLE manifest levels.
 EXPECTED_STRENGTHS = {
     "lvl1": "85（w2m）",
     "lvl2": "110（w2m）",
     "lvl3": "126（w2m）",
     "lvl4": "181（w2m）",
-    "ws_s2": "183（w2m）",
-    "pself_s2": "183（w2m）",
-    "w2m_low": "186（w2m）",
-    "w2m_plain": "186（w2m）",
-    "w2m_ctl": "187（w2m）",
+    "bres221_9M": "196（probit-MLE）",
+    "F1_actcond_h512_40m": "263（probit-MLE）",
 }
 
 

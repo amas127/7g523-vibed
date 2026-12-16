@@ -1204,6 +1204,29 @@ class Agent(nn.Module):
             return self.actor(hidden, x)
         return self.actor(hidden)
 
+    def policy_logits_and_value(
+        self,
+        x: torch.Tensor,
+        seqs: torch.Tensor | None = None,
+        events: torch.Tensor | None = None,
+        event_seats: torch.Tensor | None = None,
+        event_mask: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Single trunk pass returning ``(raw_logits, value_1d)`` for search."""
+        hidden = self._actor_hidden(x, seqs, events, event_seats, event_mask)
+        logits = self.actor(hidden, x) if self.arch == "actcond" else self.actor(hidden)
+        critic_hidden = (
+            hidden
+            if self.arch != "towers"
+            else self._critic_hidden(x, seqs, events, event_seats, event_mask)
+        )
+        val = self.critic(critic_hidden)
+        if self.vf_hl_gauss:
+            val = self._hl_expected_value(val)
+        elif self.vf_nll:
+            val = val[:, :1]
+        return logits, val.squeeze(-1)
+
     def _hl_expected_value(self, logits: torch.Tensor) -> torch.Tensor:
         probs = torch.softmax(logits, dim=-1)
         return (probs * self.hl_centers).sum(dim=-1, keepdim=True)

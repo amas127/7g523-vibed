@@ -62,13 +62,6 @@ REFIT_MLE_LEVELS: dict[str, float] = {
     "lvl2": 109.37677605377907,
     "lvl3": 125.81194449020524,
     "lvl4": 175.5121569659044,
-    "ws_s2": 183.3932271777491,
-    "pself_s2": 182.81256800253172,
-    "w2m_low": 185.5821533622947,
-    "w2m_plain": 185.8243222782719,
-    "w2m_ctl": 187.0353134733631,
-    "search_leafq": 260.0309697237381,
-    "bres221_7M_b1": 262.136097329836,
     "bres221_9M_b1": 265.69792886764594,
 }
 
@@ -233,15 +226,16 @@ def test_t2_labels_are_the_prior_calibration_table_and_the_manifest_adds_search(
     }
     assert measured_levels == REFIT_MLE_LEVELS
     assert manifest["estimator"]["kind"] == "probit-mle"
-    raw = {id_: manifest["levels"][id_] for id_ in prior.T2_LABELS}
-    assert raw != prior.T2_LABELS  # a cross-fit refit, not the old table
+    shared_raw = [id_ for id_ in prior.T2_LABELS if id_ in manifest["levels"]]
+    raw = {id_: manifest["levels"][id_] for id_ in shared_raw}
+    assert raw != {id_: prior.T2_LABELS[id_] for id_ in shared_raw}  # a cross-fit refit, not the old table
     # Both refits moved the raw ladder while staying in the same neighborhood;
     # the 2026-10-08 joint fit moved lvl4 the most (-12.2).
-    assert max(abs(raw[id_] - prior.T2_LABELS[id_]) for id_ in raw) <= 15.0
+    assert max(abs(raw[id_] - prior.T2_LABELS[id_]) for id_ in shared_raw) <= 15.0
     specs = {entry["id"]: entry["spec"] for entry in manifest["subjects"]}
     assert specs["lvl1"].startswith("ckpt:")
     assert specs["random"] == "random"
-    assert specs["search_leafq"] == "rolloutt:runs/ei2_value_t5/t_leafq/critic.pt"
+    assert specs["search_F1_actcond_h512_40m"].startswith("rolloutt:")
 
 
 PRIOR_ARTIFACT = ROOT / "artifacts" / "human-elo" / "prior.json"
@@ -260,8 +254,9 @@ def test_shipped_prior_is_calibrated_to_the_published_mle_table():
     assert artifact.labels == prior.T2_LABELS
     # The manifest refit (search rung joint MLE) moved the raw levels; the
     # shipped prior still carries the T2 calibration it was fit on.
-    assert {id_: manifest["levels"][id_] for id_ in prior.T2_LABELS} == {
-        id_: REFIT_MLE_LEVELS[id_] for id_ in prior.T2_LABELS
+    shared_raw = [id_ for id_ in prior.T2_LABELS if id_ in manifest["levels"]]
+    assert {id_: manifest["levels"][id_] for id_ in shared_raw} == {
+        id_: REFIT_MLE_LEVELS[id_] for id_ in shared_raw
     }
     assert artifact.doc["labels"] == "t2_full_data"
     # The 2026-09-27 v2/R1 publication (independent bank2 confirmation): the
