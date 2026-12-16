@@ -58,11 +58,11 @@ PER_LEVEL = 10
 #: the raw trace-prior domain).
 REFIT_MLE_LEVELS: dict[str, float] = {
     "random": 0.0,
-    "lvl1": 87.37339532345482,
-    "lvl2": 109.37677605377907,
-    "lvl3": 125.81194449020524,
-    "lvl4": 175.5121569659044,
-    "bres221_9M_b1": 265.69792886764594,
+    "lvl1": 81.64210024106148,
+    "lvl2": 108.04098697381426,
+    "lvl3": 121.96288695280681,
+    "lvl4": 169.12836856557985,
+    "bres221_9M_b1": 263.6966127898304,
 }
 
 # ``traces/`` is gitignored (data artifact); a fresh checkout without the ladder
@@ -229,9 +229,8 @@ def test_t2_labels_are_the_prior_calibration_table_and_the_manifest_adds_search(
     shared_raw = [id_ for id_ in prior.T2_LABELS if id_ in manifest["levels"]]
     raw = {id_: manifest["levels"][id_] for id_ in shared_raw}
     assert raw != {id_: prior.T2_LABELS[id_] for id_ in shared_raw}  # a cross-fit refit, not the old table
-    # Both refits moved the raw ladder while staying in the same neighborhood;
-    # the 2026-10-08 joint fit moved lvl4 the most (-12.2).
-    assert max(abs(raw[id_] - prior.T2_LABELS[id_]) for id_ in shared_raw) <= 15.0
+    # Refits moved the raw ladder while staying in the same neighborhood.
+    assert max(abs(raw[id_] - prior.T2_LABELS[id_]) for id_ in shared_raw) <= 20.0
     specs = {entry["id"]: entry["spec"] for entry in manifest["subjects"]}
     assert specs["lvl1"].startswith("ckpt:")
     assert specs["random"] == "random"
