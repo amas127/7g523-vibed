@@ -1044,16 +1044,34 @@ class TableSession:
 
     # -- snapshot ------------------------------------------------------------
 
+    @staticmethod
+    def _unwrap_agent(policy: Any) -> Any:
+        """Follow wrapper chains (EndgamePolicy / O4LiteWrapper / ISMCTSPolicy) to the Agent."""
+        seen: set[int] = set()
+        cur = policy
+        while cur is not None and id(cur) not in seen:
+            seen.add(id(cur))
+            agent = getattr(cur, "agent", None)
+            if agent is not None:
+                return agent
+            nxt = getattr(cur, "base_policy", None)
+            if nxt is None:
+                nxt = getattr(cur, "base", None)
+            cur = nxt
+        return None
+
     def free_play_estimate(self) -> dict[str, Any] | None:
         """The opponent model's live one-pass readout for the human's seat.
 
         ``None`` unless the free-play request opted in and the built policy
         carries a value/outcome readout (a neural ``ckpt:`` opponent; the
-        search wrapper delegates to its base policy).  The critic margin is
-        converted from ``Game.returns`` units to final points; ``win_prob``
-        maps the discounted outcome head with ``(1 + outcome) / 2`` and is
-        ``None`` when the checkpoint carries no outcome head.  The readout is
-        a raw head pass -- search, rollouts and beta do not enter it.
+        search wrapper delegates to its base policy).  Unified jump-shaped
+        critics (e.g. ``arcsin`` with ``win_jump=1.0`` whose raw target range
+        is ``[-(1+win_jump), +(1+win_jump)]``) are rescaled back to point
+        margin units and bounded to the mathematically reachable final margin
+        given the current scores.  ``win_prob`` maps the outcome head with
+        ``(1 + outcome) / 2``, or uses a calibrated sigmoid of the jump-shaped
+        critic when no separate outcome head exists.
         """
         if not self.show_estimate or self.mode != "free" or self.view is None:
             return None
@@ -1064,12 +1082,40 @@ class TableSession:
             value, outcome = reader(self.view)
         except Exception:  # noqa: BLE001 - a readout never breaks the table
             return None
-        margin = float(value) * float(self.rules.total_points)
-        win_prob = (
-            None
-            if outcome is None
-            else min(max((1.0 + float(outcome)) / 2.0, 0.0), 1.0)
+        raw_val = float(value)
+        agent = self._unwrap_agent(self.free_policy)
+        vf_outcome = bool(getattr(agent, "vf_outcome", False))
+        rew_mode = str(getattr(agent, "reward_shaping", "terminal") or "terminal")
+        win_jump = float(getattr(agent, "win_jump", 0.0) or 0.0)
+        unified_jump = (
+            not vf_outcome
+            and win_jump > 0.0
+            and rew_mode in ("arcsin", "terminal_win", "trick_diff_win")
         )
+        scale = (1.0 + win_jump) if unified_jump else 1.0
+        total = float(self.rules.total_points)
+        margin = (raw_val / scale) * total
+
+        # Bound to mathematically reachable final margin given already-scored points
+        own_seat = int(self.view.seat)
+        scores = self.view.scores
+        if len(scores) == 2:
+            own_pts = float(scores[own_seat])
+            opp_pts = float(scores[1 - own_seat])
+            min_margin = 2.0 * own_pts - total
+            max_margin = total - 2.0 * opp_pts
+        else:
+            min_margin, max_margin = -total, total
+        margin = min(max(margin, min_margin), max_margin)
+
+        if outcome is not None:
+            win_prob: float | None = min(max((1.0 + float(outcome)) / 2.0, 0.0), 1.0)
+        elif unified_jump:
+            # Calibrated logistic mapping for unified jump-shaped critics
+            z = max(-20.0, min(20.0, 2.2 * raw_val))
+            win_prob = 1.0 / (1.0 + math.exp(-z))
+        else:
+            win_prob = None
         return {"margin": margin, "win_prob": win_prob}
 
     def placement_progress(self) -> dict[str, Any] | None:

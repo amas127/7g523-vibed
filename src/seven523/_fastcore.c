@@ -9,6 +9,37 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef _WIN32
+  #define SEVEN523_API __declspec(dllexport)
+#else
+  #define SEVEN523_API
+#endif
+
+#ifdef _MSC_VER
+  #include <intrin.h>
+  static inline int __builtin_ctz(unsigned int x) {
+      unsigned long idx = 0;
+      _BitScanForward(&idx, x);
+      return (int)idx;
+  }
+  static inline int __builtin_ctzll(unsigned long long x) {
+      unsigned long idx = 0;
+      _BitScanForward64(&idx, x);
+      return (int)idx;
+  }
+  static inline int __builtin_clz(unsigned int x) {
+      unsigned long idx = 0;
+      _BitScanReverse(&idx, x);
+      return (int)(31 - idx);
+  }
+  static inline int __builtin_popcount(unsigned int x) {
+      return (int)__popcnt(x);
+  }
+  static inline int __builtin_popcountll(unsigned long long x) {
+      return (int)__popcnt64(x);
+  }
+#endif
+
 #define NUM_CARDS 54
 #define NUM_RANKS 15
 #define NUM_ACTIONS 134
@@ -124,7 +155,7 @@ static inline uint32_t rng_bounded(RngState *r, uint32_t bound) {
     return (uint32_t)(rng_next(r) % bound);
 }
 
-void init_tables(
+SEVEN523_API void init_tables(
     const uint8_t *kind,
     const int8_t *family,
     const uint8_t *tier,
@@ -817,7 +848,7 @@ typedef struct {
     EnvState *envs;
 } VecEnv;
 
-VecEnv *vec_create(
+SEVEN523_API VecEnv *vec_create(
     int num_envs,
     int learner,
     uint64_t seed,
@@ -843,25 +874,25 @@ VecEnv *vec_create(
     return v;
 }
 
-void vec_free(VecEnv *v) {
+SEVEN523_API void vec_free(VecEnv *v) {
     if (!v) return;
     free(v->envs);
     free(v);
 }
 
-void vec_reset_all(VecEnv *v, uint64_t seed) {
+SEVEN523_API void vec_reset_all(VecEnv *v, uint64_t seed) {
     for (int i = 0; i < v->num_envs; ++i) {
         rng_seed(&v->envs[i].rng, seed + (uint64_t)i + 1u);
         env_deal_new(&v->envs[i]);
     }
 }
 
-void vec_load_deck(VecEnv *v, int idx, const uint8_t deck[NUM_CARDS]) {
+SEVEN523_API void vec_load_deck(VecEnv *v, int idx, const uint8_t deck[NUM_CARDS]) {
     env_load_deck(&v->envs[idx], deck);
 }
 
 /* Step learner actions across all envs */
-void vec_step_learner(VecEnv *v, const int32_t *tpl_actions, const int32_t *suit_actions) {
+SEVEN523_API void vec_step_learner(VecEnv *v, const int32_t *tpl_actions, const int32_t *suit_actions) {
     int learner = v->learner;
     for (int i = 0; i < v->num_envs; ++i) {
         EnvState *e = &v->envs[i];
@@ -874,7 +905,7 @@ void vec_step_learner(VecEnv *v, const int32_t *tpl_actions, const int32_t *suit
  * Then gather all remaining envs waiting on a non-random opponent into
  * out_env_ids / out_obs / out_mask_bool, returning the count gathered.
  */
-int vec_advance_and_gather_opponents(
+SEVEN523_API int vec_advance_and_gather_opponents(
     VecEnv *v,
     const uint8_t *opp_is_random,
     int32_t *out_env_ids,
@@ -909,7 +940,7 @@ int vec_advance_and_gather_opponents(
     return pending;
 }
 
-void vec_apply_opponent_actions(
+SEVEN523_API void vec_apply_opponent_actions(
     VecEnv *v,
     int count,
     const int32_t *env_ids,
@@ -937,7 +968,7 @@ void vec_apply_opponent_actions(
 /* Finalize learner step: compute rewards, episode stats, reset done envs.
  * Returns number of finished episodes; finished_ids[0..n_done-1] holds indices.
  */
-int vec_finalize_step(
+SEVEN523_API int vec_finalize_step(
     VecEnv *v,
     float *out_rewards,
     uint8_t *out_dones,
@@ -979,7 +1010,7 @@ int vec_finalize_step(
 }
 
 /* Publish learner observations & float32 joint masks (134 + 4 ones) for all envs */
-void vec_publish_learner(VecEnv *v, float *out_obs, float *out_mask_f32) {
+SEVEN523_API void vec_publish_learner(VecEnv *v, float *out_obs, float *out_mask_f32) {
     int learner = v->learner;
     uint8_t mask_bits[NUM_ACTIONS];
     for (int i = 0; i < v->num_envs; ++i) {
@@ -1001,7 +1032,7 @@ void vec_publish_learner(VecEnv *v, float *out_obs, float *out_mask_f32) {
  *   [108]     opponent hand points / 100
  *   [109]     remaining draw pile points / 100
  */
-void vec_publish_oracle(VecEnv *v, float *out_oracle) {
+SEVEN523_API void vec_publish_oracle(VecEnv *v, float *out_oracle) {
     int opp = 1 - v->learner;
     for (int i = 0; i < v->num_envs; ++i) {
         const EnvState *e = &v->envs[i];
@@ -1027,7 +1058,7 @@ void vec_publish_oracle(VecEnv *v, float *out_oracle) {
 }
 
 /* Single-env query helpers for bit-exact parity testing */
-void vec_get_state_summary(
+SEVEN523_API void vec_get_state_summary(
     const VecEnv *v,
     int idx,
     int32_t *out_scores0,

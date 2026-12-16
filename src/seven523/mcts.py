@@ -11,25 +11,30 @@ import ctypes
 import math
 import shutil
 import subprocess
+import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
-import torch
 
 from .actions import CATALOG, top_rank
 from .cards import CARD_INDEX, CARD_POINT_TABLE, make_deck
 from .combos import FAMILY, TIER, ComboKind
+from .env import encode_observation_into
 from .game import View
-from .networks import Agent, NeuralPolicy, load_agent
+from .npnet import NumpyAgent, NumpyNeuralPolicy, load_np_agent
 from .rules import DEFAULT_RULES, Rules
+
+if TYPE_CHECKING:
+    from .networks import Agent
 
 _DIR = Path(__file__).resolve().parent
 _CORE_SRC = _DIR / "_fastcore.c"
 _SRC = _DIR / "_fastmcts.c"
-_LIB_PATH = _DIR / "_fastmcts.so"
+_LIB_EXT = ".dll" if sys.platform == "win32" else (".dylib" if sys.platform == "darwin" else ".so")
+_LIB_PATH = _DIR / f"_fastmcts{_LIB_EXT}"
 
 NUM_ACTIONS = 134
 OBS_DIM = 161
@@ -49,42 +54,60 @@ _MCTS_LIB: ctypes.CDLL | None = None
 _MCTS_LIB_TRIED = False
 
 
+def _resolve_mcts_lib_path() -> Path | None:
+    """Locate a pre-built ``_fastmcts`` shared library (source or frozen)."""
+    candidates: list[Path] = [_LIB_PATH]
+    if sys.platform == "darwin":
+        candidates.append(_DIR / "_fastmcts.so")
+    if getattr(sys, "frozen", False):
+        exe_dir = Path(sys.executable).resolve().parent
+        meipass = Path(getattr(sys, "_MEIPASS", exe_dir))
+        for base in (meipass / "seven523", meipass, exe_dir / "seven523", exe_dir):
+            candidates.append(base / f"_fastmcts{_LIB_EXT}")
+    for path in candidates:
+        if path.is_file():
+            return path
+    return None
+
+
 def load_mcts_lib() -> ctypes.CDLL | None:
-    """Load (and compile if missing/stale) ``_fastmcts.so``."""
+    """Load (and compile if missing/stale in a source checkout) ``_fastmcts``."""
     global _MCTS_LIB, _MCTS_LIB_TRIED
     if _MCTS_LIB_TRIED:
         return _MCTS_LIB
     _MCTS_LIB_TRIED = True
 
-    if not _SRC.is_file() or not _CORE_SRC.is_file():
+    frozen = bool(getattr(sys, "frozen", False))
+    lib_path = _resolve_mcts_lib_path()
+
+    if not frozen and _SRC.is_file() and _CORE_SRC.is_file():
+        src_mtime = max(_SRC.stat().st_mtime, _CORE_SRC.stat().st_mtime)
+        need_build = lib_path is None or src_mtime > lib_path.stat().st_mtime
+        if need_build:
+            compiler = shutil.which("gcc") or shutil.which("cc") or shutil.which("clang")
+            if compiler is not None:
+                cmd = [compiler, "-O3", "-shared"]
+                if sys.platform != "win32":
+                    cmd.append("-fPIC")
+                cmd.extend([str(_SRC), "-o", str(_LIB_PATH)])
+                if sys.platform != "win32":
+                    cmd.append("-lm")
+                try:
+                    subprocess.run(
+                        cmd,
+                        check=True,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                    lib_path = _LIB_PATH
+                except Exception:
+                    pass
+
+    if lib_path is None or not lib_path.is_file():
         return None
-    src_mtime = max(_SRC.stat().st_mtime, _CORE_SRC.stat().st_mtime)
-    need_build = not _LIB_PATH.is_file() or src_mtime > _LIB_PATH.stat().st_mtime
-    if need_build:
-        compiler = shutil.which("gcc") or shutil.which("cc") or shutil.which("clang")
-        if compiler is None:
-            return None
-        try:
-            subprocess.run(
-                [
-                    compiler,
-                    "-O3",
-                    "-shared",
-                    "-fPIC",
-                    str(_SRC),
-                    "-o",
-                    str(_LIB_PATH),
-                    "-lm",
-                ],
-                check=True,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-        except Exception:
-            return None
 
     try:
-        lib = ctypes.CDLL(str(_LIB_PATH))
+        lib = ctypes.CDLL(str(lib_path))
     except OSError:
         return None
 
@@ -397,21 +420,34 @@ class ISMCTSPolicy:
 
     def __init__(
         self,
-        agent: Agent,
+        agent: Agent | NumpyAgent,
         rules: Rules = DEFAULT_RULES,
         *,
         config: ISMCTSConfig | None = None,
-        device: str | torch.device = "cpu",
+        device: Any = "cpu",
         seed: int | None = None,
     ) -> None:
         self.rules = rules
         self.config = config or ISMCTSConfig()
-        self.device = torch.device(device)
-        self.agent = agent.to(self.device).eval()
-        self.base_policy = NeuralPolicy(
-            self.agent, rules=rules, device=self.device, sample=False, seed=seed
-        )
-        self._nvec = [int(v) for v in self.agent.nvec.tolist()]
+        self._use_numpy = isinstance(agent, NumpyAgent)
+        if self._use_numpy:
+            self.device: Any = None
+            self.agent: Any = agent
+            self.base_policy: Any = NumpyNeuralPolicy(
+                agent, rules=rules, sample=False, seed=seed
+            )
+            self._nvec = [int(v) for v in agent.nvec]
+        else:
+            import torch
+
+            from .networks import NeuralPolicy
+
+            self.device = torch.device(device)
+            self.agent = agent.to(self.device).eval()
+            self.base_policy = NeuralPolicy(
+                self.agent, rules=rules, device=self.device, sample=False, seed=seed
+            )
+            self._nvec = [int(v) for v in self.agent.nvec.tolist()]
         self._has_suit = len(self._nvec) > 1 and self._nvec[1] == 4
         self._seed = int(seed) if seed is not None else 1
 
@@ -489,26 +525,40 @@ class ISMCTSPolicy:
     def value_and_outcome(self, view: View) -> tuple[float, float | None]:
         return self.base_policy.value_and_outcome(view)
 
-    @torch.inference_mode()
     def _eval_batch(self, obs_np: np.ndarray) -> tuple[np.ndarray, np.ndarray | None, np.ndarray]:
-        x = torch.from_numpy(obs_np).to(self.device, non_blocking=False)
-        logits, values = self.agent.policy_logits_and_value(x)
-        tpl = np.ascontiguousarray(
-            logits[:, :NUM_ACTIONS].to(dtype=torch.float32, device="cpu").numpy()
-        )
-        suit = (
-            np.ascontiguousarray(
-                logits[:, NUM_ACTIONS : NUM_ACTIONS + 4]
-                .to(dtype=torch.float32, device="cpu")
-                .numpy()
+        if self._use_numpy:
+            logits, values = self.agent.policy_logits_and_value(obs_np)
+            tpl = np.ascontiguousarray(logits[:, :NUM_ACTIONS], dtype=np.float32)
+            suit = (
+                np.ascontiguousarray(
+                    logits[:, NUM_ACTIONS : NUM_ACTIONS + 4], dtype=np.float32
+                )
+                if self._has_suit
+                else None
             )
-            if self._has_suit
-            else None
-        )
-        val = np.ascontiguousarray(
-            values.to(dtype=torch.float32, device="cpu").numpy()
-        )
-        return tpl, suit, val
+            val = np.ascontiguousarray(values, dtype=np.float32)
+            return tpl, suit, val
+        import torch
+
+        with torch.inference_mode():
+            x = torch.from_numpy(obs_np).to(self.device, non_blocking=False)
+            logits, values = self.agent.policy_logits_and_value(x)
+            tpl = np.ascontiguousarray(
+                logits[:, :NUM_ACTIONS].to(dtype=torch.float32, device="cpu").numpy()
+            )
+            suit = (
+                np.ascontiguousarray(
+                    logits[:, NUM_ACTIONS : NUM_ACTIONS + 4]
+                    .to(dtype=torch.float32, device="cpu")
+                    .numpy()
+                )
+                if self._has_suit
+                else None
+            )
+            val = np.ascontiguousarray(
+                values.to(dtype=torch.float32, device="cpu").numpy()
+            )
+            return tpl, suit, val
 
     def _try_endgame(self, pr: dict[str, int]) -> tuple[int, int | None] | None:
         cfg = self.config
@@ -606,68 +656,104 @@ class ISMCTSPolicy:
         suit = None if int(suits[best_i]) < 0 else int(suits[best_i])
         return tpl, suit
 
-    @torch.inference_mode()
     def _eval_logits_only(
         self, obs_np: np.ndarray, *, chunk: int = 512
     ) -> tuple[np.ndarray, np.ndarray | None]:
         n = int(obs_np.shape[0])
-        if n <= chunk:
-            x = torch.from_numpy(obs_np).to(self.device, non_blocking=False)
-            logits = self.agent.policy_logits(x)
-            tpl = np.ascontiguousarray(
-                logits[:, :NUM_ACTIONS].to(dtype=torch.float32, device="cpu").numpy()
-            )
-            suit = (
-                np.ascontiguousarray(
-                    logits[:, NUM_ACTIONS : NUM_ACTIONS + 4]
-                    .to(dtype=torch.float32, device="cpu")
-                    .numpy()
+        if self._use_numpy:
+            if n <= chunk:
+                logits = self.agent.policy_logits(obs_np)
+                tpl = np.ascontiguousarray(logits[:, :NUM_ACTIONS], dtype=np.float32)
+                suit = (
+                    np.ascontiguousarray(
+                        logits[:, NUM_ACTIONS : NUM_ACTIONS + 4], dtype=np.float32
+                    )
+                    if self._has_suit
+                    else None
                 )
-                if self._has_suit
-                else None
-            )
-            return tpl, suit
+                return tpl, suit
+            tpl_out = np.empty((n, NUM_ACTIONS), dtype=np.float32)
+            suit_out = np.empty((n, 4), dtype=np.float32) if self._has_suit else None
+            for start in range(0, n, chunk):
+                end = min(start + chunk, n)
+                logits = self.agent.policy_logits(obs_np[start:end])
+                tpl_out[start:end] = logits[:, :NUM_ACTIONS]
+                if suit_out is not None:
+                    suit_out[start:end] = logits[:, NUM_ACTIONS : NUM_ACTIONS + 4]
+            return tpl_out, suit_out
 
-        tpl_out = np.empty((n, NUM_ACTIONS), dtype=np.float32)
-        suit_out = np.empty((n, 4), dtype=np.float32) if self._has_suit else None
-        for start in range(0, n, chunk):
-            end = min(start + chunk, n)
-            x = torch.from_numpy(obs_np[start:end]).to(self.device, non_blocking=False)
-            logits = self.agent.policy_logits(x)
-            tpl_out[start:end] = (
-                logits[:, :NUM_ACTIONS].to(dtype=torch.float32, device="cpu").numpy()
-            )
-            if suit_out is not None:
-                suit_out[start:end] = (
-                    logits[:, NUM_ACTIONS : NUM_ACTIONS + 4]
-                    .to(dtype=torch.float32, device="cpu")
-                    .numpy()
+        import torch
+
+        with torch.inference_mode():
+            if n <= chunk:
+                x = torch.from_numpy(obs_np).to(self.device, non_blocking=False)
+                logits = self.agent.policy_logits(x)
+                tpl = np.ascontiguousarray(
+                    logits[:, :NUM_ACTIONS].to(dtype=torch.float32, device="cpu").numpy()
                 )
-        return tpl_out, suit_out
+                suit = (
+                    np.ascontiguousarray(
+                        logits[:, NUM_ACTIONS : NUM_ACTIONS + 4]
+                        .to(dtype=torch.float32, device="cpu")
+                        .numpy()
+                    )
+                    if self._has_suit
+                    else None
+                )
+                return tpl, suit
 
-    @torch.inference_mode()
+            tpl_out = np.empty((n, NUM_ACTIONS), dtype=np.float32)
+            suit_out = np.empty((n, 4), dtype=np.float32) if self._has_suit else None
+            for start in range(0, n, chunk):
+                end = min(start + chunk, n)
+                x = torch.from_numpy(obs_np[start:end]).to(self.device, non_blocking=False)
+                logits = self.agent.policy_logits(x)
+                tpl_out[start:end] = (
+                    logits[:, :NUM_ACTIONS].to(dtype=torch.float32, device="cpu").numpy()
+                )
+                if suit_out is not None:
+                    suit_out[start:end] = (
+                        logits[:, NUM_ACTIONS : NUM_ACTIONS + 4]
+                        .to(dtype=torch.float32, device="cpu")
+                        .numpy()
+                    )
+            return tpl_out, suit_out
+
     def _eval_values_only(self, obs_np: np.ndarray, *, chunk: int = 512) -> np.ndarray:
         n = int(obs_np.shape[0])
-        if n <= chunk:
-            x = torch.from_numpy(obs_np).to(self.device, non_blocking=False)
-            vals = self.agent.get_value(x).squeeze(-1)
-            return np.ascontiguousarray(vals.to(dtype=torch.float32, device="cpu").numpy())
-        out = np.empty(n, dtype=np.float32)
-        for start in range(0, n, chunk):
-            end = min(start + chunk, n)
-            x = torch.from_numpy(obs_np[start:end]).to(self.device, non_blocking=False)
-            out[start:end] = (
-                self.agent.get_value(x).squeeze(-1).to(dtype=torch.float32, device="cpu").numpy()
-            )
-        return out
+        if self._use_numpy:
+            if n <= chunk:
+                return np.ascontiguousarray(
+                    self.agent.get_value(obs_np).reshape(-1), dtype=np.float32
+                )
+            out = np.empty(n, dtype=np.float32)
+            for start in range(0, n, chunk):
+                end = min(start + chunk, n)
+                out[start:end] = self.agent.get_value(obs_np[start:end]).reshape(-1)
+            return out
+
+        import torch
+
+        with torch.inference_mode():
+            if n <= chunk:
+                x = torch.from_numpy(obs_np).to(self.device, non_blocking=False)
+                vals = self.agent.get_value(x).squeeze(-1)
+                return np.ascontiguousarray(vals.to(dtype=torch.float32, device="cpu").numpy())
+            out = np.empty(n, dtype=np.float32)
+            for start in range(0, n, chunk):
+                end = min(start + chunk, n)
+                x = torch.from_numpy(obs_np[start:end]).to(self.device, non_blocking=False)
+                out[start:end] = (
+                    self.agent.get_value(x).squeeze(-1).to(dtype=torch.float32, device="cpu").numpy()
+                )
+            return out
 
     def _act_rollout(self, view: View, pr: dict[str, int], t0: float) -> tuple[int, int | None]:
         cfg = self.config
         if self._rb is None:
             self._rb = self._lib.rollout_create()
 
-        # Encode root obs & legal mask directly via C (reusing debug helper or 1-world start)
-        from .networks import encode_observation_into
+        # Encode root obs & legal mask directly (torch-free)
         encode_observation_into(view, self.rules, self._root_obs)
         mask_int = int(view.mask) & ((1 << NUM_ACTIONS) - 1)
         legal_ids_list = []
@@ -939,7 +1025,7 @@ class ISMCTSPolicy:
         return chosen_tpl, chosen_suit
 
 
-_ISMCTS_AGENT_CACHE: dict[tuple[str, str], Agent] = {}
+_ISMCTS_AGENT_CACHE: dict[tuple[str, str], Any] = {}
 
 
 def ismcts_policy_from_ckpt(
@@ -950,8 +1036,18 @@ def ismcts_policy_from_ckpt(
     device: str = "cpu",
     seed: int | None = None,
 ) -> ISMCTSPolicy:
-    """Build an :class:`ISMCTSPolicy` from a checkpoint path (caching loaded weights)."""
-    key = (str(ckpt_path), str(device))
+    """Build an :class:`ISMCTSPolicy` from a ``.pt`` or ``.npz`` checkpoint."""
+    path_str = str(ckpt_path)
+    if path_str.lower().endswith(".npz"):
+        key = ("npz", path_str)
+        agent = _ISMCTS_AGENT_CACHE.get(key)
+        if agent is None:
+            agent, _ = load_np_agent(ckpt_path)
+            _ISMCTS_AGENT_CACHE[key] = agent
+        return ISMCTSPolicy(agent, rules=rules, config=config, seed=seed)
+    from .networks import load_agent
+
+    key = (path_str, str(device))
     agent = _ISMCTS_AGENT_CACHE.get(key)
     if agent is None:
         agent, _ = load_agent(ckpt_path, device=device)

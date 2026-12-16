@@ -487,7 +487,7 @@ static int ensure_world_cap(MctsSession *s, int32_t K) {
     return 0;
 }
 
-MctsSession *mcts_create(uint64_t seed) {
+SEVEN523_API MctsSession *mcts_create(uint64_t seed) {
     MctsSession *s = (MctsSession *)calloc(1, sizeof(MctsSession));
     if (!s) return NULL;
     rng_seed(&s->rng, seed ? seed : UINT64_C(0x123456789abcdef0));
@@ -497,7 +497,7 @@ MctsSession *mcts_create(uint64_t seed) {
     return s;
 }
 
-void mcts_free(MctsSession *s) {
+SEVEN523_API void mcts_free(MctsSession *s) {
     if (!s) return;
     free(s->nodes);
     free(s->edges);
@@ -513,12 +513,12 @@ void mcts_free(MctsSession *s) {
     free(s);
 }
 
-void mcts_reseed(MctsSession *s, uint64_t seed) {
+SEVEN523_API void mcts_reseed(MctsSession *s, uint64_t seed) {
     if (!s) return;
     rng_seed(&s->rng, seed);
 }
 
-void mcts_clear_endgame_tt(MctsSession *s) {
+SEVEN523_API void mcts_clear_endgame_tt(MctsSession *s) {
     if (s && s->endgame && s->endgame->tt) {
         memset(s->endgame->tt, 0, (size_t)EG_TT_SIZE * sizeof(EndgameTTEntry));
     }
@@ -670,7 +670,7 @@ static int expand_node(
  * Writes the shared root obs[161] and mask[134] into out_root_obs / out_root_mask.
  * Returns number of legal root actions, or -1 on error.
  */
-int mcts_start_search(
+SEVEN523_API int mcts_start_search(
     MctsSession *s,
     uint64_t own_hand,
     uint64_t played_bits,
@@ -785,7 +785,7 @@ int mcts_start_search(
 }
 
 /* Populate root priors & initial root value across all K worlds. */
-int mcts_init_roots(
+SEVEN523_API int mcts_init_roots(
     MctsSession *s,
     const float *root_tpl_logits,
     const float *root_suit_logits,
@@ -920,7 +920,7 @@ static void backup_path(
  * have their v5 obs & legal mask written to out_obs / out_mask.
  * Returns n_pending (0..K) to be evaluated by the neural network.
  */
-int mcts_select_batch(
+SEVEN523_API int mcts_select_batch(
     MctsSession *s,
     float *out_obs,
     uint8_t *out_mask
@@ -1031,7 +1031,7 @@ int mcts_select_batch(
 }
 
 /* Expand and back up all pending leaves from the latest mcts_select_batch. */
-int mcts_expand_and_backup_batch(
+SEVEN523_API int mcts_expand_and_backup_batch(
     MctsSession *s,
     int n_eval,
     const float *tpl_logits,  /* [n_eval, 134] */
@@ -1066,7 +1066,7 @@ int mcts_expand_and_backup_batch(
 /* Export aggregated root action statistics across all K worlds.
  * Returns number of root actions exported.
  */
-int mcts_get_root_stats(
+SEVEN523_API int mcts_get_root_stats(
     const MctsSession *s,
     int32_t *out_action_ids,
     int32_t *out_suits,
@@ -1130,7 +1130,7 @@ int mcts_get_root_stats(
 /* Solve an exact deck-empty (draw_count == 0) position via C alpha-beta minimax.
  * Returns 1 if solved within node_budget, 0 if budget exceeded, -1 if invalid.
  */
-int mcts_solve_endgame(
+SEVEN523_API int mcts_solve_endgame(
     MctsSession *s,
     uint64_t own_hand,
     uint64_t played_bits,
@@ -1340,18 +1340,18 @@ static void rollout_batch_free(RolloutBatch *rb) {
 /* Attach RolloutBatch lazily to MctsSession via helper stored inside MctsSession?
  * Actually expose standalone RolloutBatch create/free or store inside MctsSession!
  */
-RolloutBatch *rollout_create(void) {
+SEVEN523_API RolloutBatch *rollout_create(void) {
     return (RolloutBatch *)calloc(1, sizeof(RolloutBatch));
 }
 
-void rollout_free(RolloutBatch *rb) {
+SEVEN523_API void rollout_free(RolloutBatch *rb) {
     rollout_batch_free(rb);
 }
 
 /* Sample K determinized worlds (using sess->rng) and expand C root candidates
  * onto all K worlds (Common Random Numbers). Returns total initial slots C*K, or -1.
  */
-int rollout_start(
+SEVEN523_API int rollout_start(
     MctsSession *sess,
     RolloutBatch *rb,
     uint64_t own_hand,
@@ -1460,7 +1460,7 @@ int rollout_start(
 /* Gather all active (not stopped, not done) rollout slots into out_obs / out_mask.
  * Returns n_active (<= max_slots).
  */
-int rollout_gather_active(
+SEVEN523_API int rollout_gather_active(
     RolloutBatch *rb,
     int max_out,
     float *out_obs,
@@ -1489,7 +1489,7 @@ int rollout_gather_active(
  * Optionally spawns a top-2 opponent branch at ply == 1 when opp_branch_mode > 0.
  * Returns new total slot count, or -1 on error.
  */
-int rollout_step_active(
+SEVEN523_API int rollout_step_active(
     RolloutBatch *rb,
     int n_active,
     const float *tpl_logits,   /* [n_active, 134] */
@@ -1568,7 +1568,7 @@ int rollout_step_active(
 }
 
 /* Gather all non-terminal stopped slots for a single batched critic evaluation. */
-int rollout_gather_leaves(
+SEVEN523_API int rollout_gather_leaves(
     RolloutBatch *rb,
     int max_out,
     float *out_obs
@@ -1588,7 +1588,7 @@ int rollout_gather_leaves(
 }
 
 /* Combine terminal & leaf critic values and aggregate per-candidate mean Q across K worlds. */
-int rollout_finish(
+SEVEN523_API int rollout_finish(
     RolloutBatch *rb,
     int n_leaf,
     const float *leaf_raw_values,
@@ -1647,7 +1647,7 @@ int rollout_finish(
 }
 
 /* Helper for unit tests: reconstruct and encode obs_v5 directly from PublicRoot */
-int mcts_debug_reconstruct_obs(
+SEVEN523_API int mcts_debug_reconstruct_obs(
     uint64_t own_hand,
     uint64_t played_bits,
     uint64_t trick_bits,

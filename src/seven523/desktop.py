@@ -27,18 +27,22 @@ import threading
 import time
 import urllib.request
 import webbrowser
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import contextmanager
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Iterator
 
+from .policies import Policy, buildable_by_grammar, policy_from_spec
+from .rules import Rules
+from .study import load_manifest
 from .web.server import make_handler
 from .web.table import TableSession, WebConfig
 
 __all__ = [
     "APP_NAME",
     "APP_TITLE",
+    "build_csearch_plugin",
     "build_parser",
     "main",
     "resolve_bundle_dir",
@@ -120,6 +124,139 @@ def _chdir(target: Path) -> Iterator[None]:
         yield
     finally:
         os.chdir(prev)
+
+
+def build_csearch_plugin(
+    manifest_path: Path,
+) -> tuple[
+    Callable[[str, Rules, int, Mapping[str, Any]], Policy] | None,
+    dict[str, Any] | None,
+    Callable[[str | None], bool] | None,
+    dict[str, Any] | None,
+]:
+    """Build the built-in torch-free C99 search plugin when ``_fastmcts`` loads.
+
+    Returns ``(policy_factory, search_meta, can_build_spec, plugin_block)``.
+    When the compiled ``_fastmcts`` shared library is unavailable on this
+    machine, returns ``(None, None, None, plugin_block)`` so the desktop app
+    gracefully falls back to raw neural opponents.
+    """
+    from .mcts import ISMCTSConfig, ismcts_policy_from_ckpt, load_mcts_lib
+
+    if load_mcts_lib() is None:
+        return (
+            None,
+            None,
+            None,
+            {
+                "source": "builtin:c_expectimax",
+                "error": "_fastmcts native library not available; running raw-only",
+                "warnings": [],
+            },
+        )
+
+    doc = load_manifest(manifest_path)
+    pinned_configs: dict[str, dict[str, Any]] = {}
+    for subject in doc.get("subjects") or ():
+        if not isinstance(subject, Mapping):
+            continue
+        spec = str(subject.get("spec") or "")
+        cfg = subject.get("search_config")
+        if spec.startswith("rolloutt:") and isinstance(cfg, Mapping):
+            engine = str(cfg.get("engine") or "").strip().lower()
+            if engine in ("c_expectimax", "c_ismcts"):
+                pinned_configs[spec] = dict(cfg)
+
+    def can_build(spec: str | None) -> bool:
+        if not spec:
+            return False
+        if buildable_by_grammar(spec):
+            return True
+        if spec in pinned_configs and spec.startswith("rolloutt:"):
+            ckpt = spec[len("rolloutt:") :].strip()
+            return bool(ckpt and Path(ckpt).is_file())
+        return False
+
+    def _cfg_from(raw: Mapping[str, Any], overrides: Mapping[str, Any]) -> ISMCTSConfig:
+        engine = str(raw.get("engine") or "c_expectimax").strip().lower()
+        trunc_ply = int(overrides.get("trunc_ply", raw.get("trunc_ply", 3)))
+        rollout_k = int(overrides.get("rollout_k", raw.get("rollout_k", 128)))
+        endgame = bool(int(overrides.get("endgame", raw.get("endgame", 1))))
+        return ISMCTSConfig(
+            search_mode="rollout" if engine == "c_expectimax" else "mcts",
+            num_worlds=rollout_k,
+            max_candidates=int(raw.get("max_candidates", 6)),
+            trunc_ply=trunc_ply,
+            max_rollout_ply=min(int(raw.get("max_rollout_ply", 24)), 32),
+            root_turn=bool(int(raw.get("root_turn", 1))),
+            opp_branch_mode=int(raw.get("opp_branch_mode", 2)),
+            opp_branch_thresh=float(raw.get("opp_branch_thresh", 0.15)),
+            terminal_mode=str(raw.get("terminal_mode", "arcsin")),
+            leaf_bias=float(raw.get("leaf_bias", 0.09)),
+            value_scale=float(raw.get("value_scale", 2.0)),
+            prior_weight=float(raw.get("prior_weight", 0.04)),
+            use_endgame=endgame,
+        )
+
+    def factory(
+        spec: str, rules: Rules, seed: int, search: Mapping[str, Any]
+    ) -> Policy:
+        if spec == "random":
+            return policy_from_spec(spec, rules, seed=seed)
+        if spec.startswith("rolloutt:"):
+            ckpt = spec[len("rolloutt:") :].strip()
+            cfg = _cfg_from(pinned_configs.get(spec, {}), search)
+            return ismcts_policy_from_ckpt(ckpt, rules=rules, config=cfg, seed=seed)
+        if spec.startswith("ckpt:"):
+            ckpt = spec[len("ckpt:") :].strip()
+            cfg = _cfg_from({}, search)
+            return ismcts_policy_from_ckpt(ckpt, rules=rules, config=cfg, seed=seed)
+        return policy_from_spec(spec, rules, seed=seed)
+
+    search_meta: dict[str, Any] = {
+        "fast_engine": True,
+        "max_candidates": 6,
+        "max_rollout_ply": 24,
+        "label": "C99 Expectimax 搜索 · 空底精确终局求解",
+        "note": (
+            "内置 C99 加速并行世界搜索（纯 NumPy 推理，无需 PyTorch），"
+            "空底后切换精确 alpha-beta 终局求解。"
+        ),
+        "options": {
+            "trunc_ply": {
+                "min": 1,
+                "max": 12,
+                "default": 3,
+                "label": "截断 t",
+                "note": "展开深度（默认 3）",
+            },
+            "rollout_k": {
+                "min": 8,
+                "max": 256,
+                "default": 128,
+                "label": "K（隐藏世界）",
+                "note": "采样世界数（越高越强）",
+            },
+            "endgame": {
+                "min": 0,
+                "max": 1,
+                "default": 1,
+                "label": "终局精确求解",
+                "note": "空底后精确 minimax 求解",
+            },
+        },
+        "presets": [
+            {"label": "快速 t3·K32", "trunc_ply": 3, "rollout_k": 32},
+            {"label": "平衡 t3·K64", "trunc_ply": 3, "rollout_k": 64},
+            {"label": "最强 t3·K128", "trunc_ply": 3, "rollout_k": 128},
+        ],
+    }
+    plugin_block: dict[str, Any] = {
+        "source": "builtin:c_expectimax",
+        "error": None,
+        "warnings": [],
+    }
+    return factory, search_meta, can_build, plugin_block
 
 
 def start_embedded_server(
@@ -309,19 +446,31 @@ def main(argv: Sequence[str] | None = None) -> int:
             prior = default_prior if default_prior.is_file() else None
 
         traces_root = data_dir / "traces"
-        web_config = WebConfig(
-            manifest=manifest,
-            prior=prior,
-            device="cpu",
-            sessions_dir=traces_root / "sessions",
-            twins_dir=traces_root / "twins",
-            free_traces_dir=traces_root / "web",
-        )
 
-        # Chdir to bundle_dir so relative ``ckpt:models/...`` paths in
-        # manifest.json work regardless of the shortcut's working directory.
-        work_dir = manifest.parent if args.bundle_dir is None and args.manifest is not None else bundle_dir
+        # Chdir to bundle_dir so relative ``ckpt:models/...`` and
+        # ``rolloutt:models/...`` paths in manifest.json work regardless of
+        # the shortcut's working directory.
+        work_dir = (
+            manifest.parent
+            if args.bundle_dir is None and args.manifest is not None
+            else bundle_dir
+        )
         with _chdir(work_dir):
+            policy_factory, search_meta, can_build_spec, plugin_block = (
+                build_csearch_plugin(manifest)
+            )
+            web_config = WebConfig(
+                manifest=manifest,
+                prior=prior,
+                device="cpu",
+                sessions_dir=traces_root / "sessions",
+                twins_dir=traces_root / "twins",
+                free_traces_dir=traces_root / "web",
+                policy_factory=policy_factory,
+                search=search_meta,
+                can_build_spec=can_build_spec,
+                plugin=plugin_block,
+            )
             table = TableSession.from_config(web_config)
             httpd, _thread, url = start_embedded_server(table, port=args.port)
             try:

@@ -581,6 +581,63 @@ def test_free_play_estimate_panel_is_opt_in(tmp_path, monkeypatch):
     assert table.snapshot()["model_estimate"] is None
 
 
+def test_free_play_estimate_rescales_unified_arcsin_critic_and_clamps(
+    tmp_path, monkeypatch
+):
+    from types import SimpleNamespace
+    import seven523.web.table as table_module
+
+    class _ArcsinReadoutBot(RandomBot):
+        def __init__(self, rng, val: float):
+            super().__init__(rng)
+            self._val = val
+            self.agent = SimpleNamespace(
+                vf_outcome=False, reward_shaping="arcsin", win_jump=1.0
+            )
+
+        def value_and_outcome(self, view):
+            return self._val, None
+
+    monkeypatch.setattr(table_module, "torch_available", lambda: True)
+    # V = +1.04 under arcsin + win_jump=1.0 (range [-2, +2]) rescales to +52.0, not +104.0
+    table = _table(
+        tmp_path,
+        opponents=(
+            Opponent("random", 0.0, anchor=True),
+            Opponent("f1", 265.0, spec="ckpt:runs/f1/agent.pt"),
+        ),
+        policy_factory=lambda spec, rules, seed, search: (
+            _ArcsinReadoutBot(random.Random(seed), 1.04)
+            if spec.startswith("ckpt:")
+            else RandomBot(random.Random(seed))
+        ),
+    )
+    table.start({"mode": "free", "opponent_id": "f1", "seat": 0, "seed": 7, "estimate": True})
+    est = table.snapshot()["model_estimate"]
+    assert est is not None
+    assert est["margin"] == pytest.approx(52.0)
+    assert 0.85 < est["win_prob"] < 0.95
+
+    # Extreme overshoot (V = +2.6) is clamped to <= +100.0 (never > +100)
+    table2 = _table(
+        tmp_path,
+        opponents=(
+            Opponent("random", 0.0, anchor=True),
+            Opponent("f1", 265.0, spec="ckpt:runs/f1/agent.pt"),
+        ),
+        policy_factory=lambda spec, rules, seed, search: (
+            _ArcsinReadoutBot(random.Random(seed), 2.6)
+            if spec.startswith("ckpt:")
+            else RandomBot(random.Random(seed))
+        ),
+    )
+    table2.start({"mode": "free", "opponent_id": "f1", "seat": 0, "seed": 7, "estimate": True})
+    est2 = table2.snapshot()["model_estimate"]
+    assert est2 is not None
+    assert -100.0 <= est2["margin"] <= 100.0
+    assert est2["margin"] == pytest.approx(100.0)
+
+
 def test_search_request_needs_a_search_launcher(tmp_path):
     table = _table(tmp_path)
     with pytest.raises(Exception) as excinfo:

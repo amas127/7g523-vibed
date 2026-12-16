@@ -1524,7 +1524,15 @@ def load_agent(
         res_expansion=payload.get("res_expansion", 3),
     )
     agent.load_state_dict(payload["model"])
-    return agent.to(device), payload.get("extra", {})
+    extra = payload.get("extra", {})
+    train_args = extra.get("args", {}) if isinstance(extra, dict) else {}
+    if isinstance(train_args, dict):
+        agent.reward_shaping = str(train_args.get("reward_shaping") or "terminal")
+        wj = train_args.get("win_jump")
+        agent.win_jump = float(wj) if isinstance(wj, (int, float)) else 0.0
+        am = train_args.get("arcsin_mix")
+        agent.arcsin_mix = float(am) if isinstance(am, (int, float)) else 0.0
+    return agent.to(device), extra
 
 
 @dataclass(frozen=True, slots=True)

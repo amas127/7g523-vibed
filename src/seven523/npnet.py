@@ -650,6 +650,59 @@ class NumpyAgent:
         actor_layers, _ = _head_layers(self.arch)
         return self._run_head(hidden, "actor", actor_layers)
 
+    def _critic_from_hidden(self, hidden: np.ndarray) -> np.ndarray:
+        """Compute batched scalar values ``(B, 1)`` from critic trunk features."""
+        _, critic_layers = _head_layers(self.arch)
+        out = self._run_head(hidden, "critic", critic_layers)
+        if self.vf_hl_gauss:
+            assert self.hl_centers is not None
+            probs = _softmax(out, axis=-1)
+            return np.sum(probs * self.hl_centers, axis=-1, keepdims=True).astype(
+                np.float32, copy=False
+            )
+        if self.vf_nll:
+            return out[:, :1].astype(np.float32, copy=False)
+        return out.astype(np.float32, copy=False)
+
+    def get_value(
+        self,
+        x: np.ndarray,
+        seqs: np.ndarray | None = None,
+        events: np.ndarray | None = None,
+        event_seats: np.ndarray | None = None,
+        event_mask: np.ndarray | None = None,
+    ) -> np.ndarray:
+        """Batched value head evaluation ``(B, 1)`` matching ``Agent.get_value``."""
+        x32 = np.asarray(x, dtype=np.float32)
+        trunk = self._trunk_input(x32, seqs, events, event_seats, event_mask)
+        hidden = self._forward_trunk(trunk, role="critic")
+        return self._critic_from_hidden(hidden)
+
+    def policy_logits_and_value(
+        self,
+        x: np.ndarray,
+        seqs: np.ndarray | None = None,
+        events: np.ndarray | None = None,
+        event_seats: np.ndarray | None = None,
+        event_mask: np.ndarray | None = None,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Single-trunk pass returning ``(logits (B, sum(nvec)), value (B,))``."""
+        x32 = np.asarray(x, dtype=np.float32)
+        trunk = self._trunk_input(x32, seqs, events, event_seats, event_mask)
+        actor_hidden = self._forward_trunk(trunk, role="actor")
+        if self.arch == "actcond":
+            logits = self._run_actcond_actor(actor_hidden, x32)
+        else:
+            actor_layers, _ = _head_layers(self.arch)
+            logits = self._run_head(actor_hidden, "actor", actor_layers)
+        critic_hidden = (
+            actor_hidden
+            if self.arch != "towers"
+            else self._forward_trunk(trunk, role="critic")
+        )
+        val = self._critic_from_hidden(critic_hidden).reshape(-1)
+        return logits, val
+
     def get_value_and_outcome(
         self,
         x: np.ndarray,
@@ -661,16 +714,7 @@ class NumpyAgent:
         x32 = np.asarray(x, dtype=np.float32)
         trunk = self._trunk_input(x32, seqs, events, event_seats, event_mask)
         hidden = self._forward_trunk(trunk, role="critic")
-        _, critic_layers = _head_layers(self.arch)
-        out = self._run_head(hidden, "critic", critic_layers)
-        if self.vf_hl_gauss:
-            assert self.hl_centers is not None
-            probs = _softmax(out, axis=-1)
-            val = float(np.sum(probs * self.hl_centers, axis=-1).reshape(-1)[0])
-        elif self.vf_nll:
-            val = float(out[:, 0].reshape(-1)[0])
-        else:
-            val = float(out.reshape(-1)[0])
+        val = float(self._critic_from_hidden(hidden).reshape(-1)[0])
         if self.vf_outcome:
             outcome_raw = _linear(hidden, self.weights, "outcome_head")
             outcome: float | None = float(np.tanh(outcome_raw).reshape(-1)[0])

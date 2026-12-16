@@ -209,7 +209,11 @@ function resultZh(result) {
 }
 
 function isNpzSpec(spec) {
-  return typeof spec === "string" && spec.startsWith("ckpt:") && spec.toLowerCase().endsWith(".npz");
+  return (
+    typeof spec === "string" &&
+    (spec.startsWith("ckpt:") || spec.startsWith("rolloutt:")) &&
+    spec.toLowerCase().endsWith(".npz")
+  );
 }
 
 function isSpecPlayable(spec, anchor) {

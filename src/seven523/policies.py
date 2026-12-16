@@ -262,12 +262,18 @@ _AGENT_CACHE: dict[tuple[str, str], object] = {}
 
 
 def is_npz_spec(spec: str | None) -> bool:
-    """Whether ``spec`` names a torch-free pure-NumPy ``.npz`` checkpoint."""
-    return bool(
-        spec
-        and spec.startswith("ckpt:")
-        and spec[len("ckpt:") :].strip().lower().endswith(".npz")
-    )
+    """Whether ``spec`` names a torch-free pure-NumPy ``.npz`` checkpoint.
+
+    Accepts both raw ``ckpt:<path>.npz`` and search-wrapped ``rolloutt:<path>.npz``
+    specs so torch-free search engines (e.g. C99 ``c_expectimax`` over
+    :class:`~seven523.npnet.NumpyAgent`) run without PyTorch.
+    """
+    if not spec:
+        return False
+    for prefix in ("ckpt:", "rolloutt:"):
+        if spec.startswith(prefix):
+            return spec[len(prefix) :].strip().lower().endswith(".npz")
+    return False
 
 
 def policy_from_spec(
