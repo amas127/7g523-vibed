@@ -67,6 +67,33 @@ try {
         throw "Missing bundle manifest: $ManifestPath"
     }
 
+    # Build native C99 search library (_fastmcts.dll) for search_F1_actcond_h512_40m
+    $MctsSrc = Join-Path $RepoRoot "src\seven523\_fastmcts.c"
+    $MctsDll = Join-Path $RepoRoot "src\seven523\_fastmcts.dll"
+    if (Test-Path $MctsSrc) {
+        $Gcc = Get-Command "gcc.exe" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+        $Clang = Get-Command "clang.exe" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+        $Cl = Get-Command "cl.exe" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+        if ($Gcc) {
+            Write-Host "[build] Compiling _fastmcts.dll via $Gcc ..."
+            & $Gcc -O3 -shared -static-libgcc $MctsSrc -o $MctsDll
+            if ($LASTEXITCODE -ne 0) { throw "gcc failed to build _fastmcts.dll" }
+        } elseif ($Clang) {
+            Write-Host "[build] Compiling _fastmcts.dll via $Clang ..."
+            & $Clang -O3 -shared $MctsSrc -o $MctsDll
+            if ($LASTEXITCODE -ne 0) { throw "clang failed to build _fastmcts.dll" }
+        } elseif ($Cl) {
+            Write-Host "[build] Compiling _fastmcts.dll via $Cl ..."
+            & $Cl /nologo /O2 /LD $MctsSrc "/Fe:$MctsDll"
+            if ($LASTEXITCODE -ne 0) { throw "cl.exe failed to build _fastmcts.dll" }
+            Remove-Item -ErrorAction SilentlyContinue (Join-Path $RepoRoot "_fastmcts.obj"), (Join-Path $RepoRoot "src\seven523\_fastmcts.lib"), (Join-Path $RepoRoot "src\seven523\_fastmcts.exp")
+        } elseif (Test-Path $MctsDll) {
+            Write-Host "[build] Using existing pre-built $MctsDll" -ForegroundColor Yellow
+        } else {
+            Write-Warning "No C compiler (gcc/clang/cl) found; _fastmcts.dll will be omitted and the app will run with raw neural opponents only (install MinGW-w64 / LLVM / VS Build Tools to include search_F1_actcond_h512_40m)."
+        }
+    }
+
     Write-Host "[build] Running PyInstaller (packaging/7g523.spec) ..."
     & $VenvPython -m PyInstaller --clean --noconfirm (Join-Path $RepoRoot "packaging\7g523.spec")
     if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed" }

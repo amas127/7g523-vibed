@@ -204,9 +204,17 @@ def test_npz_fp16_export_and_policy_from_spec_torch_free(
     table.quit_session()
 
 
-def test_desktop_smoke_test_with_placeholder_bundle(tmp_path: Path) -> None:
+def test_desktop_smoke_test_with_production_bundle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import seven523.web.table as table_mod
+
     bundle_dir = ROOT / "packaging" / "bundle"
     assert (bundle_dir / "manifest.json").is_file()
+    assert (bundle_dir / "prior.json").is_file()
+
+    # Simulate a torch-free Windows installer environment.
+    monkeypatch.setattr(table_mod, "torch_available", lambda: False)
     data_dir = tmp_path / "user_data"
     rc = desktop_main(
         [
@@ -219,8 +227,115 @@ def test_desktop_smoke_test_with_placeholder_bundle(tmp_path: Path) -> None:
     )
     assert rc == 0
     assert data_dir.is_dir()
-    # Ensure placeholder bundle stays completely read-only / untouched.
+    # Ensure bundle stays completely read-only / untouched.
     assert not (bundle_dir / "traces").exists()
+
+
+def test_mcts_numpy_parity_with_torch(tmp_path: Path) -> None:
+    torch = pytest.importorskip("torch")
+    from seven523.mcts import ISMCTSConfig, ISMCTSPolicy, load_mcts_lib
+    from seven523.networks import Agent, save_agent
+
+    if load_mcts_lib() is None:
+        pytest.skip("_fastmcts native library not available")
+
+    torch.manual_seed(17)
+    agent = Agent(OBS_DIM, NVEC, hidden=32, activation="silu", arch="actcond")
+    agent.eval()
+    pt_path = tmp_path / "actcond.pt"
+    npz_path = tmp_path / "actcond.npz"
+    save_agent(pt_path, agent)
+    export_checkpoint(pt_path, npz_path, fp16=False)
+    np_agent, _ = load_np_agent(npz_path)
+
+    views = _sample_views(count=4, seed=99)
+    for mode in ("rollout", "mcts"):
+        cfg = ISMCTSConfig(
+            search_mode=mode,
+            num_worlds=8,
+            sims_per_world=6,
+            max_candidates=4,
+            trunc_ply=2,
+            opp_branch_mode=2 if mode == "rollout" else 0,
+            use_endgame=True,
+        )
+        pt_pol = ISMCTSPolicy(agent, DEFAULT_RULES, config=cfg, device="cpu", seed=7)
+        np_pol = ISMCTSPolicy(np_agent, DEFAULT_RULES, config=cfg, seed=7)
+        try:
+            for view in views:
+                assert np_pol.act(view) == pt_pol.act(view)
+                pv, po = pt_pol.value_and_outcome(view)
+                nv, no = np_pol.value_and_outcome(view)
+                assert abs(pv - nv) < 1e-4
+                assert po == no
+        finally:
+            pt_pol.close()
+            np_pol.close()
+
+
+def test_production_bundle_all_eight_opponents_and_placement_torch_free(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from seven523.desktop import build_csearch_plugin
+    from seven523.mcts import load_mcts_lib
+    import seven523.web.table as table_mod
+
+    bundle_dir = ROOT / "packaging" / "bundle"
+    manifest = bundle_dir / "manifest.json"
+    prior = bundle_dir / "prior.json"
+
+    monkeypatch.setattr(table_mod, "torch_available", lambda: False)
+    monkeypatch.chdir(bundle_dir)
+
+    factory, search_meta, can_build, plugin_block = build_csearch_plugin(manifest)
+    cfg = WebConfig(
+        manifest=manifest,
+        prior=prior,
+        sessions_dir=tmp_path / "sessions",
+        twins_dir=tmp_path / "twins",
+        free_traces_dir=tmp_path / "web",
+        seed=0,
+        policy_factory=factory,
+        search=search_meta,
+        can_build_spec=can_build,
+        plugin=plugin_block,
+    )
+    table = TableSession.from_config(cfg)
+    ids = {o.id for o in table.opponents}
+    expected = {
+        "random",
+        "lvl1",
+        "lvl2",
+        "lvl3",
+        "lvl4",
+        "bres221_9M",
+        "F1_actcond_h512_40m",
+    }
+    if load_mcts_lib() is not None:
+        expected.add("search_F1_actcond_h512_40m")
+    assert expected <= ids
+
+    # Live readout on bres221_9M (has vf_outcome -> win_prob is not None).
+    table.start(
+        {
+            "mode": "free",
+            "opponent_id": "bres221_9M",
+            "seat": 1,
+            "seed": 12,
+            "use_search": False,
+            "estimate": True,
+        }
+    )
+    snap = table.snapshot()
+    assert snap["phase"] in ("human", "round_over")
+    assert snap["model_estimate"] is not None
+    assert snap["model_estimate"]["win_prob"] is not None
+    table.quit_session()
+
+    # Placement with trace prior works across the full 8-level pool without torch.
+    table.start({"mode": "placement", "games": 2, "use_prior": True, "seed": 21})
+    assert table.phase in ("human", "round_over")
+    table.quit_session()
 
 
 def test_desktop_smoke_test_with_npz_bundle(tmp_path: Path) -> None:

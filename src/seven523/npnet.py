@@ -341,6 +341,20 @@ class NumpyAgent:
         self.event_went_out = str(meta.get("event_went_out", "keep"))
         self.num_players = int(meta.get("num_players", 2))
 
+        extra = meta.get("extra")
+        train_args = extra.get("args", {}) if isinstance(extra, Mapping) else {}
+        if not isinstance(train_args, Mapping):
+            train_args = {}
+        self.reward_shaping = str(
+            meta.get("reward_shaping")
+            or train_args.get("reward_shaping")
+            or "terminal"
+        )
+        raw_wj = meta.get("win_jump", train_args.get("win_jump", 0.0))
+        self.win_jump = float(raw_wj) if isinstance(raw_wj, (int, float)) else 0.0
+        raw_am = meta.get("arcsin_mix", train_args.get("arcsin_mix", 0.0))
+        self.arcsin_mix = float(raw_am) if isinstance(raw_am, (int, float)) else 0.0
+
         self._static_proj_cache: np.ndarray | None = None
 
     # -- optional history encoders -------------------------------------------
@@ -896,6 +910,9 @@ def export_checkpoint(
         "event_noisy": bool(getattr(agent, "event_noisy", False)),
         "event_went_out": str(getattr(agent, "event_went_out", "keep")),
         "num_players": int(getattr(agent, "num_players", 2)),
+        "reward_shaping": str(getattr(agent, "reward_shaping", "terminal") or "terminal"),
+        "win_jump": float(getattr(agent, "win_jump", 0.0) or 0.0),
+        "arcsin_mix": float(getattr(agent, "arcsin_mix", 0.0) or 0.0),
         "fp16": bool(fp16),
     }
     if extra:

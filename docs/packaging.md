@@ -3,50 +3,64 @@
 本仓库提供完整的 **无 PyTorch 轻量桌面打包链路**：
 
 - **界面**：复用 `7g523-web` 牌桌前端 + `pywebview` 原生窗口（Windows 10/11 使用系统内置 Edge WebView2，关窗即退出）。
-- **AI 推理**：纯 NumPy 推理运行时（[`src/seven523/npnet.py`](../src/seven523/npnet.py)），不打包 PyTorch / SciPy，安装包压缩后约 **30–50 MB**（随内置模型数量线性增减）。
+- **AI 推理**：纯 NumPy 推理运行时（[`src/seven523/npnet.py`](../src/seven523/npnet.py)）+ C99 加速并行世界搜索与空底精确终局求解（[`src/seven523/_fastmcts.c`](../src/seven523/_fastmcts.c) / [`src/seven523/mcts.py`](../src/seven523/mcts.py)），不打包 PyTorch / SciPy，全部 8 档内置模型 + 定级先验仅约 **3.8 MB**，安装包压缩后约 **30–50 MB**。
 - **数据隔离**：安装包只读资源位于 `bundle/`；用户对局记录与日志写入 `%LOCALAPPDATA%\7g523`（Linux 为 `~/.local/share/7g523`），安装到 `Program Files` 也不会遇到权限问题。
+
+## 内置对手清单（`packaging/bundle/`）
+
+已按当前 active-only probit-MLE 联合拟合（`traces/pool10/manifest.json`）导出全量 `fp16` `.npz` 权重与轨迹先验（`prior.json`）：
+
+| 对手 ID | Probit-MLE μ | 模式 | 权重文件 |
+|---|---:|---|---|
+| `random` | 0.0 | 脚本基准锚 | — |
+| `lvl1` | 81.6 | 纯 NumPy | `models/lvl1.npz` (103 KiB) |
+| `lvl2` | 108.0 | 纯 NumPy | `models/lvl2.npz` (103 KiB) |
+| `lvl3` | 122.0 | 纯 NumPy | `models/lvl3.npz` (103 KiB) |
+| `lvl4` | 169.1 | 纯 NumPy | `models/lvl4.npz` (104 KiB) |
+| `bres221_9M` | 197.9 | 纯 NumPy + outcome 头 | `models/bres221_9M.npz` (36 KiB) |
+| `F1_actcond_h512_40m` | 265.4 | 纯 NumPy（ActCond h512） | `models/F1_actcond_h512_40m.npz` (3.3 MiB) |
+| `search_F1_actcond_h512_40m` | 272.0 | C99 Expectimax + 精确终局 | 复用 `models/F1_actcond_h512_40m.npz` + `_fastmcts.dll` |
 
 ## 目录结构
 
 ```text
 packaging/
-├── 7g523.spec                 # PyInstaller 打包配置（已排除 torch/scipy/pytest 等）
+├── 7g523.spec                 # PyInstaller 打包配置（含 _fastmcts.dll，排除 torch/scipy/pytest 等）
 ├── entry.py                   # 冻结可执行文件入口
 ├── assets/
 │   ├── generate_icon.py       # 生成 icon.png / icon.ico 的脚本
 │   ├── icon.ico               # Windows 图标（16..256px）
 │   └── icon.png
-├── bundle/                    # 随安装包发布的只读游戏资源（当前为占位模板）
-│   ├── manifest.json          # 发布用对手清单（当前仅含 random 占位）
-│   └── models/
-│       └── README.md          # 后续接入 .npz 模型的格式说明
+├── bundle/                    # 随安装包发布的只读游戏资源（总计 ~3.8 MiB）
+│   ├── manifest.json          # 8 档 probit-MLE 发布清单
+│   ├── prior.json             # 10 局定级轨迹先验
+│   └── models/                # 6 个 fp16 纯 NumPy .npz 权重文件
 ├── windows/
-│   ├── build.ps1              # Windows 一键构建脚本（PyInstaller + 自检 + Inno Setup）
+│   ├── build.ps1              # Windows 一键构建脚本（编译 _fastmcts.dll + PyInstaller + 自检 + Inno Setup）
 │   └── installer.iss          # Inno Setup 6 安装包脚本
 └── linux/
     └── smoke_build.sh         # Linux 本地冒烟测试脚本
 ```
 
-## 1. 后续接入 AI 模型（`.pt` → `.npz`）
+## 1. 更新或新增 AI 模型（`.pt` → `.npz`）
 
-当前 `packaging/bundle/` 仅保留 `random` 占位配置。定稿 AI 模型后，用导出脚本将任意 `.pt` checkpoint 转为无 PyTorch 依赖的 `.npz` 文件（自动校验与 PyTorch 数值一致）：
+用导出脚本将任意 `.pt` checkpoint 转为无 PyTorch 依赖的 `.npz` 文件（自动校验与 PyTorch 数值一致）：
 
 ```bash
-# 在有 torch 的训练环境中导出（--fp16 可将权重体积减半，对策略几乎无损）
-uv run --group train python tools/export_npz.py \
+uv run --group train python tools/export_npz.py --fp16 \
     --input runs/innov_exp/F1_actcond_h512_40m__1__1797328958/agent.pt \
-    --output packaging/bundle/models/master.npz \
-    --fp16
+    --output packaging/bundle/models/F1_actcond_h512_40m.npz
 ```
 
-然后编辑 `packaging/bundle/manifest.json`，在 `levels` 与 `subjects` 中登记模型（路径相对 `packaging/bundle/`，写法为 `ckpt:models/<name>.npz`）；若需启用定级轨迹先验，可一并放入 `packaging/bundle/prior.json`。
+然后同步更新 `packaging/bundle/manifest.json` 中的 `levels` 与 `subjects`（路径相对 `packaging/bundle/`，写法为 `ckpt:models/<name>.npz` 或 `rolloutt:models/<name>.npz`）。
 
 ## 2. 在 Windows 上构建 `.exe` 安装包
 
-### 前置依赖（Windows 10/11 x64）
+### 前置依赖（Windows 10/11 x64，仅构建机需要；玩家机器无需安装任何依赖）
 
 1. **Python 3.12**（勾选 Add to PATH）
 2. **Inno Setup 6**：<https://jrsoftware.org/isdl.php>（用于把 `dist\7g523\` 打包成单文件 `7g523-Setup-<version>.exe`）
+3. **C 编译器（推荐，用于启用 `search_F1_actcond_h512_40m` C99 搜索）**：`gcc`（MinGW-w64 / MSYS2）、`clang` 或 Visual Studio Build Tools（`cl.exe`）任意其一即可。若未安装，构建脚本会跳过 `_fastmcts.dll` 并自动退回 7 档 raw 模型。
 
 ### 一键构建
 
@@ -58,9 +72,10 @@ uv run --group train python tools/export_npz.py \
 
 脚本会自动完成：
 1. 创建独立的无 PyTorch 打包虚拟环境 `.venv-pack`
-2. 用 `packaging/7g523.spec` 构建 `dist\7g523\7g523.exe`
-3. 运行 `dist\7g523\7g523.exe --smoke-test` 验证静态资源、接口与对局启动
-4. 调用 Inno Setup 6 生成 `dist\installer\7g523-Setup-<version>.exe`
+2. 自动编译 `src\seven523\_fastmcts.dll`（C99 加速搜索与精确终局引擎）
+3. 用 `packaging/7g523.spec` 构建 `dist\7g523\7g523.exe`
+4. 运行 `dist\7g523\7g523.exe --smoke-test` 验证静态资源、接口与最强对手开局
+5. 调用 Inno Setup 6 生成 `dist\installer\7g523-Setup-<version>.exe`
 
 可选参数：
 - `-Version 1.0.0`：指定安装包版本号（默认读取 `pyproject.toml`）
