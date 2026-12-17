@@ -102,5 +102,49 @@ uv run 7g523-desktop --browser
 ## 4. 发布注意事项
 
 - **Windows SmartScreen**：未进行代码签名的 `.exe` 首次在他人电脑运行时会弹出 SmartScreen 提示（点击“更多信息 → 仍要运行”即可）。正式公开发布前可对 `dist\7g523\7g523.exe` 与 `dist\installer\7g523-Setup-*.exe` 使用代码签名证书（如 SignTool / Trusted Signing）签名。
-- **WebView2 Runtime**：Windows 11 与新版 Windows 10 已预装；若老版本系统缺失，安装程序会给出提示，用户也可通过 `7g523.exe --browser` 以浏览器模式运行。
+- **WebView2 Runtime**：Windows 11 与新版 Windows 10 已预装；若精简版镜像或老版本系统缺失，安装程序会给出提示，也可安装 WebView2 或使用 `7g523.exe --browser` 运行。
 - **重新生成图标**：若修改了图标风格，运行 `python packaging/assets/generate_icon.py` 即可更新 `icon.png` / `icon.ico`。
+
+## 5. 常见问题与排查记录（Troubleshooting）
+
+### 问题 1：打开软件后只有纯绿屏（`#0a241a`），没有游戏入口
+
+- **原因**：目标 Windows 系统（例如精简版 / LTSC / Minimal Windows 镜像）缺少 **Microsoft Edge WebView2 Runtime**，`pywebview`（`edgechromium`）打开窗口外壳后无法加载内嵌网页，因此只显示窗口底色 `#0a241a`。
+- **解决办法**（任选其一）：
+  1. **安装 WebView2 Runtime（推荐）**：从微软官网下载 Evergreen 安装包，或在命令行执行：
+     ```powershell
+     winget install Microsoft.EdgeWebView2Runtime
+     ```
+  2. **改用系统浏览器模式（无需 WebView2）**：
+     ```powershell
+     7g523.exe --browser
+     ```
+     也可右键桌面快捷方式 → **属性** → 在“目标”末尾追加 ` --browser`。
+- **说明**：`desktop.py` 已将 `WEBVIEW2_USER_DATA_FOLDER` 设为 `%LOCALAPPDATA%\7g523\webview`，避免安装到 `Program Files` 等只读目录时 WebView2 缓存无权限写入。
+
+### 问题 2：安装后运行报错 `ModuleNotFoundError: No module named '<hash>__mypyc'`
+
+- **原因**：`openskill` 使用 `mypyc` 编译，会在 `site-packages` 根目录生成顶层扩展 `<hash>__mypyc.cp312-win_amd64.pyd`，PyInstaller 默认只收集 `openskill/` 子目录时会漏掉它。
+- **解决**：`packaging/7g523.spec` 已加入 `collect_all("openskill")` 并显式收集 `site-packages/*__mypyc*`；同时 `packaging/windows/build.ps1` 已改用 `Start-Process ... -Wait -PassThru` 同步等待无控制台的 `7g523.exe --smoke-test` 并校验真实退出码。
+
+### 问题 3：构建提示 `No C compiler found`，或安装后缺少 `Lv.7 地狱`
+
+- **原因**：`Lv.7 地狱` 依赖由 `src/seven523/_fastmcts.c` 编译的原生库 `_fastmcts.dll`。构建机无 C 编译器时会自动跳过并仅打包 `Lv.0`–`Lv.6`。
+- **解决**：在构建机安装 MinGW-w64（`winget install BrechtSanders.WinLibs.POSIX.UCRT`），重开 PowerShell 后使用 `-RequireSearch` 构建：
+  ```powershell
+  .\packaging\windows\build.ps1 -SkipVenvInstall -RequireSearch
+  ```
+
+### 问题 4：PowerShell 报错 `The term 'C' is not recognized`
+
+- **原因**：早期 `build.ps1` 中单元素管道结果被 PowerShell 自动解包为字符串，`$IsccCandidates[0]` 取到了盘符首字母 `C`。
+- **解决**：已在 `packaging/windows/build.ps1` 中用 `@(...)` 强制包装数组。
+
+### 问题 5：如何查看无控制台桌面版的错误日志
+
+- 打包后的 `7g523.exe`（`console=False`）会将标准输出与报错自动写入：
+  - Windows：`%LOCALAPPDATA%\7g523\desktop.log`
+  - Linux：`~/.local/share/7g523/desktop.log`
+  ```powershell
+  Get-Content "$env:LOCALAPPDATA\7g523\desktop.log" -Tail 40
+  ```
