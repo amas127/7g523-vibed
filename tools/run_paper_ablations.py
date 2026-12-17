@@ -5,10 +5,17 @@ Manages the multi-seed leave-one-out ablation matrix (`docs/publication-plan.md`
 `OBS_VERSION=5`, paired seat-swapped CRN head-to-head via `tools/head_to_head.py`
 and `seven523.duel.combine_duel_seeds`).
 
-Resource safety:
-* Training runs strictly sequentially (1 GPU process at a time).
-* CPU head-to-head evaluation defaults to `--eval-workers 4` with
-  `CUDA_VISIBLE_DEVICES=""` to stay well inside a 15 GB RAM envelope.
+Multi-GPU & cloud-ready orchestration:
+* Pass ``--gpus 0,1,2,3 --slots-per-gpu 2`` to run up to 8 concurrent jobs
+  across 4 rented GPUs (each worker gets ``CUDA_VISIBLE_DEVICES=<gpu>`` and
+  ``OMP_NUM_THREADS=2 MKL_NUM_THREADS=2``).
+* Writes per-run stdout/stderr to ``<run_dir>/logs/<arm>_<N>m_s<seed>.log`` and
+  appends every completed run (with final mechanism telemetry) to a persistent
+  JSONL ledger ``<out_dir>/train_ledger.jsonl``.
+* Automatically skips any ``(arm, seed)`` whose final ``agent.pt`` already
+  exists, so interrupted cloud runs resume seamlessly.
+* CPU head-to-head evaluation defaults to ``--eval-workers 4`` with
+  ``CUDA_VISIBLE_DEVICES=""`` to stay well inside a 15 GB RAM envelope.
 """
 from __future__ import annotations
 
@@ -16,10 +23,14 @@ import argparse
 import csv
 import json
 import os
+import queue
 import subprocess
 import sys
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -125,6 +136,21 @@ CORE_ARM_ORDER: tuple[str, ...] = (
     "A5_no_pfsp",
 )
 
+TELEMETRY_KEYS: tuple[str, ...] = (
+    "entropy",
+    "ent_tpl",
+    "ent_suit",
+    "suit_active_frac",
+    "clipfrac",
+    "spurious_inert_clipfrac",
+    "explained_variance",
+    "value_loss",
+    "belief_loss",
+    "rnad_loss",
+    "oracle_v_loss",
+    "sps",
+)
+
 
 def git_head_sha() -> str:
     try:
@@ -161,8 +187,9 @@ def build_train_command(
 ) -> list[str]:
     """Build exact `seven523.train` CLI command matching F1_actcond_h512_40m recipe."""
     exp_name = f"{arm.arm_id}_{total_timesteps // 1_000_000}m"
-    cmd = [
+    return [
         python_exe,
+        "-u",
         "-m",
         "seven523.train",
         "--exp-name",
@@ -238,7 +265,6 @@ def build_train_command(
         "--cuda",
         "true" if cuda else "false",
     ]
-    return cmd
 
 
 def find_run_checkpoint(
@@ -260,23 +286,46 @@ def find_run_checkpoint(
     return None
 
 
-def read_last_metrics(run_folder: Path) -> dict[str, float]:
-    """Read final-row telemetry from `metrics.csv` if present."""
+def read_metrics_summary(run_folder: Path, *, tail_rows: int = 25) -> dict[str, float]:
+    """Read tail-averaged telemetry + peak/mean clipfrac from `metrics.csv`."""
     path = run_folder / "metrics.csv"
     if not path.is_file():
         return {}
-    last: dict[str, str] | None = None
+    rows: list[dict[str, str]] = []
     with path.open("r", encoding="utf-8") as fh:
         for row in csv.DictReader(fh):
-            last = row
-    if not last:
+            rows.append(row)
+    if not rows:
         return {}
+    tail = rows[-tail_rows:]
     out: dict[str, float] = {}
-    for k, v in last.items():
-        try:
-            out[k] = float(v)
-        except (TypeError, ValueError):
-            pass
+    for key in TELEMETRY_KEYS:
+        vals = []
+        for r in tail:
+            raw = r.get(key, "")
+            if raw not in ("", None):
+                try:
+                    v = float(raw)
+                    if v == v:  # finite / non-NaN
+                        vals.append(v)
+                except ValueError:
+                    pass
+        if vals:
+            out[key] = sum(vals) / len(vals)
+    # Also compute full-run mean for clipfrac / spurious_inert_clipfrac / suit_active_frac
+    for key in ("clipfrac", "spurious_inert_clipfrac", "suit_active_frac"):
+        vals = []
+        for r in rows:
+            raw = r.get(key, "")
+            if raw not in ("", None):
+                try:
+                    v = float(raw)
+                    if v == v:
+                        vals.append(v)
+                except ValueError:
+                    pass
+        if vals:
+            out[f"mean_{key}"] = sum(vals) / len(vals)
     return out
 
 
@@ -314,14 +363,8 @@ def build_h2h_command(
 
 
 def flatten_h2h_for_train_seed_combine(raw: dict[str, Any]) -> dict[str, Any]:
-    """Adapt a multi-deal-seed `head_to_head.py --json` dict for `combine_duel_seeds`.
-
-    Matches the repository's F5 training-seed aggregation contract
-    (`docs/depth-normalization-plan.md` §4.3): each training seed produces one
-    reading whose point estimate and CI come from its combined deal-seed run.
-    """
+    """Adapt a multi-deal-seed `head_to_head.py --json` dict for `combine_duel_seeds`."""
     if "combined" not in raw:
-        # Single-deal-seed `paired_duel_stats` output is already flat.
         return dict(raw)
     comb = raw["combined"]
     return {
@@ -351,6 +394,8 @@ def build_manifest(
     deal_seeds: str,
     pairs: int,
     eval_workers: int,
+    gpus: list[str],
+    slots_per_gpu: int,
     cuda: bool,
 ) -> dict[str, Any]:
     f1_params = arm_param_count(E2_ARMS["F1_full"])
@@ -393,6 +438,8 @@ def build_manifest(
         "deal_seeds": deal_seeds,
         "pairs_per_deal_seed": pairs,
         "eval_workers": eval_workers,
+        "gpus": gpus,
+        "slots_per_gpu": slots_per_gpu,
         "run_dir": str(run_dir),
         "out_dir": str(out_dir),
         "arms": arm_entries,
@@ -400,11 +447,13 @@ def build_manifest(
 
 
 def format_dry_run(manifest: dict[str, Any]) -> str:
+    n_slots = max(1, len(manifest["gpus"]) * int(manifest["slots_per_gpu"]))
     lines = [
         "# Experiment E2 Pre-Registered Ablation Manifest (Dry Run)",
         "",
         f"- Git SHA: `{manifest['git_sha']}` | `rules_id={manifest['rules_id']}` (rev {manifest['rules_revision']}) | `obs_version={manifest['obs_version']}`",
-        f"- Budget: `{manifest['total_timesteps']:,}` steps/run × seeds `{manifest['seeds']}` | Eval: `{manifest['deal_seeds']}` × `{manifest['pairs_per_deal_seed']}` pairs (`workers={manifest['eval_workers']}`)",
+        f"- Budget: `{manifest['total_timesteps']:,}` steps/run × seeds `{manifest['seeds']}` | GPUs: `{manifest['gpus']}` × `{manifest['slots_per_gpu']}` slot(s)/GPU (`{n_slots}` parallel workers)",
+        f"- Eval: deal seeds `{manifest['deal_seeds']}` × `{manifest['pairs_per_deal_seed']}` pairs (`eval_workers={manifest['eval_workers']}`)",
         "",
         "| Arm | Arch | Hidden | Params | Δ vs F1 | Inert Mask | Belief Aux | PFSP | R-NaD | Oracle Critic | Existing Ckpts |",
         "|---|---|---:|---:|---:|---|---:|---|---:|---|---:|",
@@ -419,9 +468,17 @@ def format_dry_run(manifest: dict[str, Any]) -> str:
             f"{a['league_pfsp']} | {a['rnad_coef']:.2f} | "
             f"{a['oracle_critic']} | {n_exist}/{len(a['runs'])} |"
         )
-    lines.extend(["", "## Sample Commands (seed 1)", ""])
-    for a in manifest["arms"]:
-        lines.append(f"- `{a['arm_id']}`: `{' '.join(a['runs'][0]['train_cmd'])}`")
+    lines.extend(
+        [
+            "",
+            "## Cloud Multi-GPU Quickstart Example (e.g. 4 rented GPUs × 2 slots = 8 concurrent)",
+            "",
+            "```bash",
+            "uv sync --group train",
+            ".venv/bin/python -u tools/run_paper_ablations.py --arms all --seeds 1,2,3 --gpus 0,1,2,3 --slots-per-gpu 2 --stage all",
+            "```",
+        ]
+    )
     return "\n".join(lines) + "\n"
 
 
@@ -429,25 +486,192 @@ def run_train_stage(
     manifest: dict[str, Any], *, force: bool = False
 ) -> None:
     run_dir = Path(manifest["run_dir"])
+    out_dir = Path(manifest["out_dir"])
+    log_dir = run_dir / "logs"
     run_dir.mkdir(parents=True, exist_ok=True)
-    for arm in manifest["arms"]:
-        for r in arm["runs"]:
-            if r["existing_ckpt"] is not None and not force:
-                print(
-                    f"[skip] {arm['arm_id']} seed={r['seed']} already exists: {r['existing_ckpt']}"
-                )
-                continue
+    out_dir.mkdir(parents=True, exist_ok=True)
+    log_dir.mkdir(parents=True, exist_ok=True)
+    ledger_path = out_dir / "train_ledger.jsonl"
+
+    steps = int(manifest["total_timesteps"])
+    jobs: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    # Interleave by seed first so seed-1 of all arms finishes early, then seed-2, then seed-3.
+    for s in manifest["seeds"]:
+        for arm in manifest["arms"]:
+            for r in arm["runs"]:
+                if r["seed"] != s:
+                    continue
+                if r["existing_ckpt"] is not None and not force:
+                    print(
+                        f"[skip] {arm['arm_id']} seed={s} already exists: {r['existing_ckpt']}",
+                        flush=True,
+                    )
+                    continue
+                jobs.append((arm, r))
+
+    if not jobs:
+        print("[train] all requested checkpoints already exist.", flush=True)
+        return
+
+    gpus = list(manifest.get("gpus") or ["0"])
+    slots_per_gpu = max(1, int(manifest.get("slots_per_gpu", 1)))
+    slot_queue: queue.Queue[tuple[str, int]] = queue.Queue()
+    for slot_idx in range(slots_per_gpu):
+        for g in gpus:
+            slot_queue.put((g, slot_idx))
+    max_workers = len(gpus) * slots_per_gpu
+    ledger_lock = threading.Lock()
+
+    def _run_one(item: tuple[dict[str, Any], dict[str, Any]]) -> None:
+        arm, r = item
+        aid = arm["arm_id"]
+        seed = int(r["seed"])
+        gpu_id, slot_idx = slot_queue.get()
+        try:
+            env = dict(os.environ)
+            env["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
+            env.setdefault("OMP_NUM_THREADS", "2")
+            env.setdefault("MKL_NUM_THREADS", "2")
+            log_path = log_dir / f"{aid}_{steps // 1_000_000}m_s{seed}.log"
             print(
-                f"[train] {arm['arm_id']} seed={r['seed']} ({manifest['total_timesteps']:,} steps)"
+                f"[start] {aid} seed={seed} on GPU {gpu_id} (slot {slot_idx}) -> {log_path}",
+                flush=True,
             )
             t0 = time.perf_counter()
-            subprocess.run(r["train_cmd"], check=True)
+            with log_path.open("w", encoding="utf-8") as log_fh:
+                log_fh.write(
+                    f"# cmd: {' '.join(r['train_cmd'])}\n"
+                    f"# gpu={gpu_id} slot={slot_idx} git_sha={manifest['git_sha']} "
+                    f"started_utc={datetime.now(timezone.utc).isoformat()}\n"
+                )
+                log_fh.flush()
+                subprocess.run(
+                    r["train_cmd"],
+                    check=True,
+                    env=env,
+                    stdout=log_fh,
+                    stderr=subprocess.STDOUT,
+                )
             dt = time.perf_counter() - t0
-            print(f"[done]  {arm['arm_id']} seed={r['seed']} in {dt:.1f}s")
+            ckpt = find_run_checkpoint(run_dir, aid, steps, seed)
+            metrics = (
+                read_metrics_summary(ckpt.parent) if ckpt is not None else {}
+            )
+            record = {
+                "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+                "git_sha": manifest["git_sha"],
+                "rules_id": manifest["rules_id"],
+                "arm_id": aid,
+                "seed": seed,
+                "total_timesteps": steps,
+                "param_count": arm["param_count"],
+                "gpu_id": gpu_id,
+                "wall_seconds": round(dt, 2),
+                "ckpt": str(ckpt) if ckpt is not None else None,
+                "log_path": str(log_path),
+                "metrics": metrics,
+            }
+            with ledger_lock:
+                with ledger_path.open("a", encoding="utf-8") as lfh:
+                    lfh.write(json.dumps(record) + "\n")
+            sps = metrics.get("sps", float("nan"))
+            ent = metrics.get("entropy", float("nan"))
+            spur = metrics.get("mean_spurious_inert_clipfrac", float("nan"))
+            print(
+                f"[done]  {aid} seed={seed} on GPU {gpu_id} in {dt:.1f}s "
+                f"(sps={sps:.0f}, ent={ent:.3f}, spur_clip={spur:.4f})",
+                flush=True,
+            )
+        finally:
+            slot_queue.put((gpu_id, slot_idx))
+
+    if max_workers == 1:
+        for job in jobs:
+            _run_one(job)
+    else:
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            futs = [pool.submit(_run_one, job) for job in jobs]
+            for fut in futs:
+                fut.result()
+
+
+def format_eval_report(summary: dict[str, Any]) -> str:
+    manifest = summary["manifest"]
+    ref = summary["reference_arm"]
+    lines = [
+        "# Experiment E2: Multi-Seed Leave-One-Out Ablation Report",
+        "",
+        f"- Git SHA: `{manifest['git_sha']}` | `rules_id={manifest['rules_id']}` (rev {manifest['rules_revision']}) | `obs_version={manifest['obs_version']}`",
+        f"- Budget: `{manifest['total_timesteps']:,}` steps/run × seeds `{manifest['seeds']}` | Reference: `{ref}`",
+        f"- H2H protocol: paired seat-swapped CRN, deal seeds `{manifest['deal_seeds']}` × `{manifest['pairs_per_deal_seed']}` pairs per training seed",
+        "",
+        f"## 1. Paired Head-to-Head Elo vs. `{ref}` (Negative = Weaker than `{ref}`)",
+        "",
+        "| Arm | Params | k (seeds) | Total Deals | Δ Elo (95% z-CI) | Win Rate | Seed SD | Sign p-val |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|",
+    ]
+    by_id = {a["arm_id"]: a for a in manifest["arms"]}
+    for key, comp in summary["comparisons"].items():
+        arm_id = key.split("_vs_")[0]
+        p_cnt = by_id.get(arm_id, {}).get("param_count", 0)
+        if "combined" in comp:
+            c = comp["combined"]
+            ed = c["elo_diff"]
+            wr = c["winrate"]
+            pv = c["deal_sign"]["p_value"]
+            lines.append(
+                f"| `{arm_id}` | {p_cnt:,} | {comp['k']} | {comp['deals']} | "
+                f"{ed['mean']:+.1f} [{ed['ci'][0]:+.1f}, {ed['ci'][1]:+.1f}] | "
+                f"{100.0 * wr['mean']:.1f}% | {ed['between_seed_sd']:.1f} | {pv:.3g} |"
+            )
+        elif "result" in comp:
+            r = comp["result"]
+            lo, hi = r["elo_diff_ci"]
+            pv = r["deal_sign"]["p_value"]
+            lines.append(
+                f"| `{arm_id}` | {p_cnt:,} | 1 (s{comp['single_seed']}) | {r['deals']} | "
+                f"{r['elo_diff']:+.1f} [{lo:+.1f}, {hi:+.1f}] | "
+                f"{100.0 * r['winrate']:.1f}% | — | {pv:.3g} |"
+            )
+
+    lines.extend(
+        [
+            "",
+            "## 2. Mechanism Telemetry (Mean Across Available Seeds)",
+            "",
+            "| Arm | Ckpts | Entropy | `ent_tpl` | `ent_suit` | `suit_active` | Mean Clip | Spurious Inert Clip | Critic EV | Belief Loss | SPS |",
+            "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        ]
+    )
+    for arm in manifest["arms"]:
+        aid = arm["arm_id"]
+        entries = [e for e in summary["telemetry"].get(aid, []) if e.get("metrics")]
+
+        def _avg(k: str) -> str:
+            vals = [e["metrics"][k] for e in entries if k in e["metrics"]]
+            if not vals:
+                return "—"
+            return f"{sum(vals) / len(vals):.4f}" if "clip" in k or "active" in k else f"{sum(vals) / len(vals):.3f}"
+
+        sps_vals = [e["metrics"]["sps"] for e in entries if "sps" in e["metrics"]]
+        sps_s = f"{sum(sps_vals) / len(sps_vals):.0f}" if sps_vals else "—"
+        lines.append(
+            f"| `{aid}` | {len(entries)}/{len(manifest['seeds'])} | "
+            f"{_avg('entropy')} | {_avg('ent_tpl')} | {_avg('ent_suit')} | "
+            f"{_avg('mean_suit_active_frac')} | {_avg('mean_clipfrac')} | "
+            f"{_avg('mean_spurious_inert_clipfrac')} | {_avg('explained_variance')} | "
+            f"{_avg('belief_loss')} | {sps_s} |"
+        )
+    lines.append("")
+    return "\n".join(lines)
 
 
 def run_eval_stage(
-    manifest: dict[str, Any], *, reference_arm: str = "F1_full", force: bool = False
+    manifest: dict[str, Any],
+    *,
+    reference_arm: str = "F1_full",
+    force: bool = False,
+    report_only: bool = False,
 ) -> dict[str, Any]:
     run_dir = Path(manifest["run_dir"])
     out_dir = Path(manifest["out_dir"])
@@ -459,7 +683,6 @@ def run_eval_stage(
     env_cpu = dict(os.environ)
     env_cpu["CUDA_VISIBLE_DEVICES"] = ""
 
-    # Gather telemetry for every arm/seed
     telemetry: dict[str, list[dict[str, Any]]] = {}
     for arm in manifest["arms"]:
         aid = arm["arm_id"]
@@ -470,7 +693,9 @@ def run_eval_stage(
                 {
                     "seed": s,
                     "ckpt": str(ckpt) if ckpt is not None else None,
-                    "metrics": read_last_metrics(ckpt.parent) if ckpt is not None else {},
+                    "metrics": (
+                        read_metrics_summary(ckpt.parent) if ckpt is not None else {}
+                    ),
                 }
             )
 
@@ -488,7 +713,7 @@ def run_eval_stage(
                 continue
             out_json = h2h_dir / f"{aid}_vs_{reference_arm}_s{s}.json"
             games_out = h2h_dir / f"{aid}_vs_{reference_arm}_s{s}.games.jsonl"
-            if force or not out_json.is_file():
+            if not report_only and (force or not out_json.is_file()):
                 cmd = build_h2h_command(
                     aid,
                     left_ckpt,
@@ -499,14 +724,15 @@ def run_eval_stage(
                     workers=int(manifest["eval_workers"]),
                     games_out=games_out,
                 )
-                print(f"[h2h] {aid} vs {reference_arm} (train seed {s})")
+                print(f"[h2h] {aid} vs {reference_arm} (train seed {s})", flush=True)
                 proc = subprocess.run(
                     cmd, check=True, env=env_cpu, capture_output=True, text=True
                 )
                 out_json.write_text(proc.stdout.strip() + "\n", encoding="utf-8")
-            raw = json.loads(out_json.read_text(encoding="utf-8"))
-            per_seed_docs.append(flatten_h2h_for_train_seed_combine(raw))
-            used_seeds.append(s)
+            if out_json.is_file():
+                raw = json.loads(out_json.read_text(encoding="utf-8"))
+                per_seed_docs.append(flatten_h2h_for_train_seed_combine(raw))
+                used_seeds.append(s)
         if len(per_seed_docs) >= 2:
             comparisons[f"{aid}_vs_{reference_arm}"] = combine_duel_seeds(
                 per_seed_docs, seeds=used_seeds
@@ -526,6 +752,9 @@ def run_eval_stage(
     (out_dir / "summary.json").write_text(
         json.dumps(summary, indent=2) + "\n", encoding="utf-8"
     )
+    report_md = format_eval_report(summary)
+    (out_dir / "REPORT.md").write_text(report_md, encoding="utf-8")
+    print(report_md, flush=True)
     return summary
 
 
@@ -547,8 +776,22 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--deal-seeds", type=str, default="0,1,2")
     p.add_argument("--pairs", type=int, default=400)
     p.add_argument("--eval-workers", type=int, default=4)
+    p.add_argument(
+        "--gpus",
+        type=str,
+        default="0",
+        help="comma-separated CUDA device IDs to schedule across (e.g. '0,1,2,3')",
+    )
+    p.add_argument(
+        "--slots-per-gpu",
+        type=int,
+        default=1,
+        help="concurrent training jobs per GPU (default 1; 2 fits easily on 8GB+ GPUs)",
+    )
     p.add_argument("--reference-arm", type=str, default="F1_full")
-    p.add_argument("--stage", choices=["train", "eval", "all"], default="all")
+    p.add_argument(
+        "--stage", choices=["train", "eval", "report", "all"], default="all"
+    )
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--force", action="store_true")
     p.add_argument("--no-cuda", action="store_true")
@@ -566,6 +809,7 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit(f"Unknown arm IDs: {unknown}; valid: {list(E2_ARMS.keys())}")
     arms = [E2_ARMS[a] for a in arm_ids]
     seeds = [int(x) for x in args.seeds.split(",") if x.strip()]
+    gpus = [x.strip() for x in args.gpus.split(",") if x.strip()] or ["0"]
 
     manifest = build_manifest(
         arms,
@@ -576,6 +820,8 @@ def main(argv: list[str] | None = None) -> int:
         deal_seeds=args.deal_seeds,
         pairs=args.pairs,
         eval_workers=args.eval_workers,
+        gpus=gpus,
+        slots_per_gpu=args.slots_per_gpu,
         cuda=not args.no_cuda,
     )
     if args.dry_run:
@@ -588,9 +834,12 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.stage in ("train", "all"):
         run_train_stage(manifest, force=args.force)
-    if args.stage in ("eval", "all"):
+    if args.stage in ("eval", "report", "all"):
         run_eval_stage(
-            manifest, reference_arm=args.reference_arm, force=args.force
+            manifest,
+            reference_arm=args.reference_arm,
+            force=args.force,
+            report_only=(args.stage == "report"),
         )
     return 0
 

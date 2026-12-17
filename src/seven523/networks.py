@@ -1364,7 +1364,45 @@ class Agent(nn.Module):
             )
         else:
             action = action.long()
-        if mask_inert_suit and len(multi_categoricals) >= 2:
+        self._last_diag: dict[str, torch.Tensor] | None = None
+        if len(multi_categoricals) >= 2 and x.shape[1] >= 54 and nvec_list[0] == len(CATALOG):
+            c2r, act_tr, act_elig = _suit_mask_tables(x.device)
+            tpl = action[0]
+            hand_counts = x[:, :54] @ c2r
+            top_r = act_tr[tpl]
+            suit_active = (
+                act_elig[tpl]
+                & (hand_counts.gather(1, top_r.unsqueeze(1)).squeeze(1) >= 1.5)
+            ).to(logits.dtype)
+            lp0 = multi_categoricals[0].log_prob(tpl)
+            lp1_raw = multi_categoricals[1].log_prob(action[1])
+            ent0_raw = multi_categoricals[0].entropy()
+            ent1_raw = multi_categoricals[1].entropy()
+            self._last_diag = {
+                "ent_tpl": ent0_raw.detach().mean(),
+                "ent_suit": ent1_raw.detach().mean(),
+                "suit_active": suit_active.detach(),
+                "lp0": lp0.detach(),
+            }
+            if mask_inert_suit:
+                logprob = lp0 + lp1_raw * suit_active
+                entropy = ent0_raw + ent1_raw * suit_active
+            else:
+                logprob = lp0 + lp1_raw
+                entropy = ent0_raw + ent1_raw
+                if len(multi_categoricals) > 2:
+                    extra_lp = torch.stack(
+                        [
+                            cat.log_prob(ha)
+                            for ha, cat in zip(action[2:], multi_categoricals[2:])
+                        ]
+                    ).sum(0)
+                    extra_ent = torch.stack(
+                        [cat.entropy() for cat in multi_categoricals[2:]]
+                    ).sum(0)
+                    logprob = logprob + extra_lp
+                    entropy = entropy + extra_ent
+        elif mask_inert_suit and len(multi_categoricals) >= 2:
             c2r, act_tr, act_elig = _suit_mask_tables(x.device)
             tpl = action[0]
             hand_counts = x[:, :54] @ c2r

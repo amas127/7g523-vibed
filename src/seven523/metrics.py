@@ -30,6 +30,13 @@ LOG_FIELDS = (
     "eval_score",
     "eval_score_diff",
     "eval_win_rate",
+    "belief_loss",
+    "rnad_loss",
+    "oracle_v_loss",
+    "suit_active_frac",
+    "ent_tpl",
+    "ent_suit",
+    "spurious_inert_clipfrac",
 )
 
 
@@ -67,6 +74,13 @@ TB_TAGS: dict[str, str] = {
     "eval_score": "eval/learner_score",
     "eval_score_diff": "eval/score_diff",
     "eval_win_rate": "eval/win_rate",
+    "belief_loss": "losses/belief_loss",
+    "rnad_loss": "losses/rnad_loss",
+    "oracle_v_loss": "losses/oracle_v_loss",
+    "suit_active_frac": "diag/suit_active_frac",
+    "ent_tpl": "diag/ent_tpl",
+    "ent_suit": "diag/ent_suit",
+    "spurious_inert_clipfrac": "diag/spurious_inert_clipfrac",
 }
 
 

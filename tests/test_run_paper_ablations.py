@@ -95,3 +95,97 @@ def test_flatten_h2h_adapts_multi_deal_seed_output_for_combine_duel_seeds() -> N
     assert merged["k"] == 2
     assert merged["deals"] == 2400
     assert merged["combined"]["elo_diff"]["mean"] == pytest.approx(-53.0)
+
+
+def test_ppo_update_logs_mechanism_telemetry_and_spurious_inert_clipfrac() -> None:
+    import torch
+
+    from seven523.actions import nvec_for
+    from seven523.env import observation_dim
+    from seven523.networks import Agent, BeliefAuxHead
+    from seven523.ppo import PPOConfig, RolloutBatch, ppo_update
+    from seven523.rules import DEFAULT_RULES
+
+    torch.manual_seed(0)
+    obs_dim = observation_dim(2)
+    nvec = nvec_for(DEFAULT_RULES)
+    bsz = 32
+    obs = torch.zeros(bsz, obs_dim)
+    # Give every sample a small legal hand so card counts are valid
+    obs[:, :7] = 1.0
+    obs[:, -55:-1] = 1.0
+    masks = torch.ones(bsz, sum(nvec), dtype=torch.bool)
+    oracle = torch.zeros(bsz, 110)
+
+    for mask_inert in (True, False):
+        agent = Agent(obs_dim, nvec, hidden=16, activation="silu", arch="actcond")
+        belief_head = BeliefAuxHead(16)
+        opt = torch.optim.Adam(
+            list(agent.parameters()) + list(belief_head.parameters()), lr=5e-2
+        )
+        with torch.no_grad():
+            actions, logprobs, _, values = agent.get_action_and_value(
+                obs, masks, mask_inert_suit=mask_inert
+            )
+        batch = RolloutBatch(
+            obs=obs,
+            actions=actions,
+            logprobs=logprobs,
+            advantages=torch.randn(bsz),
+            returns=torch.randn(bsz),
+            values=values.view(-1),
+            action_masks=masks,
+            oracle_obs=oracle,
+        )
+        cfg = PPOConfig(
+            num_minibatches=2,
+            update_epochs=3,
+            norm_adv=True,
+            clip_coef=0.1,
+            clip_vloss=True,
+            ent_coef=0.01,
+            vf_coef=0.5,
+            max_grad_norm=0.5,
+            target_kl=None,
+            mask_inert_suit=mask_inert,
+            belief_aux_coef=0.15,
+        )
+        losses = ppo_update(agent, opt, batch, cfg, belief_head=belief_head)
+        for key in (
+            "belief_loss",
+            "suit_active_frac",
+            "ent_tpl",
+            "ent_suit",
+            "spurious_inert_clipfrac",
+        ):
+            assert key in losses
+        if mask_inert:
+            assert losses["spurious_inert_clipfrac"] == 0.0
+        else:
+            assert 0.0 <= losses["spurious_inert_clipfrac"] <= 1.0
+
+
+def test_dry_run_accepts_multi_gpu_flags(tmp_path: Path) -> None:
+    mod = _load_runner()
+    out_dir = tmp_path / "e2_mgpu"
+    rc = mod.main(
+        [
+            "--arms",
+            "all",
+            "--seeds",
+            "1,2,3",
+            "--gpus",
+            "0,1,2,3",
+            "--slots-per-gpu",
+            "2",
+            "--run-dir",
+            str(tmp_path / "runs"),
+            "--out-dir",
+            str(out_dir),
+            "--dry-run",
+        ]
+    )
+    assert rc == 0
+    doc = json.loads((out_dir / "manifest_e2.json").read_text(encoding="utf-8"))
+    assert doc["gpus"] == ["0", "1", "2", "3"]
+    assert doc["slots_per_gpu"] == 2

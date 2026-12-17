@@ -274,8 +274,49 @@ def ppo_update(
     b_inds = np.arange(batch.size)
     device = batch.obs.device
     clipfracs: list[float] = []
+    spurious_clips: list[float] = []
+    ent_tpls: list[float] = []
+    ent_suits: list[float] = []
+    suit_active_fracs: list[float] = []
     old_approx_kl = approx_kl = pg_loss = v_loss = entropy_loss = torch.tensor(0.0)
+    belief_loss = rnad_loss = ov_loss = torch.tensor(0.0)
+    has_belief_loss = has_rnad_loss = has_oracle_loss = False
     outcome_accuracy = float("nan")
+
+    # Pre-update primary-head logprobs for Theorem 1.2 spurious-inert-clip
+    # telemetry when mask_inert_suit=False (exact 0.0 when True).
+    old_lp0: torch.Tensor | None = None
+    if (
+        not config.mask_inert_suit
+        and len(agent._nvec_list) >= 2
+        and batch.obs.shape[1] >= 54
+    ):
+        old_lp0_chunks: list[torch.Tensor] = []
+        with torch.no_grad():
+            for start in range(0, batch.size, minibatch_size):
+                end = min(start + minibatch_size, batch.size)
+                agent.get_action_and_value(
+                    batch.obs[start:end],
+                    batch.action_masks[start:end],
+                    batch.actions.long()[start:end].T,
+                    seqs=None if batch.seqs is None else batch.seqs[start:end],
+                    events=None if batch.events is None else batch.events[start:end],
+                    event_seats=(
+                        None
+                        if batch.event_seats is None
+                        else batch.event_seats[start:end]
+                    ),
+                    event_mask=(
+                        None
+                        if batch.event_mask is None
+                        else batch.event_mask[start:end]
+                    ),
+                    mask_inert_suit=False,
+                )
+                if agent._last_diag is not None:
+                    old_lp0_chunks.append(agent._last_diag["lp0"])
+        if old_lp0_chunks and sum(c.shape[0] for c in old_lp0_chunks) == batch.size:
+            old_lp0 = torch.cat(old_lp0_chunks, dim=0)
 
     for _epoch in range(config.update_epochs):
         np.random.shuffle(b_inds)
@@ -306,9 +347,26 @@ def ppo_update(
                 # calculate approx_kl http://joschu.net/blog/kl-approx.html
                 old_approx_kl = (-logratio).mean()
                 approx_kl = ((ratio - 1) - logratio).mean()
-                clipfracs.append(
-                    ((ratio - 1.0).abs() > config.clip_coef).float().mean().item()
-                )
+                clipped = (ratio - 1.0).abs() > config.clip_coef
+                clipfracs.append(clipped.float().mean().item())
+                diag = getattr(agent, "_last_diag", None)
+                if diag is not None:
+                    ent_tpls.append(float(diag["ent_tpl"].item()))
+                    ent_suits.append(float(diag["ent_suit"].item()))
+                    sa = diag["suit_active"]
+                    suit_active_fracs.append(float(sa.mean().item()))
+                    if config.mask_inert_suit:
+                        spurious_clips.append(0.0)
+                    elif old_lp0 is not None:
+                        inert = sa < 0.5
+                        if bool(inert.any()):
+                            r0 = (diag["lp0"] - old_lp0[mb_inds]).exp()
+                            clipped0 = (r0 - 1.0).abs() > config.clip_coef
+                            spur = clipped & (~clipped0) & inert
+                            spurious_clips.append(
+                                float(spur.float().sum().item())
+                                / float(inert.float().sum().item())
+                            )
 
             mb_advantages = batch.advantages[mb_inds]
             if config.norm_adv:
@@ -463,6 +521,7 @@ def ppo_update(
                     .sum(dim=-1)
                     .mean()
                 )
+                has_rnad_loss = True
 
             belief_loss = torch.tensor(0.0, device=device)
             if (
@@ -488,6 +547,7 @@ def ppo_update(
                 belief_loss = belief_head.loss(
                     trunk_h, batch.obs[mb_inds], batch.oracle_obs[mb_inds]
                 )
+                has_belief_loss = True
 
             loss = (
                 pg_loss
@@ -519,6 +579,7 @@ def ppo_update(
                     batch.obs[mb_inds], batch.oracle_obs[mb_inds]
                 ).view(-1)
                 ov_loss = 0.5 * ((ov_pred - batch.oracle_returns[mb_inds]) ** 2).mean()
+                has_oracle_loss = True
                 oracle_optimizer.zero_grad()
                 ov_loss.backward()
                 nn.utils.clip_grad_norm_(
@@ -545,4 +606,16 @@ def ppo_update(
     if config.vf_outcome:
         losses["outcome_loss"] = float(outcome_loss.item())
         losses["outcome_accuracy"] = outcome_accuracy
+    if has_belief_loss:
+        losses["belief_loss"] = float(belief_loss.item())
+    if has_rnad_loss:
+        losses["rnad_loss"] = float(rnad_loss.item())
+    if has_oracle_loss:
+        losses["oracle_v_loss"] = float(ov_loss.item())
+    if suit_active_fracs:
+        losses["suit_active_frac"] = float(np.mean(suit_active_fracs))
+        losses["ent_tpl"] = float(np.mean(ent_tpls))
+        losses["ent_suit"] = float(np.mean(ent_suits))
+    if spurious_clips:
+        losses["spurious_inert_clipfrac"] = float(np.mean(spurious_clips))
     return losses
