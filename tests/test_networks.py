@@ -1234,3 +1234,32 @@ def test_actcond_no_direct_drops_direct_head_and_round_trips(tmp_path):
     np_agent, _ = load_np_agent(npz_path)
     np_logits = np_agent.policy_logits(obs.numpy())
     assert torch.allclose(torch.from_numpy(np_logits), logits, atol=1e-5)
+
+
+def test_actcond_supports_three_player_observations():
+    from seven523.env import Seven523Env, observation_dim
+    from seven523.rules import Rules
+
+    r3 = Rules(num_players=3)
+    obs_dim_3 = observation_dim(3)
+    assert obs_dim_3 == 182
+    env = Seven523Env(rules=r3, seed=0)
+    obs_np, _ = env.reset()
+    assert obs_np.shape == (obs_dim_3,)
+    agent = Agent(
+        obs_dim_3,
+        NVEC,
+        hidden=32,
+        activation="silu",
+        arch="actcond",
+        num_players=3,
+    )
+    obs = torch.from_numpy(obs_np).unsqueeze(0)
+    mask = torch.tensor(env.action_mask, dtype=torch.bool).unsqueeze(0)
+    action, logprob, entropy, value = agent.get_action_and_value(
+        obs, mask, mask_inert_suit=True
+    )
+    assert action.shape == (1, 2)
+    assert torch.isfinite(logprob).all() and torch.isfinite(entropy).all()
+    assert torch.isfinite(value).all()
+    assert agent._last_diag is not None
