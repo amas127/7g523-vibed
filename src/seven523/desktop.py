@@ -342,8 +342,27 @@ def run_smoke_test(url: str) -> dict[str, Any]:
     }
 
 
-def _open_native_window(url: str, *, width: int, height: int, debug: bool) -> None:
+def _show_error_box(title: str, message: str) -> None:
+    """Show a native error dialog on Windows when running without a console."""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+
+        ctypes.windll.user32.MessageBoxW(None, message, title, 0x10)  # MB_ICONERROR
+    except Exception:
+        pass
+
+
+def _open_native_window(
+    url: str, *, width: int, height: int, debug: bool, data_dir: Path | None = None
+) -> None:
     import webview  # lazy so --browser / --smoke-test work without pywebview
+
+    if sys.platform == "win32" and data_dir is not None:
+        wv_dir = data_dir / "webview"
+        wv_dir.mkdir(parents=True, exist_ok=True)
+        os.environ.setdefault("WEBVIEW2_USER_DATA_FOLDER", str(wv_dir))
 
     webview.create_window(
         APP_TITLE,
@@ -421,6 +440,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    import traceback
+
     args = build_parser().parse_args(list(argv) if argv is not None else None)
     data_dir = resolve_data_dir(args.data_dir)
     data_dir.mkdir(parents=True, exist_ok=True)
@@ -433,7 +454,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             else (bundle_dir / "manifest.json")
         )
         if not manifest.is_file():
-            print(f"[7g523-desktop] 找不到 manifest.json: {manifest}", file=sys.stderr)
+            msg = f"找不到 manifest.json: {manifest}"
+            print(f"[7g523-desktop] {msg}", file=sys.stderr)
+            if is_frozen() and not args.smoke_test:
+                _show_error_box(APP_TITLE, f"{msg}\n\n日志：{data_dir / 'desktop.log'}")
             return 1
 
         prior: Path | None
@@ -488,13 +512,18 @@ def main(argv: Sequence[str] | None = None) -> int:
                         return 0
                 try:
                     _open_native_window(
-                        url, width=args.width, height=args.height, debug=args.debug
+                        url,
+                        width=args.width,
+                        height=args.height,
+                        debug=args.debug,
+                        data_dir=data_dir,
                     )
-                except ImportError as exc:
+                except Exception as exc:  # noqa: BLE001 - fall back to browser
                     print(
-                        f"[7g523-desktop] pywebview 未安装 ({exc})，改用系统浏览器打开：{url}",
+                        f"[7g523-desktop] 原生窗口启动失败 ({exc})，改用系统浏览器打开：{url}",
                         file=sys.stderr,
                     )
+                    traceback.print_exc()
                     webbrowser.open(url)
                     try:
                         while True:
@@ -505,6 +534,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                 httpd.shutdown()
                 httpd.server_close()
         return 0
+    except Exception as exc:  # noqa: BLE001
+        traceback.print_exc()
+        if is_frozen() and not args.smoke_test:
+            _show_error_box(
+                APP_TITLE,
+                f"启动失败：{exc}\n\n详细日志：{data_dir / 'desktop.log'}",
+            )
+        return 1
     finally:
         if log_handle is not None:
             log_handle.close()

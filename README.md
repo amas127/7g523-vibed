@@ -46,6 +46,7 @@ uv run --group train 7g523-eval --checkpoint runs/<run>/agent.pt --episodes 1000
 | `uv run --group train 7g523-eval` | 批量评估 checkpoint |
 | `uv run --group train 7g523-elo` | 10 局真人定级会话（`seven523.placement`） |
 | `uv run [--group train] 7g523-web` | 浏览器牌桌；无 torch 时只能打 random |
+| `uv run 7g523-desktop` | 原生桌面窗口（内置纯 NumPy 推理 + C99 搜索；打包指南：[docs/packaging.md](docs/packaging.md)） |
 
 ### Python 调用
 
@@ -104,6 +105,7 @@ ppo-implementation-details/   外部 PPO 参考实现（git submodule）
 | 实验报告索引 + 当前结论 + 规范数字 | [docs/experiments/README.md](docs/experiments/README.md) |
 | 训练 / 评估手册 | [docs/training.md](docs/training.md) |
 | 人机对战 / 定级 / 浏览器手册 | [docs/human-play.md](docs/human-play.md) |
+| 桌面客户端 / Windows `.exe` 打包 | [docs/packaging.md](docs/packaging.md) |
 | 下一步方向备忘（value / belief / policy） | [save.md](save.md) |
 | 后 v5 结构性选项决策备忘 | [docs/post-v5-structural-options.md](docs/post-v5-structural-options.md) |
 | 外部 PPO 参考实现 | [ppo-implementation-details/](ppo-implementation-details/)（submodule） |

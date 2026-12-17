@@ -60,14 +60,18 @@ uv run --group train python tools/export_npz.py --fp16 \
 
 1. **Python 3.12**（勾选 Add to PATH）
 2. **Inno Setup 6**：<https://jrsoftware.org/isdl.php>（用于把 `dist\7g523\` 打包成单文件 `7g523-Setup-<version>.exe`）
-3. **C 编译器（推荐，用于启用 `search_F1_actcond_h512_40m` C99 搜索）**：`gcc`（MinGW-w64 / MSYS2）、`clang` 或 Visual Studio Build Tools（`cl.exe`）任意其一即可。若未安装，构建脚本会跳过 `_fastmcts.dll` 并自动退回 7 档 raw 模型。
+3. **C 编译器（启用 `Lv.7 地狱` C99 搜索必需）**：推荐安装自包含 MinGW-w64 GCC：
+   ```powershell
+   winget install BrechtSanders.WinLibs.POSIX.UCRT
+   ```
+   （也支持 MSYS2 `gcc`、Visual Studio Build Tools `cl.exe` 或 `clang`；安装后需重开 PowerShell 窗口使 `PATH` 生效）。若未检测到编译器，默认会跳过 `_fastmcts.dll` 并退回 `Lv.0`–`Lv.6`；传入 `-RequireSearch` 可强制要求编译成功。
 
 ### 一键构建
 
 在仓库根目录打开 PowerShell 运行：
 
 ```powershell
-.\packaging\windows\build.ps1
+.\packaging\windows\build.ps1 -RequireSearch
 ```
 
 脚本会自动完成：
@@ -79,6 +83,7 @@ uv run --group train python tools/export_npz.py --fp16 \
 
 可选参数：
 - `-Version 1.0.0`：指定安装包版本号（默认读取 `pyproject.toml`）
+- `-RequireSearch`：强制要求检测到 C 编译器并编出 `_fastmcts.dll`（确保包含 `Lv.7 地狱`）
 - `-SkipInstaller`：只生成便携目录 `dist\7g523\`，不调用 Inno Setup
 - `-SkipVenvInstall`：复用已有 `.venv-pack` 加快二次构建
 
