@@ -18,7 +18,8 @@ param(
     [string]$Version = "",
     [string]$Python = "python",
     [switch]$SkipVenvInstall,
-    [switch]$SkipInstaller
+    [switch]$SkipInstaller,
+    [switch]$RequireSearch
 )
 
 $ErrorActionPreference = "Stop"
@@ -67,30 +68,44 @@ try {
         throw "Missing bundle manifest: $ManifestPath"
     }
 
-    # Build native C99 search library (_fastmcts.dll) for search_F1_actcond_h512_40m
+    # Build native C99 search library (_fastmcts.dll) for Lv.7 (lv7)
     $MctsSrc = Join-Path $RepoRoot "src\seven523\_fastmcts.c"
     $MctsDll = Join-Path $RepoRoot "src\seven523\_fastmcts.dll"
     if (Test-Path $MctsSrc) {
-        $Gcc = Get-Command "gcc.exe" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
-        $Clang = Get-Command "clang.exe" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+        $Gcc = @(
+            @(
+                (Get-Command "gcc.exe" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source),
+                "$env:LOCALAPPDATA\Microsoft\WinGet\Links\gcc.exe",
+                "C:\msys64\ucrt64\bin\gcc.exe",
+                "C:\msys64\mingw64\bin\gcc.exe"
+            ) | Where-Object { $_ -and (Test-Path $_) }
+        )[0]
+        $Clang = @(
+            @(
+                (Get-Command "clang.exe" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source),
+                "C:\Program Files\LLVM\bin\clang.exe"
+            ) | Where-Object { $_ -and (Test-Path $_) }
+        )[0]
         $Cl = Get-Command "cl.exe" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
         if ($Gcc) {
             Write-Host "[build] Compiling _fastmcts.dll via $Gcc ..."
             & $Gcc -O3 -shared -static-libgcc $MctsSrc -o $MctsDll
             if ($LASTEXITCODE -ne 0) { throw "gcc failed to build _fastmcts.dll" }
-        } elseif ($Clang) {
-            Write-Host "[build] Compiling _fastmcts.dll via $Clang ..."
-            & $Clang -O3 -shared $MctsSrc -o $MctsDll
-            if ($LASTEXITCODE -ne 0) { throw "clang failed to build _fastmcts.dll" }
         } elseif ($Cl) {
             Write-Host "[build] Compiling _fastmcts.dll via $Cl ..."
             & $Cl /nologo /O2 /LD $MctsSrc "/Fe:$MctsDll"
             if ($LASTEXITCODE -ne 0) { throw "cl.exe failed to build _fastmcts.dll" }
             Remove-Item -ErrorAction SilentlyContinue (Join-Path $RepoRoot "_fastmcts.obj"), (Join-Path $RepoRoot "src\seven523\_fastmcts.lib"), (Join-Path $RepoRoot "src\seven523\_fastmcts.exp")
+        } elseif ($Clang) {
+            Write-Host "[build] Compiling _fastmcts.dll via $Clang ..."
+            & $Clang -O3 -shared $MctsSrc -o $MctsDll
+            if ($LASTEXITCODE -ne 0) { throw "clang failed to build _fastmcts.dll" }
         } elseif (Test-Path $MctsDll) {
             Write-Host "[build] Using existing pre-built $MctsDll" -ForegroundColor Yellow
+        } elseif ($RequireSearch) {
+            throw "No C compiler (gcc/cl/clang) found and -RequireSearch was set. Install MinGW-w64 (e.g. 'winget install BrechtSanders.WinLibs.POSIX.UCRT') and open a new terminal."
         } else {
-            Write-Warning "No C compiler (gcc/clang/cl) found; _fastmcts.dll will be omitted and the app will run with raw neural opponents only (install MinGW-w64 / LLVM / VS Build Tools to include search_F1_actcond_h512_40m)."
+            Write-Warning "No C compiler (gcc/cl/clang) found; _fastmcts.dll will be omitted and Lv.7 will not be included (install MinGW-w64 via 'winget install BrechtSanders.WinLibs.POSIX.UCRT' to include Lv.7)."
         }
     }
 
@@ -116,11 +131,13 @@ try {
     }
 
     $IsccCandidates = @(
-        (Get-Command "iscc.exe" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source),
-        "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
-        "$env:ProgramFiles\Inno Setup 6\ISCC.exe",
-        "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
-    ) | Where-Object { $_ -and (Test-Path $_) }
+        @(
+            (Get-Command "iscc.exe" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source),
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+            "$env:ProgramFiles\Inno Setup 6\ISCC.exe",
+            "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
+        ) | Where-Object { $_ -and (Test-Path $_) }
+    )
 
     if (-not $IsccCandidates) {
         Write-Warning "Inno Setup 6 (ISCC.exe) not found. Install it from https://jrsoftware.org/isdl.php and re-run, or run with -SkipInstaller."
