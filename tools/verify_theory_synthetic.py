@@ -33,7 +33,9 @@ import argparse
 import csv
 import json
 import math
+import multiprocessing as mp
 import time
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -228,9 +230,9 @@ def _run_e1a_trial(
     n_secondary: int = 4,
     obs_dim: int = 16,
     hidden: int = 64,
-    n_updates: int = 120,
+    n_updates: int = 80,
     batch_size: int = 512,
-    minibatch_size: int = 128,
+    minibatch_size: int = 256,
     update_epochs: int = 4,
     clip_coef: float = 0.1,
     ent_coef: float = 0.08,
@@ -275,19 +277,21 @@ def _run_e1a_trial(
         obs = torch.randn(n, obs_dim, generator=env_gen)
         r0 = obs @ w_r0  # (n, M)
         r1 = obs @ w_r1  # (n, S)
-        r1 = r1 - r1.mean(dim=-1, keepdim=True)
+        # Shift r1 so max_{a1} r1(o, a1) == 0: every active action's optimal
+        # reward equals r0(o, a0) (matching inert actions exactly), while
+        # suboptimal secondary choices incur a negative penalty!
+        r1 = r1 - r1.max(dim=-1, keepdim=True).values
         return obs, r0, r1
 
     # Measure empirical single-sample gradient variance ratio at init on a probe batch
-    probe_obs, probe_r0, probe_r1 = sample_batch(256)
+    probe_obs, probe_r0, probe_r1 = sample_batch(64)
     with torch.no_grad():
         l0_p, l1_p, v_p = policy(probe_obs)
-        d0_p = torch.distributions.Categorical(logits=l0_p)
-        d1_p = torch.distributions.Categorical(logits=l1_p)
-        a0_p = d0_p.sample()
-        a1_p = d1_p.sample()
+        p0_p = torch.softmax(l0_p, dim=-1)
+        p1_p = torch.softmax(l1_p, dim=-1)
+        a0_p = torch.multinomial(p0_p, 1).squeeze(1)
+        a1_p = torch.multinomial(p1_p, 1).squeeze(1)
         act_p = base_active[a0_p]
-        # Probe actions 0 & 1 have r1=0; other active actions use r1
         use_r1 = act_p * (a0_p != 1).float()
         rew_p = (
             probe_r0.gather(1, a0_p.unsqueeze(1)).squeeze(1)
@@ -295,7 +299,6 @@ def _run_e1a_trial(
         )
         adv_p = rew_p - v_p
 
-    # Per-sample gradient trace variance for naive vs masked at init
     params_actor = (
         list(policy.trunk.parameters())
         + list(policy.head0.parameters())
@@ -304,7 +307,7 @@ def _run_e1a_trial(
     gn_sq, gm_sq = [], []
     gn_sum = torch.zeros(sum(p.numel() for p in params_actor))
     gm_sum = torch.zeros_like(gn_sum)
-    n_var = 64
+    n_var = 24
     for i in range(n_var):
         l0_i, l1_i, _ = policy(probe_obs[i : i + 1])
         lp0_i = F.log_softmax(l0_i, dim=-1)[0, a0_p[i]]
@@ -354,10 +357,10 @@ def _run_e1a_trial(
         obs, r0, r1 = sample_batch(batch_size)
         with torch.no_grad():
             l0_old, l1_old, v_old = policy(obs)
-            d0_old = torch.distributions.Categorical(logits=l0_old)
-            d1_old = torch.distributions.Categorical(logits=l1_old)
-            a0 = d0_old.sample()
-            a1 = d1_old.sample()
+            logp0_all_old = F.log_softmax(l0_old, dim=-1)
+            logp1_all_old = F.log_softmax(l1_old, dim=-1)
+            a0 = torch.multinomial(logp0_all_old.exp(), 1).squeeze(1)
+            a1 = torch.multinomial(logp1_all_old.exp(), 1).squeeze(1)
             active = base_active[a0]
             use_r1 = active * (a0 != 1).float()
             noise = torch.randn(batch_size, generator=env_gen) * reward_noise
@@ -369,13 +372,11 @@ def _run_e1a_trial(
             adv = rewards - v_old
             adv = (adv - adv.mean()) / (adv.std() + 1e-8)
 
-            lp0_old = d0_old.log_prob(a0)
-            lp1_old = d1_old.log_prob(a1)
+            lp0_old = logp0_all_old.gather(1, a0.unsqueeze(1)).squeeze(1)
+            lp1_old = logp1_all_old.gather(1, a1.unsqueeze(1)).squeeze(1)
             if method == "naive_multidiscrete":
                 lp_old = lp0_old + lp1_old
             else:
-                # Both flattened_quotient and inert_masked use exact quotient
-                # transition log-prob (lp0 + I * lp1); they differ in entropy!
                 lp_old = lp0_old + active * lp1_old
 
         inds = np.arange(batch_size)
@@ -384,25 +385,26 @@ def _run_e1a_trial(
             for start in range(0, batch_size, minibatch_size):
                 mb = torch.as_tensor(inds[start : start + minibatch_size])
                 l0, l1, v = policy(obs[mb])
-                d0 = torch.distributions.Categorical(logits=l0)
-                d1 = torch.distributions.Categorical(logits=l1)
-                lp0 = d0.log_prob(a0[mb])
-                lp1 = d1.log_prob(a1[mb])
+                logp0_all = F.log_softmax(l0, dim=-1)
+                logp1_all = F.log_softmax(l1, dim=-1)
+                p0_mb = logp0_all.exp()
+                p1_mb = logp1_all.exp()
+                lp0 = logp0_all.gather(1, a0[mb].unsqueeze(1)).squeeze(1)
+                lp1 = logp1_all.gather(1, a1[mb].unsqueeze(1)).squeeze(1)
+                ent0 = -(p0_mb * logp0_all).sum(dim=-1)
+                ent1 = -(p1_mb * logp1_all).sum(dim=-1)
                 act_mb = active[mb]
 
                 if method == "naive_multidiscrete":
                     lp_new = lp0 + lp1
-                    ent = d0.entropy() + d1.entropy()
+                    ent = ent0 + ent1
                 elif method == "flattened_quotient":
                     lp_new = lp0 + act_mb * lp1
-                    # Exact quotient entropy differentiated through pi_0:
-                    # H(pi_0) + (sum_{a0} pi_0(a0) * I(a0)) * H(pi_1)
-                    p_act_state = (d0.probs * base_active.unsqueeze(0)).sum(dim=-1)
-                    ent = d0.entropy() + p_act_state * d1.entropy()
+                    p_act_state = (p0_mb * base_active.unsqueeze(0)).sum(dim=-1)
+                    ent = ent0 + p_act_state * ent1
                 elif method == "inert_masked":
                     lp_new = lp0 + act_mb * lp1
-                    # Sampled detached inert mask (networks.py:1365-1367)
-                    ent = d0.entropy() + act_mb * d1.entropy()
+                    ent = ent0 + act_mb * ent1
                 else:
                     raise ValueError(f"Unknown E1a method: {method}")
 
@@ -414,8 +416,6 @@ def _run_e1a_trial(
                     inert_mask = act_mb < 0.5
                     total_clips.append(float(clipped.float().mean().item()))
                     if bool(inert_mask.any()):
-                        # Spurious clip: step is inert, primary head is within
-                        # clip band, yet full ratio exceeded clip band!
                         spur = clipped & (~clipped0) & inert_mask
                         spurious_clips.append(
                             float(spur.float().sum().item())
@@ -429,14 +429,14 @@ def _run_e1a_trial(
                 v_loss = 0.5 * ((v - rewards[mb]) ** 2).mean()
                 loss = pg_loss - ent_coef * ent.mean() + 0.5 * v_loss
 
-                optimizer.zero_grad()
+                optimizer.zero_grad(set_to_none=True)
                 loss.backward()
                 nn.utils.clip_grad_norm_(policy.parameters(), 0.5)
                 optimizer.step()
 
                 if _upd >= n_updates - 10:
-                    ent0_hist.append(float(d0.entropy().mean().item()))
-                    ent1_hist.append(float(d1.entropy().mean().item()))
+                    ent0_hist.append(float(ent0.mean().item()))
+                    ent1_hist.append(float(ent1.mean().item()))
 
     # Evaluate final regret and multiplicity logit bias on fresh held-out states
     eval_obs, eval_r0, eval_r1 = sample_batch(2048)
@@ -564,8 +564,8 @@ def _run_e1b_trial(
     n_actions: int = 64,
     n_train: int = 4096,
     n_eval: int = 1024,
-    n_epochs: int = 35,
-    batch_size: int = 128,
+    n_epochs: int = 25,
+    batch_size: int = 256,
     hidden: int = 64,
     act_dim: int = 16,
     residual_scale: float = 0.25,
@@ -750,6 +750,16 @@ def _agg_stats(vals: list[float]) -> dict[str, float]:
     return {"mean": mean, "sd": sd, "se": se, "ci95_half": 1.96 * se}
 
 
+def _e1a_worker(kwargs: dict[str, Any]) -> E1aResult:
+    torch.set_num_threads(1)
+    return _run_e1a_trial(**kwargs)
+
+
+def _e1b_worker(kwargs: dict[str, Any]) -> E1bResult:
+    torch.set_num_threads(1)
+    return _run_e1b_trial(**kwargs)
+
+
 def run_suite(
     *,
     seeds: list[int],
@@ -757,6 +767,7 @@ def run_suite(
     gammas: list[float],
     e1a_updates: int = 120,
     e1b_epochs: int = 35,
+    workers: int = 1,
     out_dir: Path | None = None,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
@@ -766,18 +777,38 @@ def run_suite(
 
     # 2. E1a sweep
     e1a_methods = ("naive_multidiscrete", "flattened_quotient", "inert_masked")
-    e1a_rows: list[E1aResult] = []
-    for p_inert in p_inerts:
-        for method in e1a_methods:
-            for s in seeds:
-                e1a_rows.append(
-                    _run_e1a_trial(
-                        method=method,
-                        p_inert=p_inert,
-                        seed=s,
-                        n_updates=e1a_updates,
-                    )
-                )
+    e1a_jobs = [
+        {
+            "method": method,
+            "p_inert": p_inert,
+            "seed": s,
+            "n_updates": e1a_updates,
+        }
+        for p_inert in p_inerts
+        for method in e1a_methods
+        for s in seeds
+    ]
+    e1b_methods = ("flat", "lowrank_afterstate", "hybrid_actcond")
+    e1b_jobs = [
+        {
+            "method": method,
+            "zipf_gamma": gamma,
+            "seed": s,
+            "n_epochs": e1b_epochs,
+        }
+        for gamma in gammas
+        for method in e1b_methods
+        for s in seeds
+    ]
+
+    if workers > 1:
+        ctx = mp.get_context("spawn")
+        with ProcessPoolExecutor(max_workers=workers, mp_context=ctx) as ex:
+            e1a_rows = list(ex.map(_e1a_worker, e1a_jobs))
+            e1b_rows = list(ex.map(_e1b_worker, e1b_jobs))
+    else:
+        e1a_rows = [_run_e1a_trial(**job) for job in e1a_jobs]
+        e1b_rows = [_run_e1b_trial(**job) for job in e1b_jobs]
 
     e1a_summary: dict[str, Any] = {}
     for p_inert in p_inerts:
@@ -801,21 +832,7 @@ def run_suite(
                 ),
             }
 
-    # 3. E1b sweep
-    e1b_methods = ("flat", "lowrank_afterstate", "hybrid_actcond")
-    e1b_rows: list[E1bResult] = []
-    for gamma in gammas:
-        for method in e1b_methods:
-            for s in seeds:
-                e1b_rows.append(
-                    _run_e1b_trial(
-                        method=method,
-                        zipf_gamma=gamma,
-                        seed=s,
-                        n_epochs=e1b_epochs,
-                    )
-                )
-
+    # 3. E1b sweep summary
     e1b_summary: dict[str, Any] = {}
     for gamma in gammas:
         key = f"{gamma:.2f}"
@@ -948,8 +965,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default="0.0,0.8,1.4",
         help="comma-separated Zipf skew exponents for E1b",
     )
-    p.add_argument("--e1a-updates", type=int, default=120)
-    p.add_argument("--e1b-epochs", type=int, default=35)
+    p.add_argument("--e1a-updates", type=int, default=80)
+    p.add_argument("--e1b-epochs", type=int, default=25)
+    p.add_argument(
+        "--workers",
+        type=int,
+        default=1,
+        help="number of parallel CPU worker processes (default 1; keep <=4 on 15GB RAM)",
+    )
     return p.parse_args(argv)
 
 
@@ -965,6 +988,7 @@ def main(argv: list[str] | None = None) -> int:
         gammas=gammas,
         e1a_updates=args.e1a_updates,
         e1b_epochs=args.e1b_epochs,
+        workers=args.workers,
         out_dir=args.out,
     )
     print(format_markdown_report(doc))

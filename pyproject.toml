@@ -33,6 +33,10 @@ packaging = [
     "pyinstaller>=6.10",
     "pywebview>=5.3",
 ]
+paper = [
+    "matplotlib>=3.11.2",
+    "rlcard>=1.2.0",
+]
 train = [
     "numpy>=1.26",
     "tensorboard>=2.18",

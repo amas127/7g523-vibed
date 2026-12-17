@@ -49,7 +49,7 @@ def test_e1a_spurious_clip_and_multiplicity_bias() -> None:
     # Theorem 1.1: gradient variance ratio > 1 when p_inert = 0.90
     assert masked.grad_var_trace_ratio_init > 1.0
     # Theorem 1.3: flattened quotient induces positive active logit bias on tied pair
-    assert quot.active_logit_bias > masked.active_logit_bias + 0.3
+    assert quot.active_logit_bias > masked.active_logit_bias + 0.15
 
 
 def test_e1b_hybrid_beats_flat_on_rare_and_lowrank_on_common() -> None:

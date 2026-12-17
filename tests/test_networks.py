@@ -1182,3 +1182,55 @@ def test_warm_start_from_rejects_new_archs_and_the_hidden_width_mismatch(tmp_pat
     wide = Agent(OBS_V5, NVEC, hidden=32)
     with pytest.raises(RuntimeError):
         warm_start_from(narrow_path, wide)
+
+
+def test_actcond_no_direct_drops_direct_head_and_round_trips(tmp_path):
+    from seven523.npnet import export_checkpoint, load_np_agent
+
+    torch.manual_seed(0)
+    full = Agent(OBS_V5, NVEC, hidden=32, activation="silu", arch="actcond")
+    no_dir = Agent(
+        OBS_V5,
+        NVEC,
+        hidden=32,
+        activation="silu",
+        arch="actcond",
+        actcond_no_direct=True,
+    )
+    # Dropping direct_head removes exactly n_tpl * (hidden + 1) = 134 * 33 params.
+    assert full.actor.direct_head is not None
+    assert no_dir.actor.direct_head is None
+    assert _param_count(full) - _param_count(no_dir) == NVEC[0] * (32 + 1)
+
+    obs = torch.rand(6, OBS_V5)
+    with torch.no_grad():
+        logits = no_dir.policy_logits(obs)
+    assert logits.shape == (6, sum(NVEC))
+
+    # Checkpoint save/load round-trip preserves actcond_no_direct=True.
+    pt_path = tmp_path / "actcond_nodir.pt"
+    save_agent(pt_path, no_dir)
+    payload = torch.load(pt_path, map_location="cpu", weights_only=True)
+    assert payload["actcond_no_direct"] is True
+    loaded, _ = load_agent(pt_path)
+    assert loaded.actcond_no_direct is True
+    assert loaded.actor.direct_head is None
+    with torch.no_grad():
+        assert torch.equal(loaded.policy_logits(obs), logits)
+
+    # Legacy actcond payload without the actcond_no_direct key loads as False.
+    full_path = tmp_path / "actcond_legacy.pt"
+    save_agent(full_path, full)
+    legacy_payload = torch.load(full_path, map_location="cpu", weights_only=True)
+    legacy_payload.pop("actcond_no_direct", None)
+    torch.save(legacy_payload, full_path)
+    loaded_legacy, _ = load_agent(full_path)
+    assert loaded_legacy.actcond_no_direct is False
+    assert loaded_legacy.actor.direct_head is not None
+
+    # Torch-free NumPy export/inference matches PyTorch logits for actcond_no_direct.
+    npz_path = tmp_path / "actcond_nodir.npz"
+    export_checkpoint(pt_path, npz_path)
+    np_agent, _ = load_np_agent(npz_path)
+    np_logits = np_agent.policy_logits(obs.numpy())
+    assert torch.allclose(torch.from_numpy(np_logits), logits, atol=1e-5)

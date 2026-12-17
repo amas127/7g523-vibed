@@ -636,6 +636,7 @@ class ActionConditionedHead(nn.Module):
         nvec: Sequence[int],
         out_std: float = 0.01,
         act_dim: int = 64,
+        use_direct: bool = True,
     ) -> None:
         super().__init__()
         tables = _build_card_action_tables()
@@ -658,7 +659,13 @@ class ActionConditionedHead(nn.Module):
         self.act_out = layer_init(nn.Linear(act_dim, act_dim))
         self.state_film = layer_init(nn.Linear(hidden, act_dim * 2), std=0.5)
         self.score_out = layer_init(nn.Linear(act_dim, 1), std=out_std)
-        self.direct_head = layer_init(nn.Linear(hidden, self.n_tpl), std=out_std)
+        self.use_direct = bool(use_direct)
+        if self.use_direct:
+            self.direct_head: nn.Module | None = layer_init(
+                nn.Linear(hidden, self.n_tpl), std=out_std
+            )
+        else:
+            self.direct_head = None
         if self.n_extra > 0:
             self.extra_head: nn.Module | None = layer_init(
                 nn.Linear(hidden, self.n_extra), std=out_std
@@ -721,7 +728,9 @@ class ActionConditionedHead(nn.Module):
         fused = torch.nn.functional.silu(
             act_emb * (1.0 + gate.unsqueeze(1)) + bias.unsqueeze(1)
         )
-        tpl_logits = self.score_out(fused).squeeze(-1) + self.direct_head(hidden)
+        tpl_logits = self.score_out(fused).squeeze(-1)
+        if self.direct_head is not None:
+            tpl_logits = tpl_logits + self.direct_head(hidden)
         if self.extra_head is not None:
             return torch.cat([tpl_logits, self.extra_head(hidden)], dim=-1)
         return tpl_logits
@@ -852,6 +861,7 @@ class Agent(nn.Module):
         vf_bins: int = 51,
         vf_min: float = -2.2,
         vf_max: float = 2.2,
+        actcond_no_direct: bool = False,
     ) -> None:
         super().__init__()
         if activation not in _ACTIVATIONS:
@@ -901,6 +911,7 @@ class Agent(nn.Module):
         #: switch it).  ``mid = hidden * res_expansion``; values < 1 are a
         #: compression bottleneck (e.g. 0.25 at hidden 64 = (64, 16, 64)).
         self.res_expansion = float(res_expansion)
+        self.actcond_no_direct = bool(actcond_no_direct)
         #: Amendment A2: heteroscedastic critic -> (mean, logvar) head trained
         #: with the Gaussian NLL (see docs/depth-normalization-plan.md §11).
         self.vf_nll = bool(vf_nll)
@@ -1106,7 +1117,10 @@ class Agent(nn.Module):
 
         if arch == "actcond":
             self.actor = ActionConditionedHead(
-                hidden, self._nvec_list, out_std=actor_out_std
+                hidden,
+                self._nvec_list,
+                out_std=actor_out_std,
+                use_direct=not self.actcond_no_direct,
             )
         else:
             self.actor = make_head(
@@ -1462,6 +1476,7 @@ def save_agent(path: str | Path, agent: Agent, extra: dict[str, Any] | None = No
         "vf_max": getattr(agent, "vf_max", 2.2),
         "gn_groups": getattr(agent, "gn_groups", 8),
         "res_expansion": getattr(agent, "res_expansion", 3),
+        "actcond_no_direct": getattr(agent, "actcond_no_direct", False),
         "history_layout": history_layout(agent),
     }
     if extra:
@@ -1522,6 +1537,7 @@ def load_agent(
         vf_max=payload.get("vf_max", 2.2),
         gn_groups=payload.get("gn_groups", 8),
         res_expansion=payload.get("res_expansion", 3),
+        actcond_no_direct=payload.get("actcond_no_direct", False),
     )
     agent.load_state_dict(payload["model"])
     extra = payload.get("extra", {})
@@ -1769,6 +1785,8 @@ def warm_start_from(
         == bool(getattr(agent, "vf_outcome", False))
         and not _gn_groups_mismatch(agent, loaded)
         and not _res_expansion_mismatch(agent, loaded)
+        and bool(getattr(loaded, "actcond_no_direct", False))
+        == bool(getattr(agent, "actcond_no_direct", False))
     ):
         agent.load_state_dict(loaded.state_dict())
         copied: list[str] = []

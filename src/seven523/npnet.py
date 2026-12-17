@@ -635,10 +635,11 @@ class NumpyAgent:
         fused = _silu(
             act_emb * (np.float32(1.0) + gate[:, None, :]) + bias[:, None, :]
         )
-        tpl_logits = (
-            _linear(fused, self.weights, "actor.score_out").squeeze(-1)
-            + _linear(hidden, self.weights, "actor.direct_head")
-        )
+        tpl_logits = _linear(fused, self.weights, "actor.score_out").squeeze(-1)
+        if "actor.direct_head.weight" in self.weights:
+            tpl_logits = tpl_logits + _linear(
+                hidden, self.weights, "actor.direct_head"
+            )
         if "actor.extra_head.weight" in self.weights:
             extra = _linear(hidden, self.weights, "actor.extra_head")
             return np.concatenate([tpl_logits, extra], axis=-1).astype(

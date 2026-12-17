@@ -425,6 +425,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--actcond-no-direct",
+        type=_bool,
+        default=False,
+        nargs="?",
+        const=True,
+        help=(
+            "actcond ablation (Theorem 2.2): disable ActionConditionedHead's "
+            "full-rank direct_head residual so logits come purely from the "
+            "shared FiLM afterstate scorer"
+        ),
+    )
+    parser.add_argument(
         "--actor-out-std",
         type=float,
         default=0.01,
@@ -1272,6 +1284,8 @@ def train(args: argparse.Namespace) -> Path:
     device = torch.device("cuda" if torch.cuda.is_available() and args.cuda else "cpu")
     if args.vf_decoupled and not args.vf_nll:
         raise SystemExit("--vf-decoupled requires --vf-nll true")
+    if args.actcond_no_direct and args.arch != "actcond":
+        raise SystemExit("--actcond-no-direct requires --arch actcond")
     rules = Rules(num_players=args.num_players)
     learner = 0
     obs_dim = observation_dim(rules.num_players)
@@ -1291,6 +1305,7 @@ def train(args: argparse.Namespace) -> Path:
         vf_outcome=args.vf_outcome,
         vf_hl_gauss=args.vf_hl_gauss,
         vf_bins=args.vf_bins,
+        actcond_no_direct=args.actcond_no_direct,
         seq_len=args.seq_len,
         seq_emb=args.seq_emb,
         seq_hidden=args.seq_hidden,
