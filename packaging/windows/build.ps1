@@ -120,8 +120,11 @@ try {
 
     Write-Host "[build] Running headless smoke test on $BuiltExe ..."
     $SmokeDataDir = Join-Path $env:TEMP ("7g523-smoke-" + [guid]::NewGuid().ToString("N"))
-    & $BuiltExe --smoke-test --data-dir $SmokeDataDir
-    $SmokeCode = $LASTEXITCODE
+    $SmokeProc = Start-Process -FilePath $BuiltExe -ArgumentList @("--smoke-test", "--data-dir", $SmokeDataDir) -Wait -PassThru
+    $SmokeCode = $SmokeProc.ExitCode
+    if (Test-Path (Join-Path $SmokeDataDir "desktop.log")) {
+        Get-Content (Join-Path $SmokeDataDir "desktop.log") | ForEach-Object { Write-Host "  $_" }
+    }
     if (Test-Path $SmokeDataDir) { Remove-Item -Recurse -Force $SmokeDataDir }
     if ($SmokeCode -ne 0) { throw "Smoke test failed with exit code $SmokeCode" }
 

@@ -39,6 +39,22 @@ _mcts_lib = ROOT / "src" / "seven523" / f"_fastmcts{_mcts_ext}"
 if _mcts_lib.is_file():
     binaries.append((str(_mcts_lib), "seven523"))
 
+# Collect openskill + its top-level mypyc runtime extension (*__mypyc.<ext>).
+try:
+    os_datas, os_bins, os_hidden = collect_all("openskill")
+    datas += os_datas
+    binaries += os_bins
+    hiddenimports += os_hidden
+    import openskill as _openskill
+
+    _sp_root = Path(_openskill.__file__).resolve().parent.parent
+    for _mypyc in _sp_root.glob("*__mypyc*"):
+        if _mypyc.is_file():
+            binaries.append((str(_mypyc), "."))
+            hiddenimports.append(_mypyc.name.split(".", 1)[0])
+except Exception:
+    pass
+
 # Collect pywebview runtime assets (e.g. WebView2Loader.dll on Windows).
 try:
     wv_datas, wv_bins, wv_hidden = collect_all("webview")
