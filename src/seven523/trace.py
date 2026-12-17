@@ -198,9 +198,11 @@ def build_trace(
 def save_trace(path: str | Path, trace: dict[str, Any]) -> Path:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(trace, ensure_ascii=False, indent=2))
+    path.write_text(
+        json.dumps(trace, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
     return path
 
 
 def load_trace(path: str | Path) -> dict[str, Any]:
-    return json.loads(Path(path).read_text())
+    return json.loads(Path(path).read_text(encoding="utf-8"))

@@ -261,3 +261,22 @@ def test_step_record_owns_the_step_schema():
         record["points"],
         record["dug"],
     ) == (result.trick_over, result.winner, result.points_taken, result.dug)
+
+
+def test_save_and_load_trace_utf8_with_non_ascii(tmp_path, monkeypatch):
+    import locale
+
+    monkeypatch.setattr(locale, "getencoding", lambda: "cp1252")
+    monkeypatch.setattr(locale, "getpreferredencoding", lambda do_setlocale=True: "cp1252")
+    trace = build_trace(
+        Rules(),
+        seed=42,
+        human_seat=0,
+        players=["human", "Lv.7 地狱", "Lv.7 地狱", "Lv.7 地狱"],
+        created_at="2026-12-16T22:00:00",
+        note="♠A 过",
+    )
+    out = save_trace(tmp_path / "trace.json", trace)
+    loaded = load_trace(out)
+    assert loaded["players"] == ["human", "Lv.7 地狱", "Lv.7 地狱", "Lv.7 地狱"]
+    assert loaded["note"] == "♠A 过"
