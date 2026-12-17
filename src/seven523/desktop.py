@@ -369,7 +369,7 @@ def _open_native_window(
         url,
         width=width,
         height=height,
-        min_size=(960, 680),
+        min_size=(820, 600),
         background_color="#0a241a",
         text_select=False,
     )
