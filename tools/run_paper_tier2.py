@@ -58,14 +58,15 @@ _T_CRIT_95: dict[int, float] = {
 
 # Bridge duels (left_id, right_id, label) isolating each causal mechanism.
 TIER2_BRIDGE_DUELS: tuple[tuple[str, str, str], ...] = (
-    ("C1_flat_no_suitmask", "A1_no_actcond", "SuitMask effect on flat trunk (C1 - A1)"),
-    ("C1_flat_no_suitmask", "A3_no_suitmask", "ActCond effect without SuitMask (C1 - A3)"),
-    ("C2_ratio_mask_only", "A3_no_suitmask", "Pure PPO ratio masking (C2 - A3)"),
-    ("C3_combo_only_no_res", "A1_no_actcond", "Static combo embedding vs flat (C3 - A1)"),
-    ("C4_legal_lambda1", "A4_no_belief", "GAE lambda=1.0 without oracle (C4 - A4)"),
-    ("B2_oracle_critic", "C4_legal_lambda1", "Pure privileged critic at lambda=1 (B2 - C4)"),
-    ("C5_oracle_lambda095", "A4_no_belief", "Pure privileged critic at lambda=0.95 (C5 - A4)"),
-    ("B2_oracle_critic", "C5_oracle_lambda095", "GAE lambda=1.0 vs 0.95 on oracle critic (B2 - C5)"),
+    ("C1_flat_no_suitmask", "A1_no_actcond", "SuitMask effect on flat trunk (C1 vs. A1)"),
+    ("C1_flat_no_suitmask", "A3_no_suitmask", "ActCond effect without SuitMask (C1 vs. A3)"),
+    ("C2_ratio_mask_only", "A3_no_suitmask", "Pure PPO ratio masking (C2 vs. A3)"),
+    ("C3_combo_only_no_res", "A1_no_actcond", "Static combo embedding vs flat (C3 vs. A1)"),
+    ("C4_legal_lambda1", "A4_no_belief", "GAE lambda=1.0 without oracle (C4 vs. A4)"),
+    ("B2_oracle_critic", "C4_legal_lambda1", "Pure privileged critic at lambda=1 (B2 vs. C4)"),
+    ("C5_oracle_lambda095", "A4_no_belief", "Pure privileged critic at lambda=0.95 (C5 vs. A4)"),
+    ("B2_oracle_critic", "C5_oracle_lambda095", "GAE lambda=1.0 vs 0.95 on oracle critic (B2 vs. C5)"),
+    ("C6_raw_hand_move_res", "C3_combo_only_no_res", "Raw hand+move dyn_proj vs static combo (C6 vs. C3)"),
 )
 
 
@@ -118,6 +119,12 @@ def compute_factorial_2x2(
         main_actcond.append(0.5 * ((y_11 - y_01) + (y_10 - y_00)))
         main_suitmask.append(0.5 * ((y_11 - y_10) + (y_01 - y_00)))
         interaction.append((y_11 - y_10) - (y_01 - y_00))
+    res_act = student_t_95_ci(main_actcond)
+    res_act["per_seed"] = [float(v) for v in main_actcond]
+    res_suit = student_t_95_ci(main_suitmask)
+    res_suit["per_seed"] = [float(v) for v in main_suitmask]
+    res_inter = student_t_95_ci(interaction)
+    res_inter["per_seed"] = [float(v) for v in interaction]
     return {
         "cells_vs_f1": {
             "flat_no_mask_C1": student_t_95_ci(c1_vs_f1[:n]),
@@ -125,9 +132,9 @@ def compute_factorial_2x2(
             "actcond_no_mask_A3": student_t_95_ci(a3_vs_f1[:n]),
             "actcond_mask_F1": student_t_95_ci([0.0] * n),
         },
-        "main_effect_actcond": student_t_95_ci(main_actcond),
-        "main_effect_suitmask": student_t_95_ci(main_suitmask),
-        "interaction_actcond_x_suitmask": student_t_95_ci(interaction),
+        "main_effect_actcond": res_act,
+        "main_effect_suitmask": res_suit,
+        "interaction_actcond_x_suitmask": res_inter,
     }
 
 
@@ -151,6 +158,12 @@ def compute_ctde_2x2(
         main_oracle.append(0.5 * ((y_10 - y_00) + (y_11 - y_01)))
         main_lambda1.append(0.5 * ((y_01 - y_00) + (y_11 - y_10)))
         interaction.append((y_11 - y_10) - (y_01 - y_00))
+    res_or = student_t_95_ci(main_oracle)
+    res_or["per_seed"] = [float(v) for v in main_oracle]
+    res_lam = student_t_95_ci(main_lambda1)
+    res_lam["per_seed"] = [float(v) for v in main_lambda1]
+    res_inter = student_t_95_ci(interaction)
+    res_inter["per_seed"] = [float(v) for v in interaction]
     return {
         "cells_vs_f1": {
             "obs_095_A4": student_t_95_ci(a4_vs_f1[:n]),
@@ -158,9 +171,9 @@ def compute_ctde_2x2(
             "oracle_095_C5": student_t_95_ci(c5_vs_f1[:n]),
             "oracle_100_B2": student_t_95_ci(b2_vs_f1[:n]),
         },
-        "main_effect_oracle": student_t_95_ci(main_oracle),
-        "main_effect_lambda1": student_t_95_ci(main_lambda1),
-        "interaction_oracle_x_lambda1": student_t_95_ci(interaction),
+        "main_effect_oracle": res_or,
+        "main_effect_lambda1": res_lam,
+        "interaction_oracle_x_lambda1": res_inter,
     }
 
 
@@ -344,8 +357,15 @@ def run_tier2_eval(
                 per_seed_tel.append(read_metrics_summary(ckpt.parent))
         telemetry[arm_id] = per_seed_tel
 
+    from tools.run_paper_ablations import TIER2_ARMS as _T2_ARMS
+
+    arm_set = set(arm_ids)
     bridge_duels: dict[str, Any] = {}
     for left_id, right_id, label in TIER2_BRIDGE_DUELS:
+        if (left_id in _T2_ARMS and left_id not in arm_set) or (
+            right_id in _T2_ARMS and right_id not in arm_set
+        ):
+            continue
         key = f"{left_id}__vs__{right_id}"
         res = _run_or_load_duel(
             left_id,

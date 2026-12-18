@@ -63,9 +63,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     p.add_argument("--seed", type=int, default=1)
     p.add_argument("--total-timesteps", type=int, default=1_000_000)
-    p.add_argument("--num-envs", type=int, default=512)
+    p.add_argument("--num-envs", type=int, default=256)
     p.add_argument("--num-steps", type=int, default=64)
-    p.add_argument("--num-minibatches", type=int, default=16)
+    p.add_argument("--num-minibatches", type=int, default=8)
     p.add_argument("--update-epochs", type=int, default=4)
     p.add_argument("--learning-rate", type=float, default=8e-4)
     p.add_argument("--lr-schedule", type=str, default="cosine", choices=("constant", "cosine"))
@@ -93,17 +93,23 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--arcsin-mix", type=float, default=0.5)
     p.add_argument("--opponent", type=str, default="league", choices=("random", "league"))
     p.add_argument("--league-slots", type=int, default=6)
-    p.add_argument("--league-snapshot-every", type=int, default=20)
+    p.add_argument("--league-snapshot-every", type=int, default=30)
+    p.add_argument(
+        "--self-play-refresh",
+        type=int,
+        default=25,
+        help="Updates between latest self-play opponent weight refreshes",
+    )
     p.add_argument(
         "--league-cohort-size",
         type=int,
-        default=3,
+        default=0,
         help="Active historical snapshots per rollout update (0 = all league-slots)",
     )
     p.add_argument(
         "--league-cohort-rotate",
         type=int,
-        default=1,
+        default=20,
         help="Updates between PFSP cohort re-draws",
     )
     p.add_argument("--league-latest-frac", type=float, default=0.5)
@@ -121,79 +127,83 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return p.parse_args(argv)
 
 
-def _build_opponent_slots(
+def _build_persistent_opponent_slots(
     num_envs: int,
     opponent: str,
     seed: int,
     latest_pol: NeuralPolicy | None = None,
-    hist_pols: list[NeuralPolicy] | list[tuple[str, NeuralPolicy]] | None = None,
-    pfsp: UniversalPfspTracker | None = None,
-    latest_frac: float = 0.5,
+    hist_pols: list[NeuralPolicy] | None = None,
+    slot_snap_ids: list[str] | None = None,
     random_frac: float = 0.05,
-    cohort_size: int = 3,
 ) -> list[list[Policy]]:
+    """Build persistent per-(env, seat) ``EpisodeMixturePolicy`` instances once at startup."""
     if opponent == "random" or latest_pol is None:
         return [
             [RandomBot(random.Random(seed + i * 100 + k)) for k in range(K_MAX)]
             for i in range(num_envs)
         ]
-    raw_entries = list(hist_pols or [])
-    hist_entries: list[tuple[str, NeuralPolicy]] = []
-    for j, item in enumerate(raw_entries):
-        if isinstance(item, tuple):
-            hist_entries.append((str(item[0]), item[1]))
-        else:
-            hist_entries.append((f"hist_{j}", item))
-
-    hist_ids = [hid for hid, _ in hist_entries]
-    if hist_entries and pfsp is not None:
-        raw_w = pfsp.weights_smoothed(hist_ids)
-        tot_w = sum(raw_w)
-        full_probs = np.array([w / tot_w for w in raw_w], dtype=np.float64)
-    elif hist_entries:
-        full_probs = np.full((len(hist_entries),), 1.0 / len(hist_entries), dtype=np.float64)
-    else:
-        full_probs = np.empty((0,), dtype=np.float64)
-
-    if 0 < cohort_size < len(hist_entries):
-        rng_c = np.random.default_rng(seed)
-        chosen = rng_c.choice(len(hist_entries), size=int(cohort_size), replace=False, p=full_probs)
-        active_entries = [hist_entries[int(idx)] for idx in chosen]
-        sub_w = full_probs[chosen]
-        sub_sum = float(sub_w.sum())
-        hist_weights = (sub_w / sub_sum).tolist() if sub_sum > 0.0 else [1.0 / len(active_entries)] * len(active_entries)
-    else:
-        active_entries = hist_entries
-        hist_weights = full_probs.tolist()
-
-    hist_frac = max(0.0, 1.0 - latest_frac - random_frac) if active_entries else 0.0
-    l_frac = latest_frac + ((1.0 - latest_frac - random_frac) if not active_entries else 0.0)
-
-    # Table-level historical challenger assignment: each env i draws 1 PFSP challenger
-    # from the active cohort so opponent GPU batches stay large.
+    h_pols = list(hist_pols or [])
+    h_ids = list(slot_snap_ids or [f"init_{s}" for s in range(len(h_pols))])
+    l_init = max(1e-6, 1.0 - float(random_frac))
     slots: list[list[Policy]] = []
     for i in range(num_envs):
         row: list[Policy] = []
-        if active_entries:
-            rng_i = random.Random(seed + i * 131)
-            challenger_idx = rng_i.choices(range(len(active_entries)), weights=hist_weights, k=1)[0]
-            ch_id, ch_pol = active_entries[challenger_idx]
-        else:
-            ch_pol = latest_pol
-            ch_id = "latest"
         for k in range(K_MAX):
             rng = random.Random(seed + i * 97 + k)
             members: list[tuple[float, Policy, str]] = [
-                (random_frac, RandomBot(random.Random(seed + i * 1000 + k)), "random"),
-                (l_frac, latest_pol, "latest"),
+                (float(random_frac), RandomBot(random.Random(seed + i * 1000 + k)), "random"),
+                (l_init, latest_pol, "latest"),
             ]
-            if active_entries and hist_frac > 0.0:
-                members.append((hist_frac, ch_pol, ch_id))
+            for s, hp in enumerate(h_pols):
+                members.append((0.0, hp, h_ids[s]))
             ep_mix = EpisodeMixturePolicy(members, rng=rng)
             ep_mix.start_episode()
             row.append(ep_mix)
         slots.append(row)
     return slots
+
+
+def _update_persistent_league_weights(
+    opp_slots: list[list[Policy]],
+    slot_snap_ids: list[str],
+    filled_slots: int,
+    pfsp: UniversalPfspTracker,
+    *,
+    latest_frac: float,
+    random_frac: float,
+    cohort_size: int,
+    seed: int,
+) -> list[float]:
+    """Update ``EpisodeMixturePolicy`` weights in-place without disturbing active episodes."""
+    n_hist = len(slot_snap_ids)
+    r_w = float(random_frac)
+    if filled_slots <= 0 or n_hist <= 0:
+        weights_vec = [r_w, max(1e-6, 1.0 - r_w)] + [0.0] * n_hist
+    else:
+        active_ids = slot_snap_ids[:filled_slots]
+        raw_w = pfsp.weights_smoothed(active_ids)
+        tot_w = sum(raw_w)
+        full_probs = np.array([w / tot_w for w in raw_w], dtype=np.float64)
+        slot_probs = np.zeros((n_hist,), dtype=np.float64)
+        if 0 < cohort_size < filled_slots:
+            rng_c = np.random.default_rng(seed)
+            chosen = rng_c.choice(filled_slots, size=int(cohort_size), replace=False, p=full_probs)
+            sub_w = full_probs[chosen]
+            sub_sum = float(sub_w.sum())
+            if sub_sum > 0.0:
+                slot_probs[chosen] = sub_w / sub_sum
+            else:
+                slot_probs[chosen] = 1.0 / float(len(chosen))
+        else:
+            slot_probs[:filled_slots] = full_probs
+        hist_frac = max(0.0, 1.0 - float(latest_frac) - r_w)
+        weights_vec = [r_w, float(latest_frac)] + [hist_frac * float(p) for p in slot_probs]
+
+    for row in opp_slots:
+        for pol in row:
+            if isinstance(pol, EpisodeMixturePolicy):
+                pol.set_weights(weights_vec)
+    return weights_vec
 
 
 def train_universal(args: argparse.Namespace) -> Path:
@@ -245,24 +255,41 @@ def train_universal(args: argparse.Namespace) -> Path:
 
     pfsp = UniversalPfspTracker()
     latest_pol: NeuralPolicy | None = None
-    hist_entries: list[tuple[str, NeuralPolicy]] = []
+    n_hist = max(0, int(args.league_slots)) if args.opponent == "league" else 0
+    hist_pols: list[NeuralPolicy] = []
+    slot_snap_ids: list[str] = [f"init_{s}" for s in range(n_hist)]
+    filled_slots = 0
     league_reservoir: list[tuple[str, dict[str, torch.Tensor]]] = []
     league_rng = random.Random(args.seed + 99991)
     if args.opponent == "league":
         latest_agent = copy.deepcopy(agent).eval()
         latest_pol = NeuralPolicy(latest_agent, DEFAULT_RULES, device=device, sample=True, seed=args.seed)
+        for s in range(n_hist):
+            h_ag = copy.deepcopy(agent).eval()
+            hist_pols.append(
+                NeuralPolicy(h_ag, DEFAULT_RULES, device=device, sample=True, seed=args.seed + 100 + s)
+            )
 
-    opp_slots = _build_opponent_slots(
+    opp_slots = _build_persistent_opponent_slots(
         args.num_envs,
         args.opponent,
         args.seed,
         latest_pol=latest_pol,
-        hist_pols=hist_entries,
-        pfsp=pfsp,
-        latest_frac=args.league_latest_frac,
+        hist_pols=hist_pols,
+        slot_snap_ids=slot_snap_ids,
         random_frac=args.league_random_frac,
-        cohort_size=args.league_cohort_size,
     )
+    if args.opponent == "league":
+        _update_persistent_league_weights(
+            opp_slots,
+            slot_snap_ids,
+            filled_slots,
+            pfsp,
+            latest_frac=args.league_latest_frac,
+            random_frac=args.league_random_frac,
+            cohort_size=args.league_cohort_size,
+            seed=args.seed,
+        )
     vec = FastUniversalCVecEnv(
         args.num_envs,
         tables=tables,
@@ -372,10 +399,13 @@ def train_universal(args: argparse.Namespace) -> Path:
             )
 
             if args.opponent == "league" and latest_pol is not None:
-                latest_pol.agent.load_state_dict(agent.state_dict())
+                if args.self_play_refresh > 0 and update % args.self_play_refresh == 0:
+                    latest_pol.agent.load_state_dict(agent.state_dict())
+                    vec.reset_policy_cursors(latest_pol, cache=cache)
+
                 added_snap = False
                 if (
-                    args.league_slots > 0
+                    n_hist > 0
                     and args.league_snapshot_every > 0
                     and update % args.league_snapshot_every == 0
                 ):
@@ -384,43 +414,40 @@ def train_universal(args: argparse.Namespace) -> Path:
                         k: v.detach().cpu().clone() for k, v in agent.state_dict().items()
                     }
                     league_reservoir.append((snap_id, cpu_sd))
-                    if len(hist_entries) < args.league_slots:
-                        snap_ag = copy.deepcopy(agent).eval()
-                        snap_pol = NeuralPolicy(
-                            snap_ag,
-                            DEFAULT_RULES,
-                            device=device,
-                            sample=True,
-                            seed=args.seed + update,
-                        )
+                    modified_slots: list[int] = []
+                    if filled_slots < n_hist:
+                        s = filled_slots
+                        filled_slots += 1
+                        hist_pols[s].agent.load_state_dict(cpu_sd)
                         pfsp.reset_member(snap_id)
-                        hist_entries.append((snap_id, snap_pol))
+                        slot_snap_ids[s] = snap_id
+                        modified_slots.append(s)
                     else:
-                        n_slots = len(hist_entries)
                         # Slot-0 historical milestone guard: keep a permanent old/mid anchor
-                        if n_slots >= 2 and len(league_reservoir) >= 4:
-                            id0, pol0 = hist_entries[0]
+                        if n_hist >= 2 and len(league_reservoir) >= 4:
+                            id0 = slot_snap_ids[0]
                             if (
                                 pfsp.total_games(id0) >= 80.0
                                 and pfsp.smoothed_win_rate(id0) > 0.72
                             ) or (len(league_reservoir) % 3 == 0):
-                                active_frontier = {hid for hid, _ in hist_entries[1:]}
+                                active_frontier = set(slot_snap_ids[1:])
                                 older_pool = league_reservoir[: max(1, len(league_reservoir) // 2)]
                                 cand_older = [
                                     item for item in older_pool if item[0] not in active_frontier
                                 ] or older_pool
                                 m_id, m_sd = league_rng.choice(cand_older)
                                 if m_id != id0:
-                                    pol0.agent.load_state_dict(m_sd)
+                                    hist_pols[0].agent.load_state_dict(m_sd)
                                     pfsp.reset_member(m_id)
-                                    hist_entries[0] = (m_id, pol0)
+                                    slot_snap_ids[0] = m_id
+                                    modified_slots.append(0)
 
                         # Frontier easiest-slot eviction (never evict toughest low-wr slots)
-                        frontier = list(range(1, n_slots)) if n_slots >= 2 else [0]
+                        frontier = list(range(1, n_hist)) if n_hist >= 2 else [0]
                         evict_idx = -1
                         best_wr = 0.70
                         for idx_s in frontier:
-                            hid = hist_entries[idx_s][0]
+                            hid = slot_snap_ids[idx_s]
                             if pfsp.total_games(hid) >= 80.0:
                                 wr = pfsp.smoothed_win_rate(hid)
                                 if wr > best_wr:
@@ -428,9 +455,9 @@ def train_universal(args: argparse.Namespace) -> Path:
                                     evict_idx = idx_s
                         if evict_idx < 0:
                             ready = [
-                                (pfsp.smoothed_win_rate(hist_entries[idx_s][0]), idx_s)
+                                (pfsp.smoothed_win_rate(slot_snap_ids[idx_s]), idx_s)
                                 for idx_s in frontier
-                                if pfsp.total_games(hist_entries[idx_s][0]) >= 80.0
+                                if pfsp.total_games(slot_snap_ids[idx_s]) >= 80.0
                             ]
                             if ready:
                                 evict_idx = max(ready)[1]
@@ -441,7 +468,7 @@ def train_universal(args: argparse.Namespace) -> Path:
                             pick_id, pick_sd = snap_id, cpu_sd
                         else:
                             lo = int(len(league_reservoir) * 0.65)
-                            active_ids = {hid for hid, _ in hist_entries}
+                            active_ids = set(slot_snap_ids)
                             recent_pool = [
                                 item
                                 for item in league_reservoir[lo:]
@@ -452,34 +479,41 @@ def train_universal(args: argparse.Namespace) -> Path:
                                 if recent_pool
                                 else (snap_id, cpu_sd)
                             )
-                        hist_entries[evict_idx][1].agent.load_state_dict(pick_sd)
+                        hist_pols[evict_idx].agent.load_state_dict(pick_sd)
                         pfsp.reset_member(pick_id)
-                        hist_entries[evict_idx] = (pick_id, hist_entries[evict_idx][1])
+                        slot_snap_ids[evict_idx] = pick_id
+                        modified_slots.append(evict_idx)
+
+                    for s in modified_slots:
+                        new_sid = slot_snap_ids[s]
+                        hp = hist_pols[s]
+                        for row in opp_slots:
+                            for pol in row:
+                                if isinstance(pol, EpisodeMixturePolicy):
+                                    old_w = pol.members[2 + s][0]
+                                    pol.members[2 + s] = (old_w, hp, new_sid)
+                        vec.reset_policy_cursors(hp, cache=cache)
 
                     pfsp.decay(0.85)
                     added_snap = True
+
                 rotate_cohort = (
                     args.league_cohort_size > 0
-                    and len(hist_entries) > args.league_cohort_size
+                    and filled_slots > args.league_cohort_size
                     and args.league_cohort_rotate > 0
                     and update % args.league_cohort_rotate == 0
                 )
                 if added_snap or rotate_cohort:
-                    new_slots = _build_opponent_slots(
-                        args.num_envs,
-                        args.opponent,
-                        args.seed + update * 7919,
-                        latest_pol=latest_pol,
-                        hist_pols=hist_entries,
-                        pfsp=pfsp,
+                    _update_persistent_league_weights(
+                        opp_slots,
+                        slot_snap_ids,
+                        filled_slots,
+                        pfsp,
                         latest_frac=args.league_latest_frac,
                         random_frac=args.league_random_frac,
                         cohort_size=args.league_cohort_size,
+                        seed=args.seed + update * 7919,
                     )
-                    vec.refresh_opponents(new_slots)
-                    for pid_k in list(vec._pid_to_policy):
-                        if pid_k >= 2:
-                            vec.reset_pid_cursors(pid_k, cache=cache)
 
             sps = global_step / max(1e-6, time.perf_counter() - t_start)
             mean_ret = float(np.mean(ep_rets)) if ep_rets else 0.0

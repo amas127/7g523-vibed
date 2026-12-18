@@ -663,8 +663,11 @@ class ActionConditionedHead(nn.Module):
         act_dim: int = 64,
         use_direct: bool = True,
         use_residual: bool = True,
+        raw_hand_move: bool = False,
     ) -> None:
         super().__init__()
+        if raw_hand_move and not use_residual:
+            raise ValueError("raw_hand_move requires use_residual=True")
         tables = _build_card_action_tables()
         self.register_buffer("card_to_rank", tables["card_to_rank"], persistent=False)
         self.register_buffer("rank_pts", tables["rank_pts"], persistent=False)
@@ -682,6 +685,7 @@ class ActionConditionedHead(nn.Module):
         # Split static (134 x 24, computed once per batch) + dynamic (B x 134 x 23)
         self.static_proj = layer_init(nn.Linear(24, act_dim))
         self.use_residual = bool(use_residual)
+        self.raw_hand_move = bool(raw_hand_move)
         if self.use_residual:
             self.dyn_proj: nn.Module | None = layer_init(
                 nn.Linear(23, act_dim, bias=False)
@@ -713,46 +717,72 @@ class ActionConditionedHead(nn.Module):
             hand_size = hand54.sum(dim=1, keepdim=True)  # (B, 1)
             draw_empty = (obs[:, 80:81] <= 1e-6).float()  # (B, 1)
 
-            # Post-play residual hand across all 134 templates simultaneously
-            res_counts = (hand_counts.unsqueeze(1) - self.act_need.unsqueeze(0)).clamp(
-                min=0.0
-            )  # (B, 134, 15)
-            cards_left = (
-                hand_size.unsqueeze(1) - self.act_size.view(1, self.n_tpl, 1)
-            ).clamp(min=0.0)
-            empties_hand = (cards_left <= 0.5).float()
-            triggers_dig = empties_hand * draw_empty.unsqueeze(1)
-            pts_left = (res_counts @ self.rank_pts).unsqueeze(-1)
-            pairs_before = (hand_counts >= 1.5).float().sum(dim=-1, keepdim=True)
-            pairs_after = (res_counts >= 1.5).float().sum(dim=-1, keepdim=True)
-            bombs_before = (hand_counts >= 2.5).float().sum(dim=-1, keepdim=True)
-            bombs_after = (res_counts >= 2.5).float().sum(dim=-1, keepdim=True)
-            breaks_pair = (
-                ((pairs_before.unsqueeze(1) - pairs_after) > 0.5).float()
-                * self.act_is_single.view(1, self.n_tpl, 1)
-            )
-            breaks_bomb = (
-                ((bombs_before.unsqueeze(1) - bombs_after) > 0.5).float()
-                * self.act_is_non_bomb.view(1, self.n_tpl, 1)
-            )
-            singletons_after = (
-                (res_counts == 1.0).float().sum(dim=-1, keepdim=True) / 7.0
-            )
+            if self.raw_hand_move:
+                pts_before = (hand_counts @ self.rank_pts).unsqueeze(-1)  # (B, 1)
+                pairs_before = (hand_counts >= 1.5).float().sum(dim=-1, keepdim=True)
+                bombs_before = (hand_counts >= 2.5).float().sum(dim=-1, keepdim=True)
+                singletons_before = (
+                    (hand_counts == 1.0).float().sum(dim=-1, keepdim=True) / 7.0
+                )
+                hand_feats = torch.cat(
+                    [
+                        hand_counts * 0.25,
+                        hand_size * (1.0 / 7.0),
+                        draw_empty,
+                        pts_before,
+                        pairs_before * (1.0 / 3.0),
+                        bombs_before * (1.0 / 3.0),
+                        singletons_before,
+                    ],
+                    dim=-1,
+                ).unsqueeze(1).expand(-1, self.n_tpl, -1)  # (B, 134, 21)
+                act_jokers = (
+                    (self.act_need[:, 13:15] * 0.25)
+                    .unsqueeze(0)
+                    .expand(hand54.shape[0], -1, -1)
+                )  # (B, 134, 2)
+                dyn_feat = torch.cat([hand_feats, act_jokers], dim=-1)  # (B, 134, 23)
+            else:
+                # Post-play residual hand across all 134 templates simultaneously
+                res_counts = (hand_counts.unsqueeze(1) - self.act_need.unsqueeze(0)).clamp(
+                    min=0.0
+                )  # (B, 134, 15)
+                cards_left = (
+                    hand_size.unsqueeze(1) - self.act_size.view(1, self.n_tpl, 1)
+                ).clamp(min=0.0)
+                empties_hand = (cards_left <= 0.5).float()
+                triggers_dig = empties_hand * draw_empty.unsqueeze(1)
+                pts_left = (res_counts @ self.rank_pts).unsqueeze(-1)
+                pairs_before = (hand_counts >= 1.5).float().sum(dim=-1, keepdim=True)
+                pairs_after = (res_counts >= 1.5).float().sum(dim=-1, keepdim=True)
+                bombs_before = (hand_counts >= 2.5).float().sum(dim=-1, keepdim=True)
+                bombs_after = (res_counts >= 2.5).float().sum(dim=-1, keepdim=True)
+                breaks_pair = (
+                    ((pairs_before.unsqueeze(1) - pairs_after) > 0.5).float()
+                    * self.act_is_single.view(1, self.n_tpl, 1)
+                )
+                breaks_bomb = (
+                    ((bombs_before.unsqueeze(1) - bombs_after) > 0.5).float()
+                    * self.act_is_non_bomb.view(1, self.n_tpl, 1)
+                )
+                singletons_after = (
+                    (res_counts == 1.0).float().sum(dim=-1, keepdim=True) / 7.0
+                )
 
-            dyn_feat = torch.cat(
-                [
-                    res_counts * 0.25,
-                    cards_left * (1.0 / 7.0),
-                    empties_hand,
-                    triggers_dig,
-                    pts_left,
-                    pairs_after * (1.0 / 3.0),
-                    breaks_pair,
-                    breaks_bomb,
-                    singletons_after,
-                ],
-                dim=-1,
-            )  # (B, 134, 23)
+                dyn_feat = torch.cat(
+                    [
+                        res_counts * 0.25,
+                        cards_left * (1.0 / 7.0),
+                        empties_hand,
+                        triggers_dig,
+                        pts_left,
+                        pairs_after * (1.0 / 3.0),
+                        breaks_pair,
+                        breaks_bomb,
+                        singletons_after,
+                    ],
+                    dim=-1,
+                )  # (B, 134, 23)
             h_act = torch.nn.functional.silu(static_h + self.dyn_proj(dyn_feat))
         else:
             h_act = torch.nn.functional.silu(static_h)
@@ -896,6 +926,7 @@ class Agent(nn.Module):
         vf_max: float = 2.2,
         actcond_no_direct: bool = False,
         actcond_no_residual: bool = False,
+        actcond_raw_hand_move: bool = False,
     ) -> None:
         super().__init__()
         if activation not in _ACTIVATIONS:
@@ -947,6 +978,7 @@ class Agent(nn.Module):
         self.res_expansion = float(res_expansion)
         self.actcond_no_direct = bool(actcond_no_direct)
         self.actcond_no_residual = bool(actcond_no_residual)
+        self.actcond_raw_hand_move = bool(actcond_raw_hand_move)
         #: Amendment A2: heteroscedastic critic -> (mean, logvar) head trained
         #: with the Gaussian NLL (see docs/depth-normalization-plan.md §11).
         self.vf_nll = bool(vf_nll)
@@ -1157,6 +1189,7 @@ class Agent(nn.Module):
                 out_std=actor_out_std,
                 use_direct=not self.actcond_no_direct,
                 use_residual=not self.actcond_no_residual,
+                raw_hand_move=self.actcond_raw_hand_move,
             )
         else:
             self.actor = make_head(
@@ -1561,6 +1594,7 @@ def save_agent(path: str | Path, agent: Agent, extra: dict[str, Any] | None = No
         "res_expansion": getattr(agent, "res_expansion", 3),
         "actcond_no_direct": getattr(agent, "actcond_no_direct", False),
         "actcond_no_residual": getattr(agent, "actcond_no_residual", False),
+        "actcond_raw_hand_move": getattr(agent, "actcond_raw_hand_move", False),
         "history_layout": history_layout(agent),
     }
     if extra:
@@ -1623,6 +1657,7 @@ def load_agent(
         res_expansion=payload.get("res_expansion", 3),
         actcond_no_direct=payload.get("actcond_no_direct", False),
         actcond_no_residual=payload.get("actcond_no_residual", False),
+        actcond_raw_hand_move=payload.get("actcond_raw_hand_move", False),
     )
     agent.load_state_dict(payload["model"])
     extra = payload.get("extra", {})
@@ -1874,6 +1909,8 @@ def warm_start_from(
         == bool(getattr(agent, "actcond_no_direct", False))
         and bool(getattr(loaded, "actcond_no_residual", False))
         == bool(getattr(agent, "actcond_no_residual", False))
+        and bool(getattr(loaded, "actcond_raw_hand_move", False))
+        == bool(getattr(agent, "actcond_raw_hand_move", False))
     ):
         agent.load_state_dict(loaded.state_dict())
         copied: list[str] = []

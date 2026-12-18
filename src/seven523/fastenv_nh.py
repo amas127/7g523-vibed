@@ -323,13 +323,14 @@ class FastUniversalCVecEnv:
         self._rebuild_policy_ids()
 
     def _rebuild_policy_ids(self) -> None:
-        """Map active opponent policies to integer IDs (0=Random, 1=latest/learner, 2..P=hist)."""
+        """Map active opponent policies to integer IDs (0=Random, 1=learner, 2..P=opponents)."""
         self._pid_to_policy.clear()
         by_obj: dict[int, int] = {}
-        if self._latest_policy is not None:
-            by_obj[id(self._latest_policy)] = 1
-            self._pid_to_policy[1] = self._latest_policy
         next_pid = 2
+        if self._latest_policy is not None:
+            by_obj[id(self._latest_policy)] = next_pid
+            self._pid_to_policy[next_pid] = self._latest_policy
+            next_pid += 1
         self._opp_pid_grid.fill(0)
         for i in range(self.num_envs):
             n_cur = self._env_nh[i][0]
@@ -576,6 +577,12 @@ class FastUniversalCVecEnv:
             slot_ids = np.flatnonzero(mask)
             if len(slot_ids) > 0:
                 cache.reset_slots(torch.from_numpy(slot_ids).to(cache.device))
+
+    def reset_policy_cursors(self, policy: NeuralPolicy, cache: Any | None = None) -> None:
+        """Reset C event cursors and GPU cache for all slots currently using ``policy``."""
+        for pid_k, npol in list(self._pid_to_policy.items()):
+            if npol is policy:
+                self.reset_pid_cursors(pid_k, cache=cache)
 
     def _get_rollout_buffers(self, num_steps: int) -> dict[str, np.ndarray]:
         n_s = int(num_steps)

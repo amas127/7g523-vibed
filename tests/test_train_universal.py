@@ -114,9 +114,85 @@ def test_train_universal_default_args() -> None:
     ns = parse_args([])
     assert ns.nh_tables == "core"
     assert ns.compile is True
-    assert (ns.num_envs, ns.num_steps, ns.num_minibatches) == (512, 64, 16)
+    assert (ns.num_envs, ns.num_steps, ns.num_minibatches) == (256, 64, 8)
     assert ns.learning_rate == 8e-4
     assert ns.belief_aux_coef == 0.15
     assert ns.reward_shaping == "arcsin_nzs"
     assert ns.arcsin_mix == 0.5
-    assert (ns.league_snapshot_every, ns.league_cohort_size, ns.league_cohort_rotate) == (20, 3, 1)
+    assert ns.self_play_refresh == 25
+    assert (ns.league_snapshot_every, ns.league_cohort_size, ns.league_cohort_rotate) == (30, 0, 20)
+
+
+def test_persistent_league_never_swaps_mid_episode_opponent() -> None:
+    from seven523.rules import DEFAULT_RULES
+    from seven523.train_universal import (
+        _build_persistent_opponent_slots,
+        _update_persistent_league_weights,
+    )
+    from seven523.universal import UniversalPfspTracker
+    from seven523.universal_net import UniversalAgent
+
+    ag = UniversalAgent(hidden=64, blocks=1, use_direct=True, allow_low_rank_direct=True).eval()
+    latest_pol = NeuralPolicy(ag, DEFAULT_RULES, device="cpu", sample=True, seed=1)
+    hist_pols = [
+        NeuralPolicy(ag, DEFAULT_RULES, device="cpu", sample=True, seed=2 + s)
+        for s in range(3)
+    ]
+    slot_ids = ["init_0", "init_1", "init_2"]
+    pfsp = UniversalPfspTracker()
+    opp_slots = _build_persistent_opponent_slots(
+        4, "league", 1, latest_pol=latest_pol, hist_pols=hist_pols, slot_snap_ids=slot_ids, random_frac=0.05
+    )
+
+    before_current = [(pol._current, pol.current_id) for row in opp_slots for pol in row]
+    slot_ids[0] = "snap_30"
+    for row in opp_slots:
+        for pol in row:
+            pol.members[2] = (pol.members[2][0], hist_pols[0], "snap_30")
+    _update_persistent_league_weights(
+        opp_slots, slot_ids, 1, pfsp, latest_frac=0.5, random_frac=0.05, cohort_size=0, seed=99
+    )
+    after_current = [(pol._current, pol.current_id) for row in opp_slots for pol in row]
+    assert after_current == before_current
+
+    # Only after start_episode() on episode reset can new IDs be drawn
+    drawn_ids = set()
+    for _ in range(30):
+        for row in opp_slots:
+            for pol in row:
+                drawn_ids.add(pol.start_episode())
+    assert "snap_30" in drawn_ids
+
+
+def test_lagging_latest_policy_uses_distinct_pid_and_weights() -> None:
+    import copy
+    import torch
+    from seven523.fastenv_nh import FastUniversalCVecEnv
+    from seven523.rules import DEFAULT_RULES
+    from seven523.train_universal import (
+        _build_persistent_opponent_slots,
+        _update_persistent_league_weights,
+    )
+    from seven523.universal import UniversalPfspTracker
+    from seven523.universal_net import UniversalAgent
+
+    ag = UniversalAgent(hidden=64, blocks=1, use_direct=True, allow_low_rank_direct=True).eval()
+    latest_pol = NeuralPolicy(copy.deepcopy(ag).eval(), DEFAULT_RULES, device="cpu", sample=True, seed=1)
+    pfsp = UniversalPfspTracker()
+    opp_slots = _build_persistent_opponent_slots(
+        4, "league", 1, latest_pol=latest_pol, hist_pols=[], slot_snap_ids=[], random_frac=0.0
+    )
+    _update_persistent_league_weights(
+        opp_slots, [], 0, pfsp, latest_frac=1.0, random_frac=0.0, cohort_size=0, seed=1
+    )
+    vec = FastUniversalCVecEnv(4, tables=[(2, 7)], seed=1, opponent_slots=opp_slots, pfsp=pfsp)
+    try:
+        vec.set_latest_policy(latest_pol)
+        assert 1 not in vec._pid_to_policy
+        assert any(pol is latest_pol and pid >= 2 for pid, pol in vec._pid_to_policy.items())
+        with torch.no_grad():
+            ag.critic.weight.add_(5.0)
+        # Lagging latest_pol weights remain unchanged until refreshed
+        assert not torch.allclose(ag.critic.weight, latest_pol.agent.critic.weight)
+    finally:
+        vec.close()

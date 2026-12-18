@@ -340,6 +340,7 @@ class NumpyAgent:
         self.event_noisy = bool(meta.get("event_noisy", False))
         self.event_went_out = str(meta.get("event_went_out", "keep"))
         self.num_players = int(meta.get("num_players", 2))
+        self.actcond_raw_hand_move = bool(meta.get("actcond_raw_hand_move", False))
 
         extra = meta.get("extra")
         train_args = extra.get("args", {}) if isinstance(extra, Mapping) else {}
@@ -564,62 +565,99 @@ class NumpyAgent:
         hand_size = hand54.sum(axis=1, keepdims=True)  # (B, 1)
         draw_empty = (obs[:, 80:81] <= np.float32(1e-6)).astype(np.float32)  # (B, 1)
 
-        res_counts = np.maximum(
-            hand_counts[:, None, :] - tables["act_need"][None, :, :],
-            np.float32(0.0),
-        )  # (B, 134, 15)
-        cards_left = np.maximum(
-            hand_size[:, None, :] - tables["act_size"].reshape(1, n_tpl, 1),
-            np.float32(0.0),
-        )
-        empties_hand = (cards_left <= np.float32(0.5)).astype(np.float32)
-        triggers_dig = empties_hand * draw_empty[:, None, :]
-        pts_left = (res_counts @ tables["rank_pts"])[..., None]
-        pairs_before = (hand_counts >= np.float32(1.5)).astype(np.float32).sum(
-            axis=-1, keepdims=True
-        )
-        pairs_after = (res_counts >= np.float32(1.5)).astype(np.float32).sum(
-            axis=-1, keepdims=True
-        )
-        bombs_before = (hand_counts >= np.float32(2.5)).astype(np.float32).sum(
-            axis=-1, keepdims=True
-        )
-        bombs_after = (res_counts >= np.float32(2.5)).astype(np.float32).sum(
-            axis=-1, keepdims=True
-        )
-        breaks_pair = (
-            ((pairs_before[:, None, :] - pairs_after) > np.float32(0.5)).astype(
-                np.float32
-            )
-            * tables["act_is_single"].reshape(1, n_tpl, 1)
-        )
-        breaks_bomb = (
-            ((bombs_before[:, None, :] - bombs_after) > np.float32(0.5)).astype(
-                np.float32
-            )
-            * tables["act_is_non_bomb"].reshape(1, n_tpl, 1)
-        )
-        singletons_after = (
-            (res_counts == np.float32(1.0)).astype(np.float32).sum(
+        if self.actcond_raw_hand_move:
+            pts_before = (hand_counts @ tables["rank_pts"])[:, None]  # (B, 1)
+            pairs_before = (hand_counts >= np.float32(1.5)).astype(np.float32).sum(
                 axis=-1, keepdims=True
             )
-            * np.float32(1.0 / 7.0)
-        )
+            bombs_before = (hand_counts >= np.float32(2.5)).astype(np.float32).sum(
+                axis=-1, keepdims=True
+            )
+            singletons_before = (
+                (hand_counts == np.float32(1.0)).astype(np.float32).sum(
+                    axis=-1, keepdims=True
+                )
+                * np.float32(1.0 / 7.0)
+            )
+            hand_feats = np.broadcast_to(
+                np.concatenate(
+                    [
+                        hand_counts * np.float32(0.25),
+                        hand_size * np.float32(1.0 / 7.0),
+                        draw_empty,
+                        pts_before,
+                        pairs_before * np.float32(1.0 / 3.0),
+                        bombs_before * np.float32(1.0 / 3.0),
+                        singletons_before,
+                    ],
+                    axis=-1,
+                )[:, None, :],
+                (hand54.shape[0], n_tpl, 21),
+            )
+            act_jokers = np.broadcast_to(
+                (tables["act_need"][:, 13:15] * np.float32(0.25))[None, :, :],
+                (hand54.shape[0], n_tpl, 2),
+            )
+            dyn_feat = np.concatenate([hand_feats, act_jokers], axis=-1).astype(
+                np.float32, copy=False
+            )
+        else:
+            res_counts = np.maximum(
+                hand_counts[:, None, :] - tables["act_need"][None, :, :],
+                np.float32(0.0),
+            )  # (B, 134, 15)
+            cards_left = np.maximum(
+                hand_size[:, None, :] - tables["act_size"].reshape(1, n_tpl, 1),
+                np.float32(0.0),
+            )
+            empties_hand = (cards_left <= np.float32(0.5)).astype(np.float32)
+            triggers_dig = empties_hand * draw_empty[:, None, :]
+            pts_left = (res_counts @ tables["rank_pts"])[..., None]
+            pairs_before = (hand_counts >= np.float32(1.5)).astype(np.float32).sum(
+                axis=-1, keepdims=True
+            )
+            pairs_after = (res_counts >= np.float32(1.5)).astype(np.float32).sum(
+                axis=-1, keepdims=True
+            )
+            bombs_before = (hand_counts >= np.float32(2.5)).astype(np.float32).sum(
+                axis=-1, keepdims=True
+            )
+            bombs_after = (res_counts >= np.float32(2.5)).astype(np.float32).sum(
+                axis=-1, keepdims=True
+            )
+            breaks_pair = (
+                ((pairs_before[:, None, :] - pairs_after) > np.float32(0.5)).astype(
+                    np.float32
+                )
+                * tables["act_is_single"].reshape(1, n_tpl, 1)
+            )
+            breaks_bomb = (
+                ((bombs_before[:, None, :] - bombs_after) > np.float32(0.5)).astype(
+                    np.float32
+                )
+                * tables["act_is_non_bomb"].reshape(1, n_tpl, 1)
+            )
+            singletons_after = (
+                (res_counts == np.float32(1.0)).astype(np.float32).sum(
+                    axis=-1, keepdims=True
+                )
+                * np.float32(1.0 / 7.0)
+            )
 
-        dyn_feat = np.concatenate(
-            [
-                res_counts * np.float32(0.25),
-                cards_left * np.float32(1.0 / 7.0),
-                empties_hand,
-                triggers_dig,
-                pts_left,
-                pairs_after * np.float32(1.0 / 3.0),
-                breaks_pair,
-                breaks_bomb,
-                singletons_after,
-            ],
-            axis=-1,
-        ).astype(np.float32, copy=False)  # (B, 134, 23)
+            dyn_feat = np.concatenate(
+                [
+                    res_counts * np.float32(0.25),
+                    cards_left * np.float32(1.0 / 7.0),
+                    empties_hand,
+                    triggers_dig,
+                    pts_left,
+                    pairs_after * np.float32(1.0 / 3.0),
+                    breaks_pair,
+                    breaks_bomb,
+                    singletons_after,
+                ],
+                axis=-1,
+            ).astype(np.float32, copy=False)  # (B, 134, 23)
 
         if self._static_proj_cache is None:
             self._static_proj_cache = _linear(
@@ -914,6 +952,7 @@ def export_checkpoint(
         "event_noisy": bool(getattr(agent, "event_noisy", False)),
         "event_went_out": str(getattr(agent, "event_went_out", "keep")),
         "num_players": int(getattr(agent, "num_players", 2)),
+        "actcond_raw_hand_move": bool(getattr(agent, "actcond_raw_hand_move", False)),
         "reward_shaping": str(getattr(agent, "reward_shaping", "terminal") or "terminal"),
         "win_jump": float(getattr(agent, "win_jump", 0.0) or 0.0),
         "arcsin_mix": float(getattr(agent, "arcsin_mix", 0.0) or 0.0),

@@ -449,6 +449,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--actcond-raw-hand-move",
+        type=_bool,
+        default=False,
+        nargs="?",
+        const=True,
+        help=(
+            "actcond representation control: retain dyn_proj capacity/MACs but "
+            "feed pre-play current hand + candidate move separately instead of "
+            "post-play residual hand features"
+        ),
+    )
+    parser.add_argument(
         "--actor-out-std",
         type=float,
         default=0.01,
@@ -1321,6 +1333,10 @@ def train(args: argparse.Namespace) -> Path:
         raise SystemExit("--actcond-no-direct requires --arch actcond")
     if args.actcond_no_residual and args.arch != "actcond":
         raise SystemExit("--actcond-no-residual requires --arch actcond")
+    if args.actcond_raw_hand_move and args.arch != "actcond":
+        raise SystemExit("--actcond-raw-hand-move requires --arch actcond")
+    if args.actcond_raw_hand_move and args.actcond_no_residual:
+        raise SystemExit("--actcond-raw-hand-move cannot be combined with --actcond-no-residual")
     rules = Rules(num_players=args.num_players)
     learner = 0
     obs_dim = observation_dim(rules.num_players)
@@ -1342,6 +1358,7 @@ def train(args: argparse.Namespace) -> Path:
         vf_bins=args.vf_bins,
         actcond_no_direct=args.actcond_no_direct,
         actcond_no_residual=args.actcond_no_residual,
+        actcond_raw_hand_move=args.actcond_raw_hand_move,
         seq_len=args.seq_len,
         seq_emb=args.seq_emb,
         seq_hidden=args.seq_hidden,

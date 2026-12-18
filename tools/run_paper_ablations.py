@@ -50,6 +50,7 @@ class ArmSpec:
     activation: str = "silu"
     actcond_no_direct: bool = False
     actcond_no_residual: bool = False
+    actcond_raw_hand_move: bool = False
     mask_inert_suit: bool = True
     mask_inert_entropy: bool | None = None
     belief_aux_coef: float = 0.15
@@ -176,6 +177,14 @@ TIER2_ARMS: dict[str, ArmSpec] = {
         oracle_gae_lambda=0.95,
         hypothesis="Completes 2x2 CTDE {obs, oracle} x {lambda=0.95, lambda=1.0} factorial (A4, C4, C5, B2)",
     ),
+    "C6_raw_hand_move_res": ArmSpec(
+        arm_id="C6_raw_hand_move_res",
+        description="Same-MAC ActionConditionedHead feeding raw pre-play hand + move into dyn_proj (--actcond-raw-hand-move true)",
+        arch="actcond",
+        hidden_size=512,
+        actcond_raw_hand_move=True,
+        hypothesis="Isolates post-play residual representation from dyn_proj capacity/MACs at matched 2.569M MACs",
+    ),
 }
 
 ALL_ARMS: dict[str, ArmSpec] = {**E2_ARMS, **TIER2_ARMS}
@@ -186,6 +195,7 @@ TIER2_ARM_ORDER: tuple[str, ...] = (
     "C3_combo_only_no_res",
     "C4_legal_lambda1",
     "C5_oracle_lambda095",
+    "C6_raw_hand_move_res",
 )
 
 CORE_ARM_ORDER: tuple[str, ...] = (
@@ -234,6 +244,7 @@ def arm_param_count(arm: ArmSpec) -> int:
         arch=arm.arch,
         actcond_no_direct=arm.actcond_no_direct,
         actcond_no_residual=arm.actcond_no_residual,
+        actcond_raw_hand_move=arm.actcond_raw_hand_move,
     )
     return int(sum(p.numel() for p in agent.parameters()))
 
@@ -329,6 +340,8 @@ def build_train_command(
     ]
     if arm.actcond_no_residual:
         cmd.extend(["--actcond-no-residual", "true"])
+    if arm.actcond_raw_hand_move:
+        cmd.extend(["--actcond-raw-hand-move", "true"])
     if arm.mask_inert_entropy is not None:
         cmd.extend(
             ["--mask-inert-entropy", "true" if arm.mask_inert_entropy else "false"]

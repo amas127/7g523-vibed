@@ -1304,6 +1304,47 @@ def test_actcond_no_residual_roundtrip_and_np_parity(tmp_path):
     assert torch.allclose(torch.from_numpy(np_logits), logits, atol=1e-5)
 
 
+def test_actcond_raw_hand_move_roundtrip_and_np_parity(tmp_path):
+    from seven523.env import observation_dim
+    from seven523.npnet import export_checkpoint, load_np_agent
+
+    obs_dim = observation_dim(2)
+    full = Agent(obs_dim, NVEC, hidden=32, activation="silu", arch="actcond")
+    raw = Agent(
+        obs_dim,
+        NVEC,
+        hidden=32,
+        activation="silu",
+        arch="actcond",
+        actcond_raw_hand_move=True,
+    )
+    assert raw.actor.dyn_proj is not None
+    assert sum(p.numel() for p in raw.parameters()) == sum(
+        p.numel() for p in full.parameters()
+    )
+
+    obs = torch.zeros(3, obs_dim)
+    obs[:, :4] = 1.0
+    logits = raw.policy_logits(obs)
+    assert logits.shape == (3, sum(NVEC))
+    assert torch.isfinite(logits).all()
+
+    raw.load_state_dict(full.state_dict())
+    assert not torch.allclose(raw.policy_logits(obs), full.policy_logits(obs), atol=1e-4)
+
+    pt_path = tmp_path / "actcond_raw.pt"
+    save_agent(pt_path, raw)
+    loaded, _ = load_agent(pt_path)
+    assert loaded.actcond_raw_hand_move is True
+    assert torch.allclose(loaded.policy_logits(obs), raw.policy_logits(obs), atol=1e-6)
+
+    npz_path = tmp_path / "actcond_raw.npz"
+    export_checkpoint(pt_path, npz_path)
+    np_agent, _ = load_np_agent(npz_path)
+    np_logits = np_agent.policy_logits(obs.numpy())
+    assert torch.allclose(torch.from_numpy(np_logits), raw.policy_logits(obs), atol=1e-5)
+
+
 def test_mask_inert_entropy_decouples_ratio_from_entropy():
     from seven523.env import observation_dim
 

@@ -1508,10 +1508,677 @@ def run_v4_diagnostics(
     return doc
 
 
+def _f1_multiseed_search_replication(
+    run_dir: Path,
+    *,
+    steps: int = 20_000_000,
+    device_str: str = "cuda",
+    deal_seeds: list[int] | None = None,
+    pairs: int = 80,
+) -> dict[str, Any]:
+    """Replicate rollout + win_first endgame search across the 3 independent F1_full 20M seeds."""
+    from tools.run_paper_search_study import run_paired_duel_inprocess
+    from tools.run_paper_tier2 import student_t_95_ci
+
+    deal_seeds = deal_seeds or [0, 1, 2]
+    device = torch.device(device_str)
+    per_seed: list[dict[str, Any]] = []
+    seed_elos: list[float] = []
+    seed_wrs: list[float] = []
+
+    for s in (1, 2, 3):
+        ckpt = find_run_checkpoint(run_dir, "F1_full", steps, s)
+        if ckpt is None:
+            raise FileNotFoundError(f"Missing F1_full checkpoint for seed={s}, steps={steps}")
+        agent, _ = load_agent(str(ckpt), device=device_str)
+        agent.eval()
+        cfg = ISMCTSConfig(
+            search_mode="rollout",
+            num_worlds=64,
+            max_candidates=6,
+            trunc_ply=3,
+            max_rollout_ply=24,
+            shared_root=True,
+            opp_branch_mode=2,
+            opp_branch_thresh=0.15,
+            prior_weight=0.03,
+            terminal_mode="arcsin",
+            value_scale=2.0,
+            leaf_bias=0.09,
+            use_endgame=True,
+            endgame_mode="win_first",
+        )
+        pol = ISMCTSPolicy(agent, config=cfg, device=device, seed=s)
+        try:
+            duel = run_paired_duel_inprocess(
+                f"F1_20m_s{s}_search",
+                pol,
+                f"F1_20m_s{s}_raw",
+                pol.base_policy,
+                deal_seeds=deal_seeds,
+                pairs=pairs,
+            )
+        finally:
+            pol.close()
+        elo = float(duel["combined"]["elo_diff"]["mean"])
+        wr = float(duel["combined"]["winrate"]["mean"])
+        seed_elos.append(elo)
+        seed_wrs.append(wr)
+        print(f"[v6] F1_full 20M seed={s} search vs raw: {elo:+.1f} Elo (WR={100*wr:.1f}%)", flush=True)
+        per_seed.append(
+            {
+                "seed": s,
+                "ckpt": str(ckpt),
+                "elo_diff": elo,
+                "elo_diff_ci": duel["combined"]["elo_diff"]["ci"],
+                "winrate": wr,
+                "mean_score_diff": float(duel["combined"]["mean_score_diff"]["mean"]),
+            }
+        )
+
+    return {
+        "steps": steps,
+        "deal_seeds": deal_seeds,
+        "pairs_per_deal_seed": pairs,
+        "deals_per_training_seed": len(deal_seeds) * pairs,
+        "per_seed": per_seed,
+        "seed_elos": seed_elos,
+        "seed_wrs": seed_wrs,
+        "student_t_95": student_t_95_ci(seed_elos),
+    }
+
+
+class _KeyDoorParamEnv:
+    """Vectorized 7x7 Key-Chest sequential MDP with conditionally inert action parameters.
+
+    Action space: MultiDiscrete([6, 8])
+      - a0 in {0:N, 1:S, 2:W, 3:E, 4:pickup_key, 5:unlock_adjacent_chest}
+      - a1 in {0..7}: chest unlock code, active iff a0 == 5 (I(s, a0) = 1[a0 == 5]).
+    """
+
+    OBS_DIM = 32
+    MAX_STEPS = 40
+
+    def __init__(self, num_envs: int, seed: int = 0) -> None:
+        self.num_envs = int(num_envs)
+        self.rng = np.random.default_rng(seed)
+        self.agent_xy = np.zeros((self.num_envs, 2), dtype=np.int64)
+        self.has_key = np.zeros((self.num_envs,), dtype=np.bool_)
+        self.key_xy = np.zeros((self.num_envs, 2), dtype=np.int64)
+        self.chest_xy = np.zeros((self.num_envs, 3, 2), dtype=np.int64)
+        self.chest_open = np.zeros((self.num_envs, 3), dtype=np.bool_)
+        self.chest_code = np.zeros((self.num_envs, 3), dtype=np.int64)
+        self.steps = np.zeros((self.num_envs,), dtype=np.int64)
+        self.reset_all()
+
+    def _reset_indices(self, idx: np.ndarray) -> None:
+        for i in idx.tolist():
+            coords = self.rng.choice(49, size=5, replace=False)
+            pts = np.stack([coords // 7, coords % 7], axis=-1)
+            self.agent_xy[i] = pts[0]
+            self.key_xy[i] = pts[1]
+            self.chest_xy[i] = pts[2:5]
+            self.has_key[i] = False
+            self.chest_open[i] = False
+            self.chest_code[i] = self.rng.integers(0, 8, size=3)
+            self.steps[i] = 0
+
+    def reset_all(self) -> np.ndarray:
+        self._reset_indices(np.arange(self.num_envs))
+        return self._obs()
+
+    def _obs(self) -> np.ndarray:
+        obs = np.zeros((self.num_envs, self.OBS_DIM), dtype=np.float32)
+        obs[:, 0:2] = self.agent_xy / 6.0
+        obs[:, 2] = self.has_key.astype(np.float32)
+        obs[:, 3:5] = self.key_xy / 6.0
+        for j in range(3):
+            base = 5 + 3 * j
+            obs[:, base : base + 2] = self.chest_xy[:, j, :] / 6.0
+            obs[:, base + 2] = self.chest_open[:, j].astype(np.float32)
+            obs[:, 17 + j] = self.chest_code[:, j] / 7.0
+        dist = np.abs(self.chest_xy - self.agent_xy[:, None, :]).sum(axis=-1)
+        adj = (dist <= 1) & (~self.chest_open) & self.has_key[:, None]
+        obs[:, 14:17] = adj.astype(np.float32)
+        for j in range(3):
+            m = adj[:, j]
+            if np.any(m):
+                obs[m, 20 + self.chest_code[m, j]] = 1.0
+        obs[:, 28] = self.steps / float(self.MAX_STEPS)
+        obs[:, 29] = self.chest_open.sum(axis=-1) / 3.0
+        obs[:, 30] = np.abs(self.key_xy - self.agent_xy).sum(axis=-1) / 12.0
+        closed_dist = np.where(~self.chest_open, dist, 12)
+        obs[:, 31] = closed_dist.min(axis=-1) / 12.0
+        return obs
+
+    def step(self, a0: np.ndarray, a1: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        rew = np.full((self.num_envs,), -0.01, dtype=np.float32)
+        self.steps += 1
+
+        # Movement a0 in {0:N, 1:S, 2:W, 3:E}
+        m0 = a0 == 0
+        self.agent_xy[m0, 0] = np.maximum(0, self.agent_xy[m0, 0] - 1)
+        m1 = a0 == 1
+        self.agent_xy[m1, 0] = np.minimum(6, self.agent_xy[m1, 0] + 1)
+        m2 = a0 == 2
+        self.agent_xy[m2, 1] = np.maximum(0, self.agent_xy[m2, 1] - 1)
+        m3 = a0 == 3
+        self.agent_xy[m3, 1] = np.minimum(6, self.agent_xy[m3, 1] + 1)
+
+        # Pickup key a0 == 4
+        on_key = (a0 == 4) & (~self.has_key) & np.all(self.agent_xy == self.key_xy, axis=-1)
+        self.has_key[on_key] = True
+        rew[on_key] += 0.2
+
+        # Unlock chest a0 == 5 with code a1
+        unlock_try = (a0 == 5) & self.has_key
+        if np.any(unlock_try):
+            dist = np.abs(self.chest_xy - self.agent_xy[:, None, :]).sum(axis=-1)
+            adj = (dist <= 1) & (~self.chest_open)
+            for j in range(3):
+                hit = unlock_try & adj[:, j] & (a1 == self.chest_code[:, j]) & (~self.chest_open[:, j])
+                self.chest_open[hit, j] = True
+                rew[hit] += 1.0
+                miss = unlock_try & adj[:, j] & (a1 != self.chest_code[:, j]) & (~self.chest_open[:, j])
+                rew[miss] -= 0.05
+
+        solved = self.chest_open.all(axis=-1)
+        rew[solved] += 0.5
+        done = solved | (self.steps >= self.MAX_STEPS)
+        if np.any(done):
+            self._reset_indices(np.where(done)[0])
+        return self._obs(), rew, done, solved
+
+
+def _run_one_keydoor_seed(task: tuple[str, bool, bool, int]) -> tuple[str, dict[str, float]]:
+    import torch.nn as nn
+    from torch.distributions import Categorical
+
+    torch.set_num_threads(1)
+    arm_name, mask_ratio, mask_ent, seed = task
+
+    class _PolicyNet(nn.Module):
+        def __init__(self, obs_dim: int = 32, hidden: int = 64) -> None:
+            super().__init__()
+            self.trunk = nn.Sequential(
+                nn.Linear(obs_dim, hidden),
+                nn.Tanh(),
+                nn.Linear(hidden, hidden),
+                nn.Tanh(),
+            )
+            self.head0 = nn.Linear(hidden, 6)
+            self.head1 = nn.Linear(hidden, 8)
+            self.val = nn.Linear(hidden, 1)
+
+        def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            h = self.trunk(x)
+            return self.head0(h), self.head1(h), self.val(h).squeeze(-1)
+
+    num_envs = 64
+    num_steps = 32
+    num_updates = 350  # 716,800 env steps per seed
+    gamma = 0.99
+    gae_lambda = 0.95
+    clip_coef = 0.1
+    ent_coef = 0.02
+    vf_coef = 0.5
+
+    torch.manual_seed(1000 + seed)
+    np.random.seed(1000 + seed)
+    env = _KeyDoorParamEnv(num_envs=num_envs, seed=1000 + seed)
+    net = _PolicyNet()
+    opt = torch.optim.Adam(net.parameters(), lr=1e-3, eps=1e-5)
+
+    obs_np = env.reset_all()
+    obs_buf = torch.zeros(num_steps, num_envs, env.OBS_DIM)
+    a0_buf = torch.zeros(num_steps, num_envs, dtype=torch.long)
+    a1_buf = torch.zeros(num_steps, num_envs, dtype=torch.long)
+    lp0_buf = torch.zeros(num_steps, num_envs)
+    lp1_buf = torch.zeros(num_steps, num_envs)
+    rew_buf = torch.zeros(num_steps, num_envs)
+    done_buf = torch.zeros(num_steps, num_envs)
+    val_buf = torch.zeros(num_steps, num_envs)
+    act_buf = torch.zeros(num_steps, num_envs)
+
+    inert_fracs: list[float] = []
+    clipfracs: list[float] = []
+    spurious_clips: list[float] = []
+
+    for _ in range(num_updates):
+        with torch.no_grad():
+            for t in range(num_steps):
+                obs_t = torch.from_numpy(obs_np)
+                obs_buf[t] = obs_t
+                l0, l1, v = net(obs_t)
+                d0, d1 = Categorical(logits=l0), Categorical(logits=l1)
+                a0 = d0.sample()
+                a1 = d1.sample()
+                a0_buf[t] = a0
+                a1_buf[t] = a1
+                lp0_buf[t] = d0.log_prob(a0)
+                lp1_buf[t] = d1.log_prob(a1)
+                val_buf[t] = v
+                act_buf[t] = (a0 == 5).float()
+                obs_np, rew_np, done_np, _ = env.step(a0.numpy(), a1.numpy())
+                rew_buf[t] = torch.from_numpy(rew_np)
+                done_buf[t] = torch.from_numpy(done_np.astype(np.float32))
+
+            _, _, next_v = net(torch.from_numpy(obs_np))
+            adv = torch.zeros_like(rew_buf)
+            lastgaelam = torch.zeros(num_envs)
+            for t in reversed(range(num_steps)):
+                nextnonterminal = 1.0 - done_buf[t]
+                nextvalues = next_v if t == num_steps - 1 else val_buf[t + 1]
+                delta = rew_buf[t] + gamma * nextvalues * nextnonterminal - val_buf[t]
+                lastgaelam = delta + gamma * gae_lambda * nextnonterminal * lastgaelam
+                adv[t] = lastgaelam
+            ret = adv + val_buf
+
+        b_obs = obs_buf.reshape(-1, env.OBS_DIM)
+        b_a0 = a0_buf.reshape(-1)
+        b_a1 = a1_buf.reshape(-1)
+        b_lp0 = lp0_buf.reshape(-1)
+        b_lp1 = lp1_buf.reshape(-1)
+        b_adv = adv.reshape(-1)
+        b_ret = ret.reshape(-1)
+        b_act = act_buf.reshape(-1)
+        inert_fracs.append(float((1.0 - b_act).mean().item()))
+
+        n_batch = b_obs.shape[0]
+        mb_size = n_batch // 4
+        for _epoch in range(4):
+            perm = torch.randperm(n_batch)
+            for start in range(0, n_batch, mb_size):
+                idx = perm[start : start + mb_size]
+                l0, l1, v = net(b_obs[idx])
+                d0, d1 = Categorical(logits=l0), Categorical(logits=l1)
+                new_lp0 = d0.log_prob(b_a0[idx])
+                new_lp1 = d1.log_prob(b_a1[idx])
+                act_m = b_act[idx]
+                inert_m = 1.0 - act_m
+
+                log_r0 = new_lp0 - b_lp0[idx]
+                log_r1 = new_lp1 - b_lp1[idx]
+                r0 = torch.exp(log_r0)
+                if mask_ratio:
+                    ratio = torch.exp(log_r0 + act_m * log_r1)
+                else:
+                    ratio = torch.exp(log_r0 + log_r1)
+
+                mb_adv = b_adv[idx]
+                mb_adv = (mb_adv - mb_adv.mean()) / (mb_adv.std() + 1e-8)
+
+                with torch.no_grad():
+                    clip_tot = ((ratio - 1.0).abs() > clip_coef).float().mean().item()
+                    clipfracs.append(clip_tot)
+                    if not mask_ratio:
+                        pos_sp = (mb_adv > 0) & (r0 <= 1.0 + clip_coef) & (ratio > 1.0 + clip_coef)
+                        neg_sp = (mb_adv < 0) & (r0 >= 1.0 - clip_coef) & (ratio < 1.0 - clip_coef)
+                        sp = (inert_m.bool() & (pos_sp | neg_sp)).float().mean().item()
+                    else:
+                        sp = 0.0
+                    spurious_clips.append(sp)
+
+                pg1 = -mb_adv * ratio
+                pg2 = -mb_adv * torch.clamp(ratio, 1.0 - clip_coef, 1.0 + clip_coef)
+                pg_loss = torch.max(pg1, pg2).mean()
+                v_loss = 0.5 * ((v - b_ret[idx]) ** 2).mean()
+                ent = d0.entropy() + (act_m * d1.entropy() if mask_ent else d1.entropy())
+                loss = pg_loss - ent_coef * ent.mean() + vf_coef * v_loss
+
+                opt.zero_grad()
+                loss.backward()
+                nn.utils.clip_grad_norm_(net.parameters(), 0.5)
+                opt.step()
+
+    eval_env = _KeyDoorParamEnv(num_envs=256, seed=5000 + seed)
+    e_obs = eval_env.reset_all()
+    ep_ret = np.zeros(256, dtype=np.float64)
+    ep_done = np.zeros(256, dtype=np.bool_)
+    ep_solved = np.zeros(256, dtype=np.bool_)
+    with torch.no_grad():
+        for _t in range(eval_env.MAX_STEPS):
+            l0, l1, _ = net(torch.from_numpy(e_obs))
+            a0 = l0.argmax(dim=-1).numpy()
+            a1 = l1.argmax(dim=-1).numpy()
+            e_obs, r, d, s = eval_env.step(a0, a1)
+            ep_ret[~ep_done] += r[~ep_done]
+            ep_solved[~ep_done] |= s[~ep_done]
+            ep_done |= d
+            if ep_done.all():
+                break
+
+    return arm_name, {
+        "seed": float(seed),
+        "mean_return": float(ep_ret.mean()),
+        "solve_rate": float(ep_solved.mean()),
+        "inert_frac": float(statistics.mean(inert_fracs)),
+        "clipfrac": float(statistics.mean(clipfracs)),
+        "spurious_inert_clipfrac": float(statistics.mean(spurious_clips)),
+    }
+
+
+def _second_env_inert_ratio_masking(*, num_seeds: int = 10) -> dict[str, Any]:
+    """10-seed PPO validation on KeyDoorParamEnv isolating inert ratio masking."""
+    import multiprocessing as mp
+    from concurrent.futures import ProcessPoolExecutor
+    from tools.run_paper_tier2 import student_t_95_ci
+
+    arms_cfg = (
+        ("unmasked_ppo", False, False),
+        ("ratio_mask_only", True, False),
+        ("full_inert_mask", True, True),
+    )
+    tasks = [
+        (arm_name, mask_ratio, mask_ent, seed)
+        for arm_name, mask_ratio, mask_ent in arms_cfg
+        for seed in range(num_seeds)
+    ]
+    per_arm_seeds: dict[str, list[dict[str, float]]] = {a[0]: [] for a in arms_cfg}
+    ctx = mp.get_context("spawn")
+    with ProcessPoolExecutor(max_workers=8, mp_context=ctx) as ex:
+        for arm_name, row in ex.map(_run_one_keydoor_seed, tasks):
+            per_arm_seeds[arm_name].append(row)
+    for rows in per_arm_seeds.values():
+        rows.sort(key=lambda r: r["seed"])
+    print("[v6] KeyDoorParamEnv 30 runs complete.", flush=True)
+    num_envs, num_steps, num_updates = 64, 32, 350
+
+    summary_arms: dict[str, Any] = {}
+    for arm_name, rows in per_arm_seeds.items():
+        rets = [r["mean_return"] for r in rows]
+        sols = [r["solve_rate"] for r in rows]
+        summary_arms[arm_name] = {
+            "per_seed": rows,
+            "return_t95": student_t_95_ci(rets),
+            "solve_rate_t95": student_t_95_ci(sols),
+            "inert_frac_mean": statistics.mean(r["inert_frac"] for r in rows),
+            "clipfrac_mean": statistics.mean(r["clipfrac"] for r in rows),
+            "spurious_inert_clipfrac_mean": statistics.mean(r["spurious_inert_clipfrac"] for r in rows),
+        }
+
+    u_ret = [r["mean_return"] for r in per_arm_seeds["unmasked_ppo"]]
+    rm_ret = [r["mean_return"] for r in per_arm_seeds["ratio_mask_only"]]
+    fm_ret = [r["mean_return"] for r in per_arm_seeds["full_inert_mask"]]
+    u_sol = [r["solve_rate"] for r in per_arm_seeds["unmasked_ppo"]]
+    rm_sol = [r["solve_rate"] for r in per_arm_seeds["ratio_mask_only"]]
+    fm_sol = [r["solve_rate"] for r in per_arm_seeds["full_inert_mask"]]
+
+    return {
+        "env": "KeyDoorParamEnv",
+        "num_seeds": num_seeds,
+        "steps_per_seed": num_envs * num_steps * num_updates,
+        "arms": summary_arms,
+        "paired_contrasts": {
+            "ratio_mask_vs_unmasked_return": student_t_95_ci([a - b for a, b in zip(rm_ret, u_ret)]),
+            "full_mask_vs_unmasked_return": student_t_95_ci([a - b for a, b in zip(fm_ret, u_ret)]),
+            "ratio_mask_vs_unmasked_solve": student_t_95_ci([a - b for a, b in zip(rm_sol, u_sol)]),
+            "full_mask_vs_unmasked_solve": student_t_95_ci([a - b for a, b in zip(fm_sol, u_sol)]),
+        },
+    }
+
+
+def _phase_stratified_history_proposal_audit(
+    ckpt_path: Path, *, device_str: str = "cpu"
+) -> dict[str, Any]:
+    """Compare K=32 uniform vs. multi-step history-filtered world proposals by stock phase."""
+    from itertools import combinations
+
+    agent, _ = load_agent(str(ckpt_path), device=device_str)
+    agent.eval()
+    device = torch.device(device_str)
+    game = Game(DEFAULT_RULES)
+    rng = random.Random(202612)
+    np_rng = np.random.default_rng(202612)
+
+    phases = {
+        "mid_stock_d3_4": [],
+        "late_stock_d1_2": [],
+    }
+    games_played = 0
+    while (len(phases["mid_stock_d3_4"]) < 50 or len(phases["late_stock_d1_2"]) < 50) and games_played < 900:
+        state = game.new(rng)
+        games_played += 1
+        opp_hist: list[tuple[GameState, GameState, int]] = []
+        while not state.done:
+            cur = state.current
+            view = game.view(state, cur)
+            obs_arr = np.zeros(OBS_DIM, dtype=np.float32)
+            encode_observation_into(view, DEFAULT_RULES, obs_arr)
+            with torch.no_grad():
+                logits = agent.policy_logits(
+                    torch.from_numpy(obs_arr).unsqueeze(0).to(device)
+                ).cpu().numpy()[0]
+            lids = legal_ids(view.mask)
+            aid = max(lids, key=lambda a: float(logits[a]))
+            suit = int(np.argmax(logits[NUM_ACTIONS:]))
+            nxt, _ = game.step(state, aid, suit=suit)
+
+            if not nxt.done and len(nxt.draw_pile) == len(state.draw_pile):
+                opp_hist.append((state, nxt, aid))
+                if len(opp_hist) > 6:
+                    opp_hist = opp_hist[-6:]
+            elif len(nxt.draw_pile) != len(state.draw_pile):
+                opp_hist = []
+
+            if not nxt.done and nxt.current == (1 - cur) and len(opp_hist) >= 1:
+                d_len = len(nxt.draw_pile)
+                pkey = (
+                    "mid_stock_d3_4"
+                    if d_len in (3, 4)
+                    else ("late_stock_d1_2" if d_len in (1, 2) else None)
+                )
+                if pkey is not None and len(phases[pkey]) < 50:
+                    seat = nxt.current
+                    opp = cur
+                    n_opp = len(nxt.hands[opp])
+                    n_unseen = n_opp + d_len
+                    if 1 <= n_opp <= 7 and math.comb(n_unseen, n_opp) <= 330:
+                        if len(legal_ids(action_mask(nxt.hands[seat], nxt.incumbent, game.rules))) >= 2:
+                            # Take up to last 3 opponent transitions in opp_hist
+                            opp_steps = [(p, c, a) for (p, c, a) in opp_hist if p.current == opp][-3:]
+                            if opp_steps:
+                                phases[pkey].append((nxt, opp_steps))
+                                opp_hist = []
+            state = nxt
+
+    out_phases: dict[str, Any] = {}
+    obs_buf = np.zeros(OBS_DIM, dtype=np.float32)
+    for pkey, items in phases.items():
+        tv_l, top1_exact_l, top1_u32_l, top1_h32_l, reg_u32_l, reg_h32_l = [], [], [], [], [], []
+        for cur_st, opp_steps in items:
+            seat = cur_st.current
+            opp = 1 - seat
+            full_deck = set(cur_st.hands[0]) | set(cur_st.hands[1]) | set(cur_st.draw_pile) | set(cur_st.played) | set(cur_st.trick_cards)
+            unseen_cards = sorted(
+                full_deck - set(cur_st.hands[seat]) - set(cur_st.played) - set(cur_st.trick_cards),
+                key=lambda c: (int(c.rank), -1 if c.suit is None else int(c.suit)),
+            )
+            opp_rev = cur_st.revealed[opp]
+            fixed = [opp_rev] if (opp_rev is not None and opp_rev in unseen_cards) else []
+            pool = [c for c in unseen_cards if c not in fixed]
+            need = len(cur_st.hands[opp]) - len(fixed)
+            if need < 0 or need > len(pool):
+                continue
+            worlds_opp = [frozenset(fixed) | frozenset(comb) for comb in combinations(pool, need)]
+            if not worlds_opp:
+                continue
+
+            log_w = np.zeros(len(worlds_opp), dtype=np.float64)
+            valid_hist = True
+            for prev_s, step_s, opp_aid in opp_steps:
+                # Cards played by opp between step_s and cur_st
+                played_since = set(prev_s.hands[opp]) - set(cur_st.hands[opp])
+                prev_obs = np.empty((len(worlds_opp), OBS_DIM), dtype=np.float32)
+                prev_masks = np.zeros((len(worlds_opp), NUM_ACTIONS), dtype=np.bool_)
+                for m_i, w_opp in enumerate(worlds_opp):
+                    h_prev = w_opp | played_since
+                    m_int = action_mask(h_prev, prev_s.incumbent, game.rules)
+                    if not ((m_int >> opp_aid) & 1):
+                        prev_masks[m_i, :] = True
+                        prev_obs[m_i] = 0.0
+                    else:
+                        prev_st_m = GameState(
+                            hands=(h_prev, prev_s.hands[1]) if opp == 0 else (prev_s.hands[0], h_prev),
+                            draw_pile=prev_s.draw_pile,
+                            scores=prev_s.scores,
+                            trick_points=prev_s.trick_points,
+                            trick_cards=prev_s.trick_cards,
+                            revealed=prev_s.revealed,
+                            current=opp,
+                            incumbent=prev_s.incumbent,
+                            last_player=prev_s.last_player,
+                            collected=prev_s.collected,
+                            phase=prev_s.phase,
+                            played=prev_s.played,
+                            empty_order=prev_s.empty_order,
+                            plays=prev_s.plays,
+                        )
+                        encode_observation_into(game.view(prev_st_m, opp), game.rules, obs_buf)
+                        prev_obs[m_i] = obs_buf
+                        for aid_l in legal_ids(m_int):
+                            prev_masks[m_i, aid_l] = True
+                with torch.no_grad():
+                    t_obs = torch.from_numpy(prev_obs).to(device)
+                    t_logits = agent.policy_logits(t_obs)[:, :NUM_ACTIONS]
+                    t_masks = torch.from_numpy(prev_masks).to(device)
+                    probs = torch.softmax(t_logits.masked_fill(~t_masks, -1e9), dim=-1)[:, opp_aid].cpu().numpy()
+                for m_i, w_opp in enumerate(worlds_opp):
+                    h_prev = w_opp | played_since
+                    m_int = action_mask(h_prev, prev_s.incumbent, game.rules)
+                    if not ((m_int >> opp_aid) & 1):
+                        log_w[m_i] = -1e9
+                    else:
+                        log_w[m_i] += math.log(max(float(probs[m_i]), 1e-12))
+
+            max_lw = float(log_w.max())
+            if max_lw <= -1e8:
+                continue
+            w_prob = np.exp(log_w - max_lw)
+            p_hist = w_prob / float(w_prob.sum())
+            q_unif = np.full(len(worlds_opp), 1.0 / len(worlds_opp), dtype=np.float64)
+            tv_l.append(0.5 * float(np.abs(q_unif - p_hist).sum()))
+
+            root_lids = legal_ids(action_mask(cur_st.hands[seat], cur_st.incumbent, game.rules))
+            cand_obs = np.empty((len(worlds_opp) * len(root_lids), OBS_DIM), dtype=np.float32)
+            cand_signs = np.empty((len(worlds_opp) * len(root_lids),), dtype=np.float64)
+            cand_done_vals = np.zeros((len(worlds_opp) * len(root_lids),), dtype=np.float64)
+            cand_is_done = np.zeros((len(worlds_opp) * len(root_lids),), dtype=np.bool_)
+            draw_set_base = full_deck - set(cur_st.hands[seat]) - set(cur_st.played) - set(cur_st.trick_cards)
+            ptr = 0
+            for w_opp in worlds_opp:
+                d_cards = tuple(draw_set_base - w_opp)
+                st_m = GameState(
+                    hands=(cur_st.hands[0], w_opp) if seat == 0 else (w_opp, cur_st.hands[1]),
+                    draw_pile=d_cards,
+                    scores=cur_st.scores,
+                    trick_points=cur_st.trick_points,
+                    trick_cards=cur_st.trick_cards,
+                    revealed=cur_st.revealed,
+                    current=seat,
+                    incumbent=cur_st.incumbent,
+                    last_player=cur_st.last_player,
+                    collected=cur_st.collected,
+                    phase=cur_st.phase,
+                    played=cur_st.played,
+                    empty_order=cur_st.empty_order,
+                    plays=cur_st.plays,
+                )
+                for aid_r in root_lids:
+                    nxt_m, _ = game.step(st_m, aid_r)
+                    if nxt_m.done:
+                        cand_is_done[ptr] = True
+                        cand_done_vals[ptr] = 1.0 if nxt_m.scores[seat] > nxt_m.scores[opp] else (-1.0 if nxt_m.scores[seat] < nxt_m.scores[opp] else 0.0)
+                        cand_obs[ptr] = 0.0
+                        cand_signs[ptr] = 1.0
+                    else:
+                        encode_observation_into(game.view(nxt_m, nxt_m.current), game.rules, obs_buf)
+                        cand_obs[ptr] = obs_buf
+                        cand_signs[ptr] = 1.0 if nxt_m.current == seat else -1.0
+                    ptr += 1
+
+            with torch.no_grad():
+                vals_raw = agent.get_value(torch.from_numpy(cand_obs).to(device)).squeeze(-1).cpu().numpy()
+            vals = np.where(cand_is_done, cand_done_vals, (vals_raw - 0.09) / 2.0 * cand_signs)
+            mat = vals.reshape(len(worlds_opp), len(root_lids))
+
+            q_exact_hist = (p_hist[:, None] * mat).sum(axis=0)
+            q_exact_unif = (q_unif[:, None] * mat).sum(axis=0)
+            a_star = int(np.argmax(q_exact_hist))
+            top1_exact_l.append(1.0 if int(np.argmax(q_exact_unif)) == a_star else 0.0)
+
+            idx_u32 = np_rng.integers(0, len(worlds_opp), size=32)
+            idx_h32 = np_rng.choice(len(worlds_opp), size=32, replace=True, p=p_hist)
+            a_u32 = int(np.argmax(mat[idx_u32].mean(axis=0)))
+            a_h32 = int(np.argmax(mat[idx_h32].mean(axis=0)))
+            top1_u32_l.append(1.0 if a_u32 == a_star else 0.0)
+            top1_h32_l.append(1.0 if a_h32 == a_star else 0.0)
+            reg_u32_l.append(float(q_exact_hist[a_star] - q_exact_hist[a_u32]))
+            reg_h32_l.append(float(q_exact_hist[a_star] - q_exact_hist[a_h32]))
+
+        out_phases[pkey] = {
+            "n_states": len(tv_l),
+            "tv_mean": statistics.mean(tv_l),
+            "exact_unif_top1_agree": statistics.mean(top1_exact_l),
+            "unif_k32_top1_agree": statistics.mean(top1_u32_l),
+            "hist_k32_top1_agree": statistics.mean(top1_h32_l),
+            "unif_k32_regret": statistics.mean(reg_u32_l),
+            "hist_k32_regret": statistics.mean(reg_h32_l),
+        }
+    return out_phases
+
+
+def run_v6_diagnostics(
+    *,
+    run_dir: Path,
+    ckpt_path: Path,
+    out_dir: Path,
+    steps: int = 20_000_000,
+    device_str: str = "cpu",
+) -> dict[str, Any]:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    f1_rep = _f1_multiseed_search_replication(run_dir, steps=steps, device_str=device_str)
+    sec_env = _second_env_inert_ratio_masking(num_seeds=10)
+    phase_prop = _phase_stratified_history_proposal_audit(ckpt_path, device_str=device_str)
+    doc = {
+        "f1_multiseed_search_replication": f1_rep,
+        "second_env_inert_ratio_masking": sec_env,
+        "phase_stratified_history_proposal_audit": phase_prop,
+    }
+    (out_dir / "v6_diagnostics.json").write_text(
+        json.dumps(doc, indent=2) + "\n", encoding="utf-8"
+    )
+    st = f1_rep["student_t_95"]
+    rm_ret = sec_env["paired_contrasts"]["ratio_mask_vs_unmasked_return"]
+    fm_ret = sec_env["paired_contrasts"]["full_mask_vs_unmasked_return"]
+    rm_sol = sec_env["paired_contrasts"]["ratio_mask_vs_unmasked_solve"]
+    lines = [
+        "# v6 Reviewer Diagnostics",
+        "",
+        "## 1. Multi-Seed F1_full 20M Search Replication (3 seeds x 360 paired deals = 2,160 games)",
+        f"- Per-seed Elos: {', '.join(f'{x:+.1f}' for x in f1_rep['seed_elos'])}",
+        f"- Mean: **{st['mean']:+.1f}** (SD {st['sd']:.1f}), df=2 t-CI: **[{st['ci_low']:+.1f}, {st['ci_high']:+.1f}]**",
+        "",
+        "## 2. Second Environment: KeyDoorParamEnv (10 seeds, 716.8k steps/seed)",
+        f"- `ratio_mask_only - unmasked_ppo` Return: **{rm_ret['mean']:+.3f}** [{rm_ret['ci_low']:+.3f}, {rm_ret['ci_high']:+.3f}] | Solve rate: **{100*rm_sol['mean']:+.1f}%** [{100*rm_sol['ci_low']:+.1f}%, {100*rm_sol['ci_high']:+.1f}%]",
+        f"- `full_inert_mask - unmasked_ppo` Return: **{fm_ret['mean']:+.3f}** [{fm_ret['ci_low']:+.3f}, {fm_ret['ci_high']:+.3f}]",
+        "",
+        "## 3. Phase-Stratified Multi-Step History Proposal Audit (K=32)",
+    ]
+    for pkey, pd in phase_prop.items():
+        lines.append(
+            f"- `{pkey}` (n={pd['n_states']}): TV={pd['tv_mean']:.3f}, "
+            f"unif_K32 top1={100*pd['unif_k32_top1_agree']:.1f}% (regret={pd['unif_k32_regret']:.4f}) vs "
+            f"hist_K32 top1={100*pd['hist_k32_top1_agree']:.1f}% (regret={pd['hist_k32_regret']:.4f})"
+        )
+    (out_dir / "v6_diagnostics.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return doc
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     if args.checks.strip().lower() == "all":
-        checks = ["learning_curves", "solver_parity", "crn_audit", "equal_compute_search", "v4_diagnostics"]
+        checks = ["learning_curves", "solver_parity", "crn_audit", "equal_compute_search", "v4_diagnostics", "v6_diagnostics"]
     else:
         checks = [x.strip() for x in args.checks.split(",") if x.strip()]
 
@@ -1571,6 +2238,22 @@ def main(argv: list[str] | None = None) -> int:
             f"[v4_diagnostics] sign_clip={100.0 * v4['sign_aligned_clip_audit']['sign_aligned_mean']:.2f}% | "
             f"tv={v4['posterior_sampler_audit']['tv_distance_mean']:.3f} | "
             f"top1_agree={100.0 * v4['posterior_sampler_audit']['top1_agreement_rate']:.1f}%"
+        )
+
+    if "v6_diagnostics" in checks:
+        ckpt = _resolve_search_ckpt(args)
+        v6 = run_v6_diagnostics(
+            run_dir=args.run_dir,
+            ckpt_path=ckpt,
+            out_dir=args.out_dir,
+            steps=args.steps,
+            device_str=args.device,
+        )
+        st = v6["f1_multiseed_search_replication"]["student_t_95"]
+        rm = v6["second_env_inert_ratio_masking"]["paired_contrasts"]["ratio_mask_vs_unmasked_return"]
+        print(
+            f"[v6_diagnostics] f1_20m_search={st['mean']:+.1f} [{st['ci_low']:+.1f}, {st['ci_high']:+.1f}] | "
+            f"keydoor_ratio_mask_ret={rm['mean']:+.3f} [{rm['ci_low']:+.3f}, {rm['ci_high']:+.3f}]"
         )
     return 0
 

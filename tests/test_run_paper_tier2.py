@@ -30,17 +30,19 @@ from tools.run_paper_tier2 import (
 
 def test_tier2_arm_registry_and_param_counts() -> None:
     assert len(E2_ARMS) == 8
-    assert len(TIER2_ARMS) == 5
+    assert len(TIER2_ARMS) == 6
     f1_params = arm_param_count(E2_ARMS["F1_full"])
     a1_params = arm_param_count(E2_ARMS["A1_no_actcond"])
     c1_params = arm_param_count(TIER2_ARMS["C1_flat_no_suitmask"])
     c2_params = arm_param_count(TIER2_ARMS["C2_ratio_mask_only"])
     c3_params = arm_param_count(TIER2_ARMS["C3_combo_only_no_res"])
     c4_params = arm_param_count(TIER2_ARMS["C4_legal_lambda1"])
+    c6_params = arm_param_count(TIER2_ARMS["C6_raw_hand_move_res"])
 
     assert c1_params == a1_params
     assert c2_params == f1_params
     assert c4_params == f1_params
+    assert c6_params == f1_params
     assert c3_params == f1_params - 23 * 64
 
 
@@ -72,6 +74,15 @@ def test_tier2_train_commands_include_new_flags(tmp_path: Path) -> None:
     )
     assert "--gae-lambda" in cmd_c4
     assert cmd_c4[cmd_c4.index("--gae-lambda") + 1] == "1.0"
+
+    cmd_c6 = build_train_command(
+        TIER2_ARMS["C6_raw_hand_move_res"],
+        seed=1,
+        total_timesteps=1000,
+        run_dir=tmp_path,
+    )
+    assert "--actcond-raw-hand-move" in cmd_c6
+    assert cmd_c6[cmd_c6.index("--actcond-raw-hand-move") + 1] == "true"
 
 
 def test_tier2_dry_run_and_ablations_backward_compat(tmp_path: Path) -> None:
