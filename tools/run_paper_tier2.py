@@ -131,6 +131,39 @@ def compute_factorial_2x2(
     }
 
 
+def compute_ctde_2x2(
+    *,
+    a4_vs_f1: list[float],
+    c4_vs_f1: list[float],
+    c5_vs_f1: list[float],
+    b2_vs_f1: list[float],
+) -> dict[str, Any]:
+    """Compute 2x2 CTDE factorial {obs, oracle} x {lambda=0.95, lambda=1.0} (belief=0)."""
+    n = min(len(a4_vs_f1), len(c4_vs_f1), len(c5_vs_f1), len(b2_vs_f1))
+    main_oracle: list[float] = []
+    main_lambda1: list[float] = []
+    interaction: list[float] = []
+    for i in range(n):
+        y_00 = a4_vs_f1[i]  # (obs, 0.95) - F1
+        y_01 = c4_vs_f1[i]  # (obs, 1.0) - F1
+        y_10 = c5_vs_f1[i]  # (oracle, 0.95) - F1
+        y_11 = b2_vs_f1[i]  # (oracle, 1.0) - F1
+        main_oracle.append(0.5 * ((y_10 - y_00) + (y_11 - y_01)))
+        main_lambda1.append(0.5 * ((y_01 - y_00) + (y_11 - y_10)))
+        interaction.append((y_11 - y_10) - (y_01 - y_00))
+    return {
+        "cells_vs_f1": {
+            "obs_095_A4": student_t_95_ci(a4_vs_f1[:n]),
+            "obs_100_C4": student_t_95_ci(c4_vs_f1[:n]),
+            "oracle_095_C5": student_t_95_ci(c5_vs_f1[:n]),
+            "oracle_100_B2": student_t_95_ci(b2_vs_f1[:n]),
+        },
+        "main_effect_oracle": student_t_95_ci(main_oracle),
+        "main_effect_lambda1": student_t_95_ci(main_lambda1),
+        "interaction_oracle_x_lambda1": student_t_95_ci(interaction),
+    }
+
+
 def _find_ckpt(
     arm_id: str,
     seed: int,
@@ -180,9 +213,9 @@ def _run_or_load_duel(
             raw = json.loads(duel_json.read_text(encoding="utf-8"))
         else:
             cmd = build_h2h_command(
-                f"{left_id}_s{seed}",
+                left_id,
                 left_ckpt,
-                f"{right_id}_s{seed}",
+                right_id,
                 right_ckpt,
                 deal_seeds=deal_seeds,
                 pairs=pairs,
@@ -200,7 +233,15 @@ def _run_or_load_duel(
             raw = json.loads(proc.stdout)
             duel_json.write_text(json.dumps(raw, indent=2) + "\n", encoding="utf-8")
         per_seed_raw.append(raw)
-        per_seed_flat.append(flatten_h2h_for_train_seed_combine(raw))
+        flat = flatten_h2h_for_train_seed_combine(raw)
+        flat["left_id"] = left_id
+        flat["right_id"] = right_id
+        per_seed_flat.append(flat)
+        print(
+            f"[Tier-2 H2H] {left_id} vs {right_id} s{seed}: "
+            f"{per_seed_flat[-1]['elo_diff']:+.1f} Elo",
+            flush=True,
+        )
 
     combined = combine_duel_seeds(per_seed_flat)
     seed_elos = [float(d["elo_diff"]) for d in per_seed_flat]
@@ -357,6 +398,41 @@ def run_tier2_eval(
             a3_vs_f1=a3_elos,
         )
 
+    ctde_factorial: dict[str, Any] | None = None
+    if "C4_legal_lambda1" in duels_vs_f1 and "C5_oracle_lambda095" in duels_vs_f1:
+        a4_elos = _load_e2_vs_f1(
+            e2_summary_path,
+            "A4_no_belief",
+            seeds=seeds,
+            steps=steps,
+            run_dir=run_dir,
+            baseline_run_dir=baseline_run_dir,
+            h2h_dir=h2h_dir,
+            deal_seeds=deal_seeds,
+            pairs=pairs,
+            eval_workers=eval_workers,
+            force=force,
+        )
+        b2_elos = _load_e2_vs_f1(
+            e2_summary_path,
+            "B2_oracle_critic",
+            seeds=seeds,
+            steps=steps,
+            run_dir=run_dir,
+            baseline_run_dir=baseline_run_dir,
+            h2h_dir=h2h_dir,
+            deal_seeds=deal_seeds,
+            pairs=pairs,
+            eval_workers=eval_workers,
+            force=force,
+        )
+        ctde_factorial = compute_ctde_2x2(
+            a4_vs_f1=a4_elos,
+            c4_vs_f1=duels_vs_f1["C4_legal_lambda1"]["per_seed_elo_diff"],
+            c5_vs_f1=duels_vs_f1["C5_oracle_lambda095"]["per_seed_elo_diff"],
+            b2_vs_f1=b2_elos,
+        )
+
     summary = {
         "arms": arm_ids,
         "seeds": seeds,
@@ -364,6 +440,7 @@ def run_tier2_eval(
         "duels_vs_f1": duels_vs_f1,
         "bridge_duels": bridge_duels,
         "factorial_2x2": factorial,
+        "ctde_2x2": ctde_factorial,
         "telemetry": telemetry,
     }
     (out_dir / "summary.json").write_text(
@@ -421,6 +498,26 @@ def format_summary_markdown(summary: dict[str, Any]) -> str:
             ("Interaction: ActCond x SuitMask", "interaction_actcond_x_suitmask"),
         ]:
             st = fac[key]
+            lines.append(
+                f"| {name} | {st['mean']:+.1f} | {st['sd']:.1f} | "
+                f"[{st['ci_low']:+.1f}, {st['ci_high']:+.1f}] |"
+            )
+    ctde = summary.get("ctde_2x2")
+    if ctde:
+        lines.extend(
+            [
+                "",
+                "## 4. 2x2 CTDE Factorial ({Obs, Oracle} x {lambda=0.95, lambda=1.0})",
+                "| Term | Mean Elo | SD | 95% Student-t CI |",
+                "| --- | ---: | ---: | --- |",
+            ]
+        )
+        for name, key in [
+            ("Main effect: Oracle critic", "main_effect_oracle"),
+            ("Main effect: GAE lambda=1.0", "main_effect_lambda1"),
+            ("Interaction: Oracle x lambda=1.0", "interaction_oracle_x_lambda1"),
+        ]:
+            st = ctde[key]
             lines.append(
                 f"| {name} | {st['mean']:+.1f} | {st['sd']:.1f} | "
                 f"[{st['ci_low']:+.1f}, {st['ci_high']:+.1f}] |"

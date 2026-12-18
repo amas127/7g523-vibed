@@ -526,3 +526,47 @@ def test_universal_policy_bank_exact_parity(use_direct: bool, slice_active: bool
                     v_i = g.view(states[i], states[i].current)
                     legal = [a for a in range(len(catalog_for(r))) if (v_i.mask >> a) & 1]
                     states[i], _ = g.step(states[i], rng.choice(legal))
+
+
+def test_length_bucketed_event_gru_exact_grad_parity() -> None:
+    torch.manual_seed(31)
+    bsz, t_mb, k_w = 80, 95, 3
+    a_buck = UniversalAgent(hidden=64, blocks=2, use_direct=True, allow_low_rank_direct=True)
+    a_ref = UniversalAgent(hidden=64, blocks=2, use_direct=True, allow_low_rank_direct=True)
+    a_ref.load_state_dict(a_buck.state_dict())
+
+    ego = torch.rand(bsz, 165)
+    oppf = torch.randn(bsz, k_w, 54)
+    oppm = torch.ones(bsz, k_w, dtype=torch.bool)
+    evr = torch.zeros(bsz, t_mb, 2, dtype=torch.int64)
+    evr[:, :, 0] = 1  # single card bit
+    evr[:, :, 1] = (1 & 0xF) | (4 << 4)  # rel_seat=1, N=4
+    evl = torch.cat([torch.randint(0, 38, (45,)), torch.randint(42, 96, (35,))])
+
+    lg1, v1, u1, th1 = a_buck.forward_with_context(ego, oppf, oppm, evr, evl)
+    zg, zl, zm, ha = a_ref._encode_event_chunk(evr, evl, k_w, ego.dtype)
+    lg2, v2, u2, th2 = a_ref._encode_opp_and_trunk(ego, oppf, oppm, zg, zl, zm, ha)
+
+    assert torch.allclose(lg1, lg2, atol=1e-5)
+    assert torch.allclose(v1, v2, atol=1e-5)
+    assert torch.allclose(u1, u2, atol=1e-5)
+    assert torch.allclose(th1, th2, atol=1e-5)
+
+    (lg1.sum() + v1.sum()).backward()
+    (lg2.sum() + v2.sum()).backward()
+    for (n1, p1), (_, p2) in zip(a_buck.named_parameters(), a_ref.named_parameters()):
+        if p1.grad is not None or p2.grad is not None:
+            assert torch.allclose(p1.grad, p2.grad, atol=1e-5), f"grad mismatch on {n1}"
+
+
+def test_get_value_skips_actor_cleanly() -> None:
+    torch.manual_seed(37)
+    agent = UniversalAgent(hidden=64, blocks=2, use_direct=True, allow_low_rank_direct=True).eval()
+    r = rules_for_table(3, 7)
+    g = Game(r)
+    s = g.new(random.Random(12))
+    enc = encode_universal_view(g.view(s, s.current))
+    ego, oppf, oppm, evr, evl = _to_tensors(enc)
+    v_fast = agent.get_value(ego, oppf, oppm, evr, evl)
+    _, v_full, _, _ = agent.forward_with_context(ego, oppf, oppm, evr, evl)
+    assert torch.allclose(v_fast, v_full, atol=1e-6)

@@ -8,6 +8,7 @@ See ``docs/intent/universal-nh-spec.md`` for full architectural details.
 """
 from __future__ import annotations
 
+import os
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -42,7 +43,230 @@ __all__ = [
     "load_any_agent",
     "load_universal_agent",
     "save_universal_agent",
+    "set_universal_compile",
+    "universal_compile_enabled",
 ]
+
+_UNIVERSAL_COMPILE_ENABLED: bool = True
+_COMPILE_DIRS_READY: bool = False
+_COMPILED_DYN_FEAT: Any = None
+_COMPILED_ACTCOND_CORE: Any = None
+_COMPILED_BANK_ACTCOND: Any = None
+
+
+def set_universal_compile(enabled: bool) -> None:
+    """Enable or disable ``torch.compile`` Triton fusion for CUDA ActCond kernels."""
+    global _UNIVERSAL_COMPILE_ENABLED
+    _UNIVERSAL_COMPILE_ENABLED = bool(enabled)
+
+
+def universal_compile_enabled() -> bool:
+    """True iff ``torch.compile`` Triton fusion is enabled for CUDA ActCond kernels."""
+    return _UNIVERSAL_COMPILE_ENABLED
+
+
+def _ensure_compile_cache_dirs() -> None:
+    global _COMPILE_DIRS_READY
+    if _COMPILE_DIRS_READY:
+        return
+    uid = os.getuid() if hasattr(os, "getuid") else 0
+    if "TRITON_CACHE_DIR" not in os.environ:
+        home = Path.home()
+        home_triton = home / ".triton"
+        writable = (
+            os.access(home_triton, os.W_OK)
+            if home_triton.exists()
+            else os.access(home, os.W_OK)
+        )
+        if not writable:
+            os.environ["TRITON_CACHE_DIR"] = f"/tmp/triton_cache_{uid}"
+    os.environ.setdefault("TORCHINDUCTOR_CACHE_DIR", f"/tmp/torchinductor_{uid}")
+    os.environ.setdefault("TRITON_DEFAULT_FP_FUSION", "1")
+    _COMPILE_DIRS_READY = True
+
+
+def _compute_universal_dyn_feat(
+    ego_dt: torch.Tensor,
+    c2r: torch.Tensor,
+    rank_pts: torch.Tensor,
+    act_need: torch.Tensor,
+    act_size: torch.Tensor,
+    act_is_pass: torch.Tensor,
+    act_family: torch.Tensor,
+    act_is_non_bomb: torch.Tensor,
+    act_is_non_big_bomb: torch.Tensor,
+    act_is_single_joker: torch.Tensor,
+) -> torch.Tensor:
+    bsz = ego_dt.shape[0]
+    m_act = act_need.shape[0]
+    dt = ego_dt.dtype
+    hand54 = ego_dt[:, :54]
+    hand_counts = hand54 @ c2r
+    hand_size = hand54.sum(dim=1, keepdim=True)
+    h_table = (ego_dt[:, 141:142] * float(H_MAX)).clamp(min=1.0)
+    draw_empty = (ego_dt[:, 80:81] <= 1e-6).to(dt)
+
+    res_counts = (hand_counts.unsqueeze(1) - act_need.unsqueeze(0)).clamp(min=0.0)
+    act_sz = act_size.view(1, m_act, 1)
+    cards_left = (hand_size.unsqueeze(1) - act_sz).clamp(min=0.0)
+
+    non_pass_mask = (~act_is_pass).to(dt).view(1, m_act, 1)
+    empties_hand = (
+        (hand_size.unsqueeze(1) > 0.5).to(dt)
+        * (cards_left <= 0.5).to(dt)
+        * non_pass_mask
+    )
+    triggers_dig = empties_hand * draw_empty.unsqueeze(1)
+    pts_left = torch.matmul(res_counts, rank_pts).unsqueeze(-1)
+
+    pairs_before = (hand_counts >= 1.5).to(dt).sum(dim=-1, keepdim=True).unsqueeze(1)
+    pairs_after = (res_counts >= 1.5).to(dt).sum(dim=-1, keepdim=True)
+    bombs3_before = (hand_counts >= 2.5).to(dt).sum(dim=-1, keepdim=True).unsqueeze(1)
+    bombs3_after = (res_counts >= 2.5).to(dt).sum(dim=-1, keepdim=True)
+    bombs4_before = (hand_counts >= 3.5).to(dt).sum(dim=-1, keepdim=True).unsqueeze(1)
+    bombs4_after = (res_counts >= 3.5).to(dt).sum(dim=-1, keepdim=True)
+
+    joker_before = ((hand_counts[:, 12:13] >= 0.5) & (hand_counts[:, 13:14] >= 0.5)).to(dt).unsqueeze(1)
+    joker_after = ((res_counts[:, :, 12:13] >= 0.5) & (res_counts[:, :, 13:14] >= 0.5)).to(dt)
+
+    breaks_pair = ((pairs_before - pairs_after) > 0.5).to(dt) * (act_family == 0).to(dt).view(1, m_act, 1)
+    breaks_bomb3 = ((bombs3_before - bombs3_after) > 0.5).to(dt) * act_is_non_bomb.to(dt).view(1, m_act, 1)
+    breaks_bomb4 = ((bombs4_before - bombs4_after) > 0.5).to(dt) * act_is_non_big_bomb.to(dt).view(1, m_act, 1)
+    breaks_joker = ((joker_before - joker_after) > 0.5).to(dt) * act_is_single_joker.to(dt).view(1, m_act, 1)
+    singletons_after = ((res_counts > 0.5) & (res_counts < 1.5)).to(dt).sum(dim=-1, keepdim=True)
+
+    h_b = h_table.unsqueeze(1)
+    half_h = (0.5 * h_b).clamp(min=1.0)
+    return torch.cat(
+        [
+            res_counts * 0.25,
+            act_sz.expand(bsz, -1, -1) / h_b,
+            cards_left / h_b,
+            cards_left / float(H_MAX),
+            empties_hand,
+            triggers_dig,
+            pts_left,
+            pairs_after / half_h,
+            pairs_after / 13.0,
+            bombs3_after / 6.0,
+            bombs4_after / 6.0,
+            joker_after,
+            breaks_pair,
+            breaks_bomb3,
+            breaks_bomb4,
+            breaks_joker,
+            singletons_after / h_b,
+            singletons_after / 15.0,
+        ],
+        dim=-1,
+    )
+
+
+def _actcond_core(
+    hidden: torch.Tensor,
+    ego: torch.Tensor,
+    c2r: torch.Tensor,
+    rank_pts: torch.Tensor,
+    act_need: torch.Tensor,
+    act_size: torch.Tensor,
+    act_static: torch.Tensor,
+    act_family: torch.Tensor,
+    act_is_pass: torch.Tensor,
+    act_is_non_bomb: torch.Tensor,
+    act_is_non_big_bomb: torch.Tensor,
+    act_is_single_joker: torch.Tensor,
+    static_w: torch.Tensor,
+    static_b: torch.Tensor,
+    dyn_w: torch.Tensor,
+    ao_w: torch.Tensor,
+    ao_b: torch.Tensor,
+    film_w: torch.Tensor,
+    film_b: torch.Tensor,
+    score_w: torch.Tensor,
+    score_b: torch.Tensor,
+) -> torch.Tensor:
+    with torch.set_grad_enabled(ego.requires_grad):
+        dyn_feat = _compute_universal_dyn_feat(
+            ego,
+            c2r.to(ego.dtype),
+            rank_pts.to(ego.dtype),
+            act_need.to(ego.dtype),
+            act_size.to(ego.dtype),
+            act_is_pass,
+            act_family,
+            act_is_non_bomb,
+            act_is_non_big_bomb,
+            act_is_single_joker,
+        )
+    st = F.linear(act_static, static_w, static_b).unsqueeze(0)
+    dy = F.linear(dyn_feat.to(dyn_w.dtype), dyn_w)
+    h_act = F.silu(st + dy)
+    act_emb = F.linear(h_act, ao_w, ao_b)
+    gate, bias = F.linear(hidden, film_w, film_b).chunk(2, dim=-1)
+    fused = F.silu(act_emb * (1.0 + gate.unsqueeze(1)) + bias.unsqueeze(1))
+    return F.linear(fused, score_w, score_b).squeeze(-1)
+
+
+def _bank_actcond_core(
+    df_g: torch.Tensor,
+    st_emb_sub: torch.Tensor,
+    dyn_w: torch.Tensor,
+    ao_w: torch.Tensor,
+    ao_b: torch.Tensor,
+    th: torch.Tensor,
+    flm_w: torch.Tensor,
+    flm_b: torch.Tensor,
+    sc_w: torch.Tensor,
+    sc_b: torch.Tensor,
+) -> torch.Tensor:
+    pa, bp, m_act, _ = st_emb_sub.shape[0], th.shape[1], st_emb_sub.shape[2], 0
+    act_dim = st_emb_sub.shape[3]
+    h_act = F.silu(st_emb_sub + torch.bmm(df_g, dyn_w).view(pa, bp, m_act, act_dim))
+    a_emb = torch.baddbmm(ao_b, h_act.view(pa, bp * m_act, act_dim), ao_w).view(
+        pa, bp, m_act, act_dim
+    )
+    gate, bias = torch.baddbmm(flm_b, th, flm_w).chunk(2, dim=-1)
+    fused = F.silu(a_emb * (1.0 + gate.unsqueeze(2)) + bias.unsqueeze(2))
+    return torch.baddbmm(sc_b, fused.view(pa, bp * m_act, act_dim), sc_w).view(pa, bp, m_act)
+
+
+def _run_dyn_feat(ego_dt: torch.Tensor, *args: torch.Tensor) -> torch.Tensor:
+    global _COMPILED_DYN_FEAT, _UNIVERSAL_COMPILE_ENABLED
+    if _UNIVERSAL_COMPILE_ENABLED and ego_dt.is_cuda:
+        try:
+            if _COMPILED_DYN_FEAT is None:
+                _ensure_compile_cache_dirs()
+                _COMPILED_DYN_FEAT = torch.compile(_compute_universal_dyn_feat, dynamic=True)
+            return _COMPILED_DYN_FEAT(ego_dt, *args)
+        except Exception:
+            _UNIVERSAL_COMPILE_ENABLED = False
+    return _compute_universal_dyn_feat(ego_dt, *args)
+
+
+def _run_actcond_core(hidden: torch.Tensor, *args: torch.Tensor) -> torch.Tensor:
+    global _COMPILED_ACTCOND_CORE, _UNIVERSAL_COMPILE_ENABLED
+    if _UNIVERSAL_COMPILE_ENABLED and hidden.is_cuda:
+        try:
+            if _COMPILED_ACTCOND_CORE is None:
+                _ensure_compile_cache_dirs()
+                _COMPILED_ACTCOND_CORE = torch.compile(_actcond_core, dynamic=True)
+            return _COMPILED_ACTCOND_CORE(hidden, *args)
+        except Exception:
+            _UNIVERSAL_COMPILE_ENABLED = False
+    return _actcond_core(hidden, *args)
+
+
+def _run_bank_actcond_core(df_g: torch.Tensor, *args: torch.Tensor) -> torch.Tensor:
+    global _COMPILED_BANK_ACTCOND, _UNIVERSAL_COMPILE_ENABLED
+    if _UNIVERSAL_COMPILE_ENABLED and df_g.is_cuda:
+        try:
+            if _COMPILED_BANK_ACTCOND is None:
+                _ensure_compile_cache_dirs()
+                _COMPILED_BANK_ACTCOND = torch.compile(_bank_actcond_core, dynamic=True)
+            return _COMPILED_BANK_ACTCOND(df_g, *args)
+        except Exception:
+            _UNIVERSAL_COMPILE_ENABLED = False
+    return _bank_actcond_core(df_g, *args)
 
 
 def _layer_init(layer: nn.Linear, std: float = 2.0**0.5, bias_const: float = 0.0) -> nn.Linear:
@@ -265,12 +489,6 @@ class UniversalActionConditionedHead(nn.Module):
         ego: torch.Tensor,
         active_tpl_idx: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        hand54 = ego[:, :54]
-        hand_counts = hand54 @ self.card_to_rank  # (B, 15)
-        hand_size = hand54.sum(dim=1, keepdim=True)  # (B, 1)
-        h_table = (ego[:, 141:142] * float(H_MAX)).clamp(min=1.0)  # (B, 1)
-        draw_empty = (ego[:, 80:81] <= 1e-6).to(ego.dtype)  # (B, 1)
-
         slice_active = active_tpl_idx is not None and active_tpl_idx.numel() < self.n_tpl
         if slice_active:
             assert active_tpl_idx is not None
@@ -282,7 +500,6 @@ class UniversalActionConditionedHead(nn.Module):
             act_is_non_bomb = self.act_is_non_bomb[active_tpl_idx]
             act_is_non_big_bomb = self.act_is_non_big_bomb[active_tpl_idx]
             act_is_single_joker = self.act_is_single_joker[active_tpl_idx]
-            m_act = int(active_tpl_idx.numel())
         else:
             act_need = self.act_need
             act_size = self.act_size
@@ -292,87 +509,30 @@ class UniversalActionConditionedHead(nn.Module):
             act_is_non_bomb = self.act_is_non_bomb
             act_is_non_big_bomb = self.act_is_non_big_bomb
             act_is_single_joker = self.act_is_single_joker
-            m_act = self.n_tpl
 
-        res_counts = (hand_counts.unsqueeze(1) - act_need.unsqueeze(0)).clamp(min=0.0)
-        act_sz = act_size.view(1, m_act, 1)
-        cards_left = (hand_size.unsqueeze(1) - act_sz).clamp(min=0.0)
-
-        non_pass_mask = (~act_is_pass).to(ego.dtype).view(1, m_act, 1)
-        empties_hand = (
-            (hand_size.unsqueeze(1) > 0.5).to(ego.dtype)
-            * (cards_left <= 0.5).to(ego.dtype)
-            * non_pass_mask
+        sub_logits = _run_actcond_core(
+            hidden,
+            ego,
+            self.card_to_rank,
+            self.rank_pts,
+            act_need,
+            act_size,
+            act_static,
+            act_family,
+            act_is_pass,
+            act_is_non_bomb,
+            act_is_non_big_bomb,
+            act_is_single_joker,
+            self.static_proj.weight,
+            self.static_proj.bias,
+            self.dyn_proj.weight,
+            self.act_out.weight,
+            self.act_out.bias,
+            self.state_film.weight,
+            self.state_film.bias,
+            self.score_out.weight,
+            self.score_out.bias,
         )
-        triggers_dig = empties_hand * draw_empty.unsqueeze(1)
-        pts_left = torch.matmul(res_counts, self.rank_pts).unsqueeze(-1)
-
-        pairs_before = (hand_counts >= 1.5).to(ego.dtype).sum(dim=-1, keepdim=True).unsqueeze(1)
-        pairs_after = (res_counts >= 1.5).to(ego.dtype).sum(dim=-1, keepdim=True)
-        # In a 54x1 deck, jokers (12, 13) have count <= 1 < 2.5, so summing all 15 ranks is exact.
-        bombs3_before = (hand_counts >= 2.5).to(ego.dtype).sum(dim=-1, keepdim=True).unsqueeze(1)
-        bombs3_after = (res_counts >= 2.5).to(ego.dtype).sum(dim=-1, keepdim=True)
-        bombs4_before = (hand_counts >= 3.5).to(ego.dtype).sum(dim=-1, keepdim=True).unsqueeze(1)
-        bombs4_after = (res_counts >= 3.5).to(ego.dtype).sum(dim=-1, keepdim=True)
-
-        joker_before = (
-            (hand_counts[:, 12:13] >= 0.5) & (hand_counts[:, 13:14] >= 0.5)
-        ).to(ego.dtype).unsqueeze(1)
-        joker_after = (
-            (res_counts[:, :, 12:13] >= 0.5) & (res_counts[:, :, 13:14] >= 0.5)
-        ).to(ego.dtype)
-
-        is_single_fam = (act_family == 0).to(ego.dtype).view(1, m_act, 1)
-        breaks_pair = ((pairs_before - pairs_after) > 0.5).to(ego.dtype) * is_single_fam
-        breaks_bomb3 = (
-            ((bombs3_before - bombs3_after) > 0.5).to(ego.dtype)
-            * act_is_non_bomb.to(ego.dtype).view(1, m_act, 1)
-        )
-        breaks_bomb4 = (
-            ((bombs4_before - bombs4_after) > 0.5).to(ego.dtype)
-            * act_is_non_big_bomb.to(ego.dtype).view(1, m_act, 1)
-        )
-        breaks_joker = (
-            ((joker_before - joker_after) > 0.5).to(ego.dtype)
-            * act_is_single_joker.to(ego.dtype).view(1, m_act, 1)
-        )
-        singletons_after = ((res_counts > 0.5) & (res_counts < 1.5)).to(ego.dtype).sum(
-            dim=-1, keepdim=True
-        )
-
-        h_b = h_table.unsqueeze(1)
-        half_h = (0.5 * h_b).clamp(min=1.0)
-        dyn_feat = torch.cat(
-            [
-                res_counts * 0.25,
-                act_sz.expand(ego.shape[0], -1, -1) / h_b,
-                cards_left / h_b,
-                cards_left / float(H_MAX),
-                empties_hand,
-                triggers_dig,
-                pts_left,
-                pairs_after / half_h,
-                pairs_after / 13.0,
-                bombs3_after / 6.0,
-                bombs4_after / 6.0,
-                joker_after,
-                breaks_pair,
-                breaks_bomb3,
-                breaks_bomb4,
-                breaks_joker,
-                singletons_after / h_b,
-                singletons_after / 15.0,
-            ],
-            dim=-1,
-        )  # (B, M_act, 32)
-
-        h_act = F.silu(
-            self.static_proj(act_static).unsqueeze(0) + self.dyn_proj(dyn_feat)
-        )
-        act_emb = self.act_out(h_act)
-        gate, bias = self.state_film(hidden).chunk(2, dim=-1)
-        fused = F.silu(act_emb * (1.0 + gate.unsqueeze(1)) + bias.unsqueeze(1))
-        sub_logits = self.score_out(fused).squeeze(-1)
         if self.direct_head is not None:
             if slice_active:
                 assert active_tpl_idx is not None
@@ -607,6 +767,7 @@ class UniversalAgent(nn.Module):
         has_acted: torch.Tensor,
         *,
         active_tpl_idx: torch.Tensor | None = None,
+        compute_actor: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         bsz = ego.shape[0]
         dtype = ego.dtype
@@ -661,26 +822,22 @@ class UniversalAgent(nn.Module):
         trunk_h = self.trunk_norm(h)
 
         value = self.critic(trunk_h).float()
-        logits = self.actor(trunk_h, ego, active_tpl_idx=active_tpl_idx)
+        logits = (
+            self.actor(trunk_h, ego, active_tpl_idx=active_tpl_idx)
+            if compute_actor
+            else trunk_h.new_empty((bsz, 0))
+        )
         return logits, value, u_tilde.float(), trunk_h.float()
 
-    def forward_with_context(
+    def _encode_event_chunk(
         self,
-        ego: torch.Tensor,
-        opp_feats: torch.Tensor,
-        opp_mask: torch.Tensor,
         event_records: torch.Tensor,
         event_lengths: torch.Tensor,
-        *,
-        active_tpl_idx: torch.Tensor | None = None,
+        k_w: int,
+        dtype: torch.dtype,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Run zero-sync universal encoder + trunk, returning ``(logits, value, u_tilde, trunk_h)``."""
-        bsz = ego.shape[0]
-        dtype = ego.dtype
-        device = ego.device
-        k_w = opp_feats.shape[1]
-
-        # 1. Causal public event sequence -> z_global & h_seq (zero-sync)
+        bsz = event_records.shape[0]
+        device = event_records.device
         ev_raw, valid_mask, rel_seat = self._expand_events(event_records, event_lengths, dtype)
         ev_emb = self.event_mlp(ev_raw) * valid_mask.unsqueeze(-1).to(dtype)
         t_mb = ev_emb.shape[1]
@@ -702,18 +859,17 @@ class UniversalAgent(nn.Module):
             .squeeze(1)
         )
 
-        # 2. Per-opponent event scatter pool (k = 1..k_w)
         t_idx = torch.arange(1, t_mb + 1, device=device).view(1, 1, t_mb)
         k_vals = torch.arange(1, k_w + 1, device=device).view(1, k_w, 1)
-        m_bk = valid_mask.unsqueeze(1) & (rel_seat.unsqueeze(1) == k_vals)  # (B, k_w, T_mb)
-        counts_bk = m_bk.sum(dim=-1, keepdim=True)  # (B, k_w, 1)
+        m_bk = valid_mask.unsqueeze(1) & (rel_seat.unsqueeze(1) == k_vals)
+        counts_bk = m_bk.sum(dim=-1, keepdim=True)
         has_acted = counts_bk > 0
 
         m_f = m_bk.to(h_seq.dtype)
-        z_sum = torch.bmm(m_f, h_seq)  # (B, k_w, event_dim)
+        z_sum = torch.bmm(m_f, h_seq)
         z_mean = z_sum / counts_bk.clamp(min=1).to(h_seq.dtype)
 
-        last_pos = (m_bk.to(torch.int64) * t_idx).argmax(dim=-1)  # (B, k_w)
+        last_pos = (m_bk.to(torch.int64) * t_idx).argmax(dim=-1)
         z_last = h_seq.gather(
             1, last_pos.unsqueeze(-1).expand(bsz, k_w, self.event_dim)
         )
@@ -723,10 +879,61 @@ class UniversalAgent(nn.Module):
         )
         z_mean = torch.where(has_acted, z_mean, no_ev)
         z_last = torch.where(has_acted, z_last, no_ev)
+        return z_global, z_last, z_mean, has_acted.to(z_global.dtype)
+
+    def forward_with_context(
+        self,
+        ego: torch.Tensor,
+        opp_feats: torch.Tensor,
+        opp_mask: torch.Tensor,
+        event_records: torch.Tensor,
+        event_lengths: torch.Tensor,
+        *,
+        active_tpl_idx: torch.Tensor | None = None,
+        compute_actor: bool = True,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Run zero-sync universal encoder + trunk, returning ``(logits, value, u_tilde, trunk_h)``."""
+        bsz = ego.shape[0]
+        dtype = ego.dtype
+        k_w = opp_feats.shape[1]
+        t_mb = event_records.shape[1]
+        t_split = 40
+
+        if bsz >= 64 and t_mb > 48:
+            idx_short = torch.nonzero(event_lengths <= t_split, as_tuple=False).squeeze(-1)
+            idx_long = torch.nonzero(event_lengths > t_split, as_tuple=False).squeeze(-1)
+            if idx_short.numel() > 0 and idx_long.numel() > 0:
+                zg_s, zl_s, zm_s, ha_s = self._encode_event_chunk(
+                    event_records[idx_short, :t_split], event_lengths[idx_short], k_w, dtype
+                )
+                zg_l, zl_l, zm_l, ha_l = self._encode_event_chunk(
+                    event_records[idx_long], event_lengths[idx_long], k_w, dtype
+                )
+                z_global = zg_s.new_empty((bsz, self.event_dim))
+                z_last = zl_s.new_empty((bsz, k_w, self.event_dim))
+                z_mean = zm_s.new_empty((bsz, k_w, self.event_dim))
+                has_acted_f = ha_s.new_empty((bsz, k_w, 1))
+                z_global[idx_short] = zg_s
+                z_global[idx_long] = zg_l.to(z_global.dtype)
+                z_last[idx_short] = zl_s
+                z_last[idx_long] = zl_l.to(z_last.dtype)
+                z_mean[idx_short] = zm_s
+                z_mean[idx_long] = zm_l.to(z_mean.dtype)
+                has_acted_f[idx_short] = ha_s
+                has_acted_f[idx_long] = ha_l.to(has_acted_f.dtype)
+            else:
+                z_global, z_last, z_mean, has_acted_f = self._encode_event_chunk(
+                    event_records, event_lengths, k_w, dtype
+                )
+        else:
+            z_global, z_last, z_mean, has_acted_f = self._encode_event_chunk(
+                event_records, event_lengths, k_w, dtype
+            )
 
         return self._encode_opp_and_trunk(
-            ego, opp_feats, opp_mask, z_global, z_last, z_mean, has_acted.to(dtype),
+            ego, opp_feats, opp_mask, z_global, z_last, z_mean, has_acted_f,
             active_tpl_idx=active_tpl_idx,
+            compute_actor=compute_actor,
         )
 
     def forward_cached(
@@ -839,7 +1046,7 @@ class UniversalAgent(nn.Module):
         event_lengths: torch.Tensor,
     ) -> torch.Tensor:
         _, value, _, _ = self.forward_with_context(
-            ego, opp_feats, opp_mask, event_records, event_lengths
+            ego, opp_feats, opp_mask, event_records, event_lengths, compute_actor=False
         )
         return value
 
@@ -1202,72 +1409,32 @@ class UniversalPolicyBank:
             st_emb_sub = self.st_emb[act_p_t]
             m_act = NUM_UNIV_TEMPLATES
 
-        hand_counts = hand54 @ c2r
-        hand_size = hand54.sum(dim=1, keepdim=True)
-        h_table = (ego_dt[:, 141:142] * float(H_MAX)).clamp(min=1.0)
-        draw_empty = (ego_dt[:, 80:81] <= 1e-6).to(dt)
-        res_counts = (hand_counts.unsqueeze(1) - act_need.unsqueeze(0)).clamp(min=0.0)
-        act_sz = act_size.view(1, m_act, 1)
-        cards_left = (hand_size.unsqueeze(1) - act_sz).clamp(min=0.0)
-        non_pass_mask = (~act_is_pass).to(dt).view(1, m_act, 1)
-        empties_hand = (
-            (hand_size.unsqueeze(1) > 0.5).to(dt)
-            * (cards_left <= 0.5).to(dt)
-            * non_pass_mask
-        )
-        triggers_dig = empties_hand * draw_empty.unsqueeze(1)
-        pts_left = torch.matmul(res_counts, ac.rank_pts.to(dt)).unsqueeze(-1)
-
-        pairs_before = (hand_counts >= 1.5).to(dt).sum(dim=-1, keepdim=True).unsqueeze(1)
-        pairs_after = (res_counts >= 1.5).to(dt).sum(dim=-1, keepdim=True)
-        bombs3_before = (hand_counts >= 2.5).to(dt).sum(dim=-1, keepdim=True).unsqueeze(1)
-        bombs3_after = (res_counts >= 2.5).to(dt).sum(dim=-1, keepdim=True)
-        bombs4_before = (hand_counts >= 3.5).to(dt).sum(dim=-1, keepdim=True).unsqueeze(1)
-        bombs4_after = (res_counts >= 3.5).to(dt).sum(dim=-1, keepdim=True)
-        joker_before = ((hand_counts[:, 12:13] >= 0.5) & (hand_counts[:, 13:14] >= 0.5)).to(dt).unsqueeze(1)
-        joker_after = ((res_counts[:, :, 12:13] >= 0.5) & (res_counts[:, :, 13:14] >= 0.5)).to(dt)
-        breaks_pair = ((pairs_before - pairs_after) > 0.5).to(dt) * (act_family == 0).to(dt).view(1, m_act, 1)
-        breaks_bomb3 = ((bombs3_before - bombs3_after) > 0.5).to(dt) * act_is_non_bomb.to(dt).view(1, m_act, 1)
-        breaks_bomb4 = ((bombs4_before - bombs4_after) > 0.5).to(dt) * act_is_non_big_bomb.to(dt).view(1, m_act, 1)
-        breaks_joker = ((joker_before - joker_after) > 0.5).to(dt) * act_is_single_joker.to(dt).view(1, m_act, 1)
-        singletons_after = ((res_counts > 0.5) & (res_counts < 1.5)).to(dt).sum(dim=-1, keepdim=True)
-
-        h_b = h_table.unsqueeze(1)
-        half_h = (0.5 * h_b).clamp(min=1.0)
-        dyn_feat = torch.cat(
-            [
-                res_counts * 0.25,
-                act_sz.expand(bsz, -1, -1) / h_b,
-                cards_left / h_b,
-                cards_left / float(H_MAX),
-                empties_hand,
-                triggers_dig,
-                pts_left,
-                pairs_after / half_h,
-                pairs_after / 13.0,
-                bombs3_after / 6.0,
-                bombs4_after / 6.0,
-                joker_after,
-                breaks_pair,
-                breaks_bomb3,
-                breaks_bomb4,
-                breaks_joker,
-                singletons_after / h_b,
-                singletons_after / 15.0,
-            ],
-            dim=-1,
+        dyn_feat = _run_dyn_feat(
+            ego_dt,
+            c2r,
+            ac.rank_pts.to(dt),
+            act_need,
+            act_size,
+            act_is_pass,
+            act_family,
+            act_is_non_bomb,
+            act_is_non_big_bomb,
+            act_is_single_joker,
         )
 
         df_g = dyn_feat[pad_t].view(pa, bp * m_act, 32)
-        h_act = F.silu(st_emb_sub + torch.bmm(df_g, self.dyn_w[act_p_t]).view(pa, bp, m_act, act_dim))
-        a_emb = torch.baddbmm(
-            self.ao_b[act_p_t], h_act.view(pa, bp * m_act, act_dim), self.ao_w[act_p_t]
-        ).view(pa, bp, m_act, act_dim)
-        gate, bias = torch.baddbmm(self.flm_b[act_p_t], th, self.flm_w[act_p_t]).chunk(2, dim=-1)
-        fused = F.silu(a_emb * (1.0 + gate.unsqueeze(2)) + bias.unsqueeze(2))
-        sub_g = torch.baddbmm(
-            self.sc_b[act_p_t], fused.view(pa, bp * m_act, act_dim), self.sc_w[act_p_t]
-        ).view(pa, bp, m_act)
+        sub_g = _run_bank_actcond_core(
+            df_g,
+            st_emb_sub,
+            self.dyn_w[act_p_t],
+            self.ao_w[act_p_t],
+            self.ao_b[act_p_t],
+            th,
+            self.flm_w[act_p_t],
+            self.flm_b[act_p_t],
+            self.sc_w[act_p_t],
+            self.sc_b[act_p_t],
+        )
         if self.dir_w is not None and self.dir_b is not None:
             if slice_active:
                 assert active_tpl_idx is not None
@@ -1397,6 +1564,7 @@ def load_universal_agent(
     if isinstance(args, dict):
         agent.reward_shaping = args.get("reward_shaping")
         agent.win_jump = args.get("win_jump")
+        agent.arcsin_mix = args.get("arcsin_mix")
     agent.to(device).eval()
     return agent, extra
 

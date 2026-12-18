@@ -30,6 +30,7 @@ def test_make_paper_figures_generates_and_passes_check(tmp_path: Path) -> None:
         "tab_e3c_endgame.tex",
         "tab_e4_3p.tex",
         "tab_review_checks.tex",
+        "tab_tier2_controls.tex",
         "fig_e5_placement.tex",
         "tab_e5_placement.tex",
     }

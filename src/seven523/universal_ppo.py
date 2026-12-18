@@ -18,7 +18,7 @@ __all__ = [
 
 @dataclass(frozen=True, slots=True)
 class UniversalPPOConfig:
-    num_minibatches: int = 8
+    num_minibatches: int = 16
     update_epochs: int = 4
     norm_adv: bool = True
     clip_coef: float = 0.1
@@ -28,7 +28,7 @@ class UniversalPPOConfig:
     max_grad_norm: float = 0.5
     target_kl: float | None = None
     mask_inert_suit: bool = True
-    belief_aux_coef: float = 0.1
+    belief_aux_coef: float = 0.15
     amp: bool = True
 
 

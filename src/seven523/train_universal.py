@@ -35,6 +35,7 @@ from .universal_net import (
     UniversalBeliefAuxHead,
     UniversalEventCache,
     save_universal_agent,
+    set_universal_compile,
 )
 from .universal_ppo import UniversalPPOConfig, UniversalRolloutBatch, universal_ppo_update
 
@@ -54,14 +55,19 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--exp-name", type=str, default="univ_nh")
     p.add_argument("--run-dir", type=Path, default=Path("runs"))
-    p.add_argument("--nh-tables", type=str, default="all", help="'all' or e.g. '3x7' / '2x7,3x7,4x9'")
+    p.add_argument(
+        "--nh-tables",
+        type=str,
+        default="core",
+        help="'core' (N=2..4,H=5..9), 'all', or e.g. '3x7' / '2..4x5..9'",
+    )
     p.add_argument("--seed", type=int, default=1)
     p.add_argument("--total-timesteps", type=int, default=1_000_000)
     p.add_argument("--num-envs", type=int, default=512)
     p.add_argument("--num-steps", type=int, default=64)
-    p.add_argument("--num-minibatches", type=int, default=8)
+    p.add_argument("--num-minibatches", type=int, default=16)
     p.add_argument("--update-epochs", type=int, default=4)
-    p.add_argument("--learning-rate", type=float, default=3e-4)
+    p.add_argument("--learning-rate", type=float, default=8e-4)
     p.add_argument("--lr-schedule", type=str, default="cosine", choices=("constant", "cosine"))
     p.add_argument("--lr-floor", type=float, default=2e-5)
     p.add_argument("--gamma", type=float, default=0.99)
@@ -76,15 +82,22 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--use-direct", type=_str2bool, default=True)
     p.add_argument("--allow-low-rank-direct", type=_str2bool, default=False)
     p.add_argument("--mask-inert-suit", type=_str2bool, default=True)
-    p.add_argument("--belief-aux-coef", type=float, default=0.1)
+    p.add_argument("--belief-aux-coef", type=float, default=0.15)
     p.add_argument("--win-jump", type=float, default=1.0)
+    p.add_argument(
+        "--reward-shaping",
+        type=str,
+        default="arcsin_nzs",
+        choices=("terminal_win_nzs", "arcsin_nzs"),
+    )
+    p.add_argument("--arcsin-mix", type=float, default=0.5)
     p.add_argument("--opponent", type=str, default="league", choices=("random", "league"))
     p.add_argument("--league-slots", type=int, default=6)
-    p.add_argument("--league-snapshot-every", type=int, default=15)
+    p.add_argument("--league-snapshot-every", type=int, default=20)
     p.add_argument(
         "--league-cohort-size",
         type=int,
-        default=2,
+        default=3,
         help="Active historical snapshots per rollout update (0 = all league-slots)",
     )
     p.add_argument(
@@ -99,6 +112,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--log-interval", type=int, default=10)
     p.add_argument("--cuda", type=_str2bool, default=True)
     p.add_argument("--amp", type=_str2bool, default=True)
+    p.add_argument(
+        "--compile",
+        type=_str2bool,
+        default=True,
+        help="Enable torch.compile Triton fusion for ActCond kernels on CUDA",
+    )
     return p.parse_args(argv)
 
 
@@ -111,7 +130,7 @@ def _build_opponent_slots(
     pfsp: UniversalPfspTracker | None = None,
     latest_frac: float = 0.5,
     random_frac: float = 0.05,
-    cohort_size: int = 2,
+    cohort_size: int = 3,
 ) -> list[list[Policy]]:
     if opponent == "random" or latest_pol is None:
         return [
@@ -128,7 +147,7 @@ def _build_opponent_slots(
 
     hist_ids = [hid for hid, _ in hist_entries]
     if hist_entries and pfsp is not None:
-        raw_w = pfsp.weights(hist_ids)
+        raw_w = pfsp.weights_smoothed(hist_ids)
         tot_w = sum(raw_w)
         full_probs = np.array([w / tot_w for w in raw_w], dtype=np.float64)
     elif hist_entries:
@@ -184,11 +203,13 @@ def train_universal(args: argparse.Namespace) -> Path:
     snap_dir = run_folder / "snapshots"
     snap_dir.mkdir(parents=True, exist_ok=True)
 
+    eff_arcsin_mix = float(args.arcsin_mix) if args.reward_shaping == "arcsin_nzs" else 0.0
     args_doc = {
         k: str(v) if isinstance(v, Path) else v
         for k, v in vars(args).items()
     }
-    args_doc["reward_shaping"] = "terminal_win_nzs"
+    args_doc["reward_shaping"] = args.reward_shaping
+    args_doc["arcsin_mix"] = eff_arcsin_mix
     args_doc["tables"] = [list(t) for t in tables]
     (run_folder / "args.json").write_text(json.dumps(args_doc, indent=2) + "\n", encoding="utf-8")
 
@@ -196,6 +217,7 @@ def train_universal(args: argparse.Namespace) -> Path:
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
     device = torch.device("cuda" if args.cuda and torch.cuda.is_available() else "cpu")
+    set_universal_compile(bool(args.compile and device.type == "cuda"))
     if device.type == "cuda":
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
@@ -206,8 +228,9 @@ def train_universal(args: argparse.Namespace) -> Path:
         use_direct=args.use_direct,
         allow_low_rank_direct=args.allow_low_rank_direct,
     ).to(device)
-    agent.reward_shaping = "terminal_win_nzs"
+    agent.reward_shaping = args.reward_shaping
     agent.win_jump = float(args.win_jump)
+    agent.arcsin_mix = eff_arcsin_mix
 
     belief_head: UniversalBeliefAuxHead | None = (
         UniversalBeliefAuxHead(opp_dim=agent.opp_dim, trunk_dim=agent.hidden).to(device)
@@ -223,6 +246,8 @@ def train_universal(args: argparse.Namespace) -> Path:
     pfsp = UniversalPfspTracker()
     latest_pol: NeuralPolicy | None = None
     hist_entries: list[tuple[str, NeuralPolicy]] = []
+    league_reservoir: list[tuple[str, dict[str, torch.Tensor]]] = []
+    league_rng = random.Random(args.seed + 99991)
     if args.opponent == "league":
         latest_agent = copy.deepcopy(agent).eval()
         latest_pol = NeuralPolicy(latest_agent, DEFAULT_RULES, device=device, sample=True, seed=args.seed)
@@ -243,6 +268,7 @@ def train_universal(args: argparse.Namespace) -> Path:
         tables=tables,
         seed=args.seed,
         win_jump=args.win_jump,
+        arcsin_mix=eff_arcsin_mix,
         opponent_slots=opp_slots,
         pfsp=pfsp,
     )
@@ -250,7 +276,7 @@ def train_universal(args: argparse.Namespace) -> Path:
         vec.set_latest_policy(latest_pol)
 
     batch_size = args.num_envs * args.num_steps
-    num_updates = max(1, args.total_timesteps // batch_size)
+    num_updates = max(1, math.ceil(args.total_timesteps / batch_size))
     ppo_cfg = UniversalPPOConfig(
         num_minibatches=args.num_minibatches,
         update_epochs=args.update_epochs,
@@ -348,14 +374,89 @@ def train_universal(args: argparse.Namespace) -> Path:
             if args.opponent == "league" and latest_pol is not None:
                 latest_pol.agent.load_state_dict(agent.state_dict())
                 added_snap = False
-                if args.league_snapshot_every > 0 and update % args.league_snapshot_every == 0:
-                    snap_ag = copy.deepcopy(agent).eval()
-                    snap_pol = NeuralPolicy(
-                        snap_ag, DEFAULT_RULES, device=device, sample=True, seed=args.seed + update
-                    )
-                    hist_entries.append((f"snap_{update}", snap_pol))
-                    if len(hist_entries) > args.league_slots:
-                        hist_entries.pop(0)
+                if (
+                    args.league_slots > 0
+                    and args.league_snapshot_every > 0
+                    and update % args.league_snapshot_every == 0
+                ):
+                    snap_id = f"snap_{update}"
+                    cpu_sd = {
+                        k: v.detach().cpu().clone() for k, v in agent.state_dict().items()
+                    }
+                    league_reservoir.append((snap_id, cpu_sd))
+                    if len(hist_entries) < args.league_slots:
+                        snap_ag = copy.deepcopy(agent).eval()
+                        snap_pol = NeuralPolicy(
+                            snap_ag,
+                            DEFAULT_RULES,
+                            device=device,
+                            sample=True,
+                            seed=args.seed + update,
+                        )
+                        pfsp.reset_member(snap_id)
+                        hist_entries.append((snap_id, snap_pol))
+                    else:
+                        n_slots = len(hist_entries)
+                        # Slot-0 historical milestone guard: keep a permanent old/mid anchor
+                        if n_slots >= 2 and len(league_reservoir) >= 4:
+                            id0, pol0 = hist_entries[0]
+                            if (
+                                pfsp.total_games(id0) >= 80.0
+                                and pfsp.smoothed_win_rate(id0) > 0.72
+                            ) or (len(league_reservoir) % 3 == 0):
+                                active_frontier = {hid for hid, _ in hist_entries[1:]}
+                                older_pool = league_reservoir[: max(1, len(league_reservoir) // 2)]
+                                cand_older = [
+                                    item for item in older_pool if item[0] not in active_frontier
+                                ] or older_pool
+                                m_id, m_sd = league_rng.choice(cand_older)
+                                if m_id != id0:
+                                    pol0.agent.load_state_dict(m_sd)
+                                    pfsp.reset_member(m_id)
+                                    hist_entries[0] = (m_id, pol0)
+
+                        # Frontier easiest-slot eviction (never evict toughest low-wr slots)
+                        frontier = list(range(1, n_slots)) if n_slots >= 2 else [0]
+                        evict_idx = -1
+                        best_wr = 0.70
+                        for idx_s in frontier:
+                            hid = hist_entries[idx_s][0]
+                            if pfsp.total_games(hid) >= 80.0:
+                                wr = pfsp.smoothed_win_rate(hid)
+                                if wr > best_wr:
+                                    best_wr = wr
+                                    evict_idx = idx_s
+                        if evict_idx < 0:
+                            ready = [
+                                (pfsp.smoothed_win_rate(hist_entries[idx_s][0]), idx_s)
+                                for idx_s in frontier
+                                if pfsp.total_games(hist_entries[idx_s][0]) >= 80.0
+                            ]
+                            if ready:
+                                evict_idx = max(ready)[1]
+                            else:
+                                evict_idx = league_rng.choice(frontier)
+
+                        if league_rng.random() < 0.75:
+                            pick_id, pick_sd = snap_id, cpu_sd
+                        else:
+                            lo = int(len(league_reservoir) * 0.65)
+                            active_ids = {hid for hid, _ in hist_entries}
+                            recent_pool = [
+                                item
+                                for item in league_reservoir[lo:]
+                                if item[0] not in active_ids
+                            ]
+                            pick_id, pick_sd = (
+                                league_rng.choice(recent_pool)
+                                if recent_pool
+                                else (snap_id, cpu_sd)
+                            )
+                        hist_entries[evict_idx][1].agent.load_state_dict(pick_sd)
+                        pfsp.reset_member(pick_id)
+                        hist_entries[evict_idx] = (pick_id, hist_entries[evict_idx][1])
+
+                    pfsp.decay(0.85)
                     added_snap = True
                 rotate_cohort = (
                     args.league_cohort_size > 0

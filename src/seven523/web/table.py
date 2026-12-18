@@ -1119,7 +1119,7 @@ class TableSession:
         unified_jump = (
             not vf_outcome
             and win_jump > 0.0
-            and rew_mode in ("arcsin", "terminal_win", "trick_diff_win", "terminal_win_nzs")
+            and rew_mode in ("arcsin", "terminal_win", "trick_diff_win", "terminal_win_nzs", "arcsin_nzs")
         )
         scale = (1.0 + win_jump) if unified_jump else 1.0
         total = float(self.rules.total_points)

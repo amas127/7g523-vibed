@@ -84,14 +84,14 @@ def test_train_universal_cohort_rotation_and_eviction(tmp_path) -> None:
             "--exp-name", "smoke_cohort",
             "--run-dir", str(tmp_path),
             "--nh-tables", "3x7",
-            "--total-timesteps", "768",
+            "--total-timesteps", "1024",
             "--num-envs", "4",
             "--num-steps", "32",
             "--num-minibatches", "2",
             "--update-epochs", "2",
             "--hidden-size", "64",
             "--allow-low-rank-direct", "true",
-            "--belief-aux-coef", "0.1",
+            "--belief-aux-coef", "0.15",
             "--opponent", "league",
             "--league-slots", "3",
             "--league-cohort-size", "2",
@@ -106,11 +106,17 @@ def test_train_universal_cohort_rotation_and_eviction(tmp_path) -> None:
     runs = list(tmp_path.glob("smoke_cohort__*"))
     assert len(runs) == 1
     rows = list(csv.DictReader((runs[0] / "metrics.csv").open("r", encoding="utf-8")))
-    assert len(rows) == 6
+    assert len(rows) == 8
     assert all(float(r["spurious_inert_clipfrac"]) == 0.0 for r in rows)
 
 
 def test_train_universal_default_args() -> None:
     ns = parse_args([])
-    assert (ns.num_envs, ns.num_steps, ns.num_minibatches) == (512, 64, 8)
-    assert (ns.league_cohort_size, ns.league_cohort_rotate) == (2, 1)
+    assert ns.nh_tables == "core"
+    assert ns.compile is True
+    assert (ns.num_envs, ns.num_steps, ns.num_minibatches) == (512, 64, 16)
+    assert ns.learning_rate == 8e-4
+    assert ns.belief_aux_coef == 0.15
+    assert ns.reward_shaping == "arcsin_nzs"
+    assert ns.arcsin_mix == 0.5
+    assert (ns.league_snapshot_every, ns.league_cohort_size, ns.league_cohort_rotate) == (20, 3, 1)

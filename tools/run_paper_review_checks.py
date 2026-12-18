@@ -33,13 +33,29 @@ for _p in (str(_REPO_ROOT), str(_REPO_ROOT / "src")):
 import numpy as np
 import torch
 
-from seven523.actions import action_mask, beats, legal_ids, resolve_catalog_action
+from seven523.actions import (
+    CATALOG,
+    action_mask,
+    beats,
+    legal_ids,
+    resolve_catalog_action,
+)
+from seven523.env import Seven523Env, encode_observation_into
 from seven523.game import Game, GameState
-from seven523.mcts import ISMCTSConfig, ISMCTSPolicy, extract_public_root, load_mcts_lib
+from seven523.mcts import (
+    NUM_ACTIONS,
+    OBS_DIM,
+    ISMCTSConfig,
+    ISMCTSPolicy,
+    extract_public_root,
+    load_mcts_lib,
+)
 from seven523.networks import load_agent
+from seven523.ppo import compute_gae
 from seven523.rules import DEFAULT_RULES
 
 from tools.run_paper_ablations import (
+    ALL_ARMS,
     E2_ARMS,
     find_run_checkpoint,
     flatten_h2h_for_train_seed_combine,
@@ -95,7 +111,7 @@ def run_learning_curves(
     bin_edges = [int(i * steps / bins) for i in range(bins + 1)]
     arms_out: dict[str, Any] = {}
 
-    for arm_id in E2_ARMS:
+    for arm_id in ALL_ARMS:
         seed_binned: list[list[dict[str, float]]] = []
         for seed in seeds:
             rdir = _find_run_dir(run_dir, arm_id, steps, seed)
@@ -127,6 +143,8 @@ def run_learning_curves(
                     {k: (statistics.mean(b[k]) if b[k] else float("nan")) for k in CURVE_METRICS}
                 )
             seed_binned.append(binned_rows)
+        if not seed_binned:
+            continue
 
         arm_bins: list[dict[str, Any]] = []
         for b_idx in range(bins):
@@ -834,10 +852,666 @@ def _resolve_search_ckpt(args: argparse.Namespace) -> Path:
     return ckpt
 
 
+def _sign_aligned_clip_audit(run_dir: Path, steps: int = 20_000_000) -> dict[str, Any]:
+    """Measure two-sided vs advantage-sign-aligned spurious clipping & grad L2 diff."""
+    per_seed: list[dict[str, float]] = []
+    n_steps = 512
+    clip_coef = 0.1
+    for seed in (1, 2, 3):
+        ckpt = find_run_checkpoint(run_dir, "A3_no_suitmask", steps, seed)
+        if ckpt is None:
+            continue
+        agent, _ = load_agent(str(ckpt), device="cpu")
+        agent.train()
+        env = Seven523Env(rules=DEFAULT_RULES, seed=100 * seed)
+        obs_np, _ = env.reset()
+        obs_list, mask_list, act_list, lp_list, lp0_list, sa_list, val_list, rew_list, done_list = (
+            [], [], [], [], [], [], [], [], []
+        )
+        for _ in range(n_steps):
+            obs_t = torch.from_numpy(obs_np).unsqueeze(0)
+            mask_t = torch.as_tensor(env.action_mask, dtype=torch.bool).unsqueeze(0)
+            with torch.no_grad():
+                act, lp, _, val = agent.get_action_and_value(
+                    obs_t, mask_t, mask_inert_suit=False
+                )
+                lp0 = agent._last_diag["lp0"].squeeze(0)
+                sa = agent._last_diag["suit_active"].squeeze(0)
+            a_np = act.squeeze(0).numpy()
+            obs_list.append(obs_t.squeeze(0))
+            mask_list.append(mask_t.squeeze(0))
+            act_list.append(act.squeeze(0))
+            lp_list.append(lp.squeeze(0))
+            lp0_list.append(lp0)
+            sa_list.append(sa)
+            val_list.append(val.squeeze())
+            next_obs_np, rew, term, trunc, _ = env.step((int(a_np[0]), int(a_np[1])))
+            done = bool(term or trunc)
+            rew_list.append(float(rew))
+            done_list.append(float(done))
+            obs_np = env.reset()[0] if done else next_obs_np
+
+        b_obs = torch.stack(obs_list)
+        b_mask = torch.stack(mask_list)
+        b_act = torch.stack(act_list)
+        b_old_lp = torch.stack(lp_list)
+        b_old_lp0 = torch.stack(lp0_list)
+        b_sa = torch.stack(sa_list)
+        b_vals = torch.stack(val_list).unsqueeze(1)
+        b_rews = torch.tensor(rew_list, dtype=torch.float32).unsqueeze(1)
+        b_dones = torch.tensor(done_list, dtype=torch.float32).unsqueeze(1)
+        with torch.no_grad():
+            next_v = agent.get_value(torch.from_numpy(obs_np).unsqueeze(0)).reshape(1, 1)
+        adv, _ = compute_gae(
+            b_rews, b_vals, b_dones, next_v, torch.zeros((1, 1)), gamma=0.995, gae_lambda=0.95
+        )
+        adv = adv.squeeze(1)
+        adv = (adv - adv.mean()) / (adv.std() + 1e-8)
+
+        opt = torch.optim.Adam(agent.parameters(), lr=3e-4, eps=1e-5)
+        inert_mask = b_sa < 0.5
+        two_sided_rates: list[float] = []
+        sign_aligned_rates: list[float] = []
+        grad_rel_diffs: list[float] = []
+
+        for epoch in range(4):
+            perm = torch.randperm(n_steps)
+            for start in range(0, n_steps, 128):
+                mb = perm[start : start + 128]
+                if epoch == 1 and start == 0:
+                    # Measure exact clipped-surrogate gradient discrepancy from identical weights
+                    def _pol_grad(mask_inert: bool) -> torch.Tensor:
+                        opt.zero_grad()
+                        _, nlp, _, _ = agent.get_action_and_value(
+                            b_obs, b_mask, b_act.T, mask_inert_suit=mask_inert
+                        )
+                        old_ref = b_old_lp0 if mask_inert else b_old_lp
+                        r = (nlp - old_ref).exp()
+                        l1 = -adv * r
+                        l2 = -adv * torch.clamp(r, 1.0 - clip_coef, 1.0 + clip_coef)
+                        loss = torch.max(l1, l2).mean()
+                        loss.backward()
+                        vecs = [
+                            p.grad.detach().reshape(-1)
+                            for p in agent.parameters()
+                            if p.grad is not None
+                        ]
+                        return torch.cat(vecs)
+
+                    g_naive = _pol_grad(False)
+                    g_mask = _pol_grad(True)
+                    grad_rel_diffs.append(
+                        float((g_naive - g_mask).norm() / max(float(g_mask.norm()), 1e-12))
+                    )
+                    opt.zero_grad()
+
+                _, nlp, ent, val = agent.get_action_and_value(
+                    b_obs[mb], b_mask[mb], b_act[mb].T, mask_inert_suit=False
+                )
+                ratio = (nlp - b_old_lp[mb]).exp()
+                mb_adv = adv[mb]
+                loss = torch.max(
+                    -mb_adv * ratio,
+                    -mb_adv * torch.clamp(ratio, 1.0 - clip_coef, 1.0 + clip_coef),
+                ).mean() - 0.01 * ent.mean()
+                opt.zero_grad()
+                loss.backward()
+                opt.step()
+
+                if epoch >= 1:
+                    with torch.no_grad():
+                        mb_inert = inert_mask[mb]
+                        if bool(mb_inert.any()):
+                            r0 = (agent._last_diag["lp0"] - b_old_lp0[mb]).exp()
+                            exc_both = ((ratio - 1.0).abs() > clip_coef) & (
+                                (r0 - 1.0).abs() <= clip_coef
+                            )
+                            act_r = ((ratio > 1.0 + clip_coef) & (mb_adv > 0)) | (
+                                (ratio < 1.0 - clip_coef) & (mb_adv < 0)
+                            )
+                            act_r0 = ((r0 > 1.0 + clip_coef) & (mb_adv > 0)) | (
+                                (r0 < 1.0 - clip_coef) & (mb_adv < 0)
+                            )
+                            spur_sign = act_r & (~act_r0)
+                            denom = float(mb_inert.float().sum().item())
+                            two_sided_rates.append(
+                                float((exc_both & mb_inert).float().sum().item()) / denom
+                            )
+                            sign_aligned_rates.append(
+                                float((spur_sign & mb_inert).float().sum().item()) / denom
+                            )
+
+        ts_mean = statistics.mean(two_sided_rates) if two_sided_rates else 0.0
+        sa_mean = statistics.mean(sign_aligned_rates) if sign_aligned_rates else 0.0
+        per_seed.append(
+            {
+                "seed": seed,
+                "two_sided_spurious_excursion": ts_mean,
+                "sign_aligned_spurious_clip": sa_mean,
+                "active_clip_share_of_excursions": sa_mean / max(ts_mean, 1e-12),
+                "rel_grad_l2_diff": statistics.mean(grad_rel_diffs) if grad_rel_diffs else 0.0,
+            }
+        )
+    return {
+        "per_seed": per_seed,
+        "two_sided_mean": statistics.mean([x["two_sided_spurious_excursion"] for x in per_seed]),
+        "sign_aligned_mean": statistics.mean([x["sign_aligned_spurious_clip"] for x in per_seed]),
+        "active_share_mean": statistics.mean(
+            [x["active_clip_share_of_excursions"] for x in per_seed]
+        ),
+        "rel_grad_l2_diff_mean": statistics.mean([x["rel_grad_l2_diff"] for x in per_seed]),
+    }
+
+
+def _analytical_dynamic_macs(agent: Any) -> dict[str, int]:
+    """Exact single-decision forward-pass linear MACs (multiply-accumulates)."""
+    trunk_macs = sum(
+        int(m.in_features) * int(m.out_features)
+        for m in agent.network.modules()
+        if isinstance(m, torch.nn.Linear)
+    )
+    if agent.arch != "actcond":
+        actor_macs = sum(
+            int(m.in_features) * int(m.out_features)
+            for m in agent.actor.modules()
+            if isinstance(m, torch.nn.Linear)
+        )
+    else:
+        n_tpl = int(agent.actor.n_tpl)
+        actor_macs = 0
+        if getattr(agent.actor, "dyn_proj", None) is not None:
+            actor_macs += n_tpl * int(agent.actor.dyn_proj.in_features) * int(
+                agent.actor.dyn_proj.out_features
+            )
+            actor_macs += n_tpl * int(agent.actor.act_out.in_features) * int(
+                agent.actor.act_out.out_features
+            )
+        else:
+            # static_proj + act_out on (1, 134, act_dim) is state-independent; count 134x fuse/score
+            actor_macs += 0
+        actor_macs += int(agent.actor.state_film.in_features) * int(
+            agent.actor.state_film.out_features
+        )
+        actor_macs += n_tpl * int(agent.actor.score_out.in_features) * int(
+            agent.actor.score_out.out_features
+        )
+        if getattr(agent.actor, "direct_head", None) is not None:
+            actor_macs += int(agent.actor.direct_head.in_features) * int(
+                agent.actor.direct_head.out_features
+            )
+        if getattr(agent.actor, "extra_head", None) is not None:
+            actor_macs += int(agent.actor.extra_head.in_features) * int(
+                agent.actor.extra_head.out_features
+            )
+    return {
+        "trunk_macs": trunk_macs,
+        "actor_macs": actor_macs,
+        "total_policy_macs": trunk_macs + actor_macs,
+    }
+
+
+def _flops_and_rare_template_audit(run_dir: Path, steps: int = 20_000_000) -> dict[str, Any]:
+    """Compare dynamic MACs, SPS, and exact minimax regret stratified by template type."""
+    game = Game(DEFAULT_RULES)
+    # 1. Sample 150 non-forced empty-draw states and compute exact Q*(s, a) for every legal move
+    states_data: list[dict[str, Any]] = []
+    seed_idx = 0
+    while len(states_data) < 150 and seed_idx < 4000:
+        rng = random.Random(7000 + seed_idx)
+        seed_idx += 1
+        state = game.new(rng)
+        while not state.done:
+            total_cards = len(state.hands[0]) + len(state.hands[1])
+            if len(state.draw_pile) == 0 and 2 <= total_cards <= 10:
+                moves = _legal_action_pairs(game, state)
+                if len(moves) >= 2:
+                    q_by_move: list[tuple[int, int | None, int, int]] = []
+                    ok = True
+                    root_seat = state.current
+                    for aid, suit, n_cards in moves:
+                        nxt, _ = game.step(state, aid, suit=suit)
+                        if nxt.done:
+                            val = int(nxt.scores[root_seat] - nxt.scores[1 - root_seat])
+                        else:
+                            try:
+                                m_val, _ = solve_endgame_pure_python(
+                                    game, nxt, root_seat=root_seat, node_budget=120_000
+                                )
+                                val = m_val if nxt.current == root_seat else -m_val
+                            except TimeoutError:
+                                ok = False
+                                break
+                        q_by_move.append((aid, suit, n_cards, val))
+                    if ok:
+                        best_q = max(v for _, _, _, v in q_by_move)
+                        is_multi = all(
+                            n_cards >= 2
+                            for _, _, n_cards, v in q_by_move
+                            if v == best_q
+                        )
+                        view = game.view(state, root_seat)
+                        obs_arr = np.zeros(OBS_DIM, dtype=np.float32)
+                        encode_observation_into(view, DEFAULT_RULES, obs_arr)
+                        best_q_by_aid: dict[int, int] = {}
+                        for aid, _, _, v in q_by_move:
+                            if aid not in best_q_by_aid or v > best_q_by_aid[aid]:
+                                best_q_by_aid[aid] = v
+                        states_data.append(
+                            {
+                                "obs": obs_arr,
+                                "mask": int(view.mask),
+                                "best_q": best_q,
+                                "best_q_by_aid": best_q_by_aid,
+                                "is_multi_opt": is_multi,
+                            }
+                        )
+                        break
+            lids = legal_ids(
+                action_mask(state.hands[state.current], state.incumbent, game.rules)
+            )
+            state, _ = game.step(state, rng.choice(lids))
+
+    obs_batch = torch.from_numpy(np.stack([s["obs"] for s in states_data]))
+    arms_out: dict[str, Any] = {}
+    for arm_id in ("A1_no_actcond", "C3_combo_only_no_res", "A2_no_direct", "F1_full"):
+        seed_regrets_all: list[float] = []
+        seed_regrets_single: list[float] = []
+        seed_regrets_multi: list[float] = []
+        seed_sps: list[float] = []
+        macs_info: dict[str, int] = {}
+        for s in (1, 2, 3):
+            ckpt = find_run_checkpoint(run_dir, arm_id, steps, s)
+            if ckpt is None:
+                continue
+            agent, _ = load_agent(str(ckpt), device="cpu")
+            agent.eval()
+            if not macs_info:
+                macs_info = _analytical_dynamic_macs(agent)
+            tel = read_metrics_summary(ckpt.parent) if False else None
+            # Read mean sps from metrics.csv
+            with (ckpt.parent / "metrics.csv").open("r", encoding="utf-8") as fh:
+                sps_vals = [float(r["sps"]) for r in csv.DictReader(fh) if r.get("sps")]
+                if sps_vals:
+                    seed_sps.append(statistics.mean(sps_vals))
+
+            with torch.no_grad():
+                logits = agent.policy_logits(obs_batch)[:, :NUM_ACTIONS].numpy()
+            r_all, r_sin, r_mul = [], [], []
+            for idx, st in enumerate(states_data):
+                lids = legal_ids(st["mask"])
+                chosen_aid = max(lids, key=lambda a: float(logits[idx, a]))
+                reg = float(st["best_q"] - st["best_q_by_aid"][chosen_aid])
+                r_all.append(reg)
+                if st["is_multi_opt"]:
+                    r_mul.append(reg)
+                else:
+                    r_sin.append(reg)
+            seed_regrets_all.append(statistics.mean(r_all))
+            if r_sin:
+                seed_regrets_single.append(statistics.mean(r_sin))
+            if r_mul:
+                seed_regrets_multi.append(statistics.mean(r_mul))
+        arms_out[arm_id] = {
+            **macs_info,
+            "mean_sps": statistics.mean(seed_sps) if seed_sps else 0.0,
+            "regret_all_mean": statistics.mean(seed_regrets_all),
+            "regret_all_sd": statistics.stdev(seed_regrets_all) if len(seed_regrets_all) > 1 else 0.0,
+            "regret_single_pass_mean": statistics.mean(seed_regrets_single) if seed_regrets_single else 0.0,
+            "regret_multi_card_mean": statistics.mean(seed_regrets_multi) if seed_regrets_multi else 0.0,
+            "regret_multi_card_sd": statistics.stdev(seed_regrets_multi) if len(seed_regrets_multi) > 1 else 0.0,
+        }
+    return {
+        "n_states": len(states_data),
+        "n_single_pass_opt": sum(1 for s in states_data if not s["is_multi_opt"]),
+        "n_multi_card_opt": sum(1 for s in states_data if s["is_multi_opt"]),
+        "arms": arms_out,
+    }
+
+
+def _posterior_sampler_audit(ckpt_path: Path, device_str: str = "cpu") -> dict[str, Any]:
+    """Compare uniform count/reveal sampler q_unif against 1-step policy-filtered P_filt."""
+    device = torch.device(device_str)
+    agent, _ = load_agent(str(ckpt_path), device=device_str)
+    agent.eval()
+    game = Game(DEFAULT_RULES)
+    rng = random.Random(8100)
+
+    collected: list[tuple[GameState, GameState, int]] = []
+    from itertools import combinations
+
+    games_played = 0
+    while len(collected) < 100 and games_played < 500:
+        state = game.new(rng)
+        games_played += 1
+        while not state.done and len(collected) < 100:
+            cur = state.current
+            view = game.view(state, cur)
+            obs_arr = np.zeros(OBS_DIM, dtype=np.float32)
+            encode_observation_into(view, DEFAULT_RULES, obs_arr)
+            with torch.no_grad():
+                logits = agent.policy_logits(
+                    torch.from_numpy(obs_arr).unsqueeze(0).to(device)
+                ).cpu().numpy()[0]
+            lids = legal_ids(view.mask)
+            aid = max(lids, key=lambda a: float(logits[a]))
+            suit = int(np.argmax(logits[NUM_ACTIONS:]))
+            nxt, _ = game.step(state, aid, suit=suit)
+            if (
+                not nxt.done
+                and nxt.current == (1 - cur)
+                and len(nxt.draw_pile) == len(state.draw_pile)
+                and 1 <= len(nxt.draw_pile) <= 4
+            ):
+                seat = nxt.current
+                opp = cur
+                n_opp = len(nxt.hands[opp])
+                n_unseen = n_opp + len(nxt.draw_pile)
+                if 1 <= n_opp <= 7 and math.comb(n_unseen, n_opp) <= 330:
+                    if len(legal_ids(action_mask(nxt.hands[seat], nxt.incumbent, game.rules))) >= 2:
+                        collected.append((state, nxt, aid))
+            state = nxt
+
+    tv_list, ll_gain_list, implausible_list, top1_agree, reg_list = [], [], [], [], []
+    obs_buf = np.zeros(OBS_DIM, dtype=np.float32)
+    for prev_st, cur_st, opp_aid in collected:
+        seat = cur_st.current
+        opp = 1 - seat
+        played_cards = prev_st.hands[opp] - cur_st.hands[opp]
+        # Reconstruct unseen pool directly from cur_st
+        full_deck = set(cur_st.hands[0]) | set(cur_st.hands[1]) | set(cur_st.draw_pile) | set(cur_st.played) | set(cur_st.trick_cards)
+        unseen_cards = sorted(
+            full_deck - set(cur_st.hands[seat]) - set(cur_st.played) - set(cur_st.trick_cards),
+            key=lambda c: (int(c.rank), -1 if c.suit is None else int(c.suit)),
+        )
+        opp_rev = cur_st.revealed[opp]
+        fixed = [opp_rev] if (opp_rev is not None and opp_rev in unseen_cards) else []
+        pool = [c for c in unseen_cards if c not in fixed]
+        need = len(cur_st.hands[opp]) - len(fixed)
+        if need < 0 or need > len(pool):
+            continue
+
+        worlds_opp = [frozenset(fixed) | frozenset(comb) for comb in combinations(pool, need)]
+        true_opp = frozenset(cur_st.hands[opp])
+        if true_opp not in worlds_opp:
+            continue
+        true_idx = worlds_opp.index(true_opp)
+
+        # Evaluate P(opp_aid | prev_st with world w)
+        prev_obs = np.empty((len(worlds_opp), OBS_DIM), dtype=np.float32)
+        prev_masks = np.zeros((len(worlds_opp), NUM_ACTIONS), dtype=np.bool_)
+        for m_i, w_opp in enumerate(worlds_opp):
+            h_prev = w_opp | played_cards
+            m_int = action_mask(h_prev, prev_st.incumbent, game.rules)
+            prev_st_m = GameState(
+                hands=(h_prev, prev_st.hands[1]) if opp == 0 else (prev_st.hands[0], h_prev),
+                draw_pile=prev_st.draw_pile,
+                scores=prev_st.scores,
+                trick_points=prev_st.trick_points,
+                trick_cards=prev_st.trick_cards,
+                revealed=prev_st.revealed,
+                current=opp,
+                incumbent=prev_st.incumbent,
+                last_player=prev_st.last_player,
+                collected=prev_st.collected,
+                phase=prev_st.phase,
+                played=prev_st.played,
+                empty_order=prev_st.empty_order,
+                plays=prev_st.plays,
+            )
+            encode_observation_into(game.view(prev_st_m, opp), game.rules, obs_buf)
+            prev_obs[m_i] = obs_buf
+            for aid_l in legal_ids(m_int):
+                prev_masks[m_i, aid_l] = True
+
+        with torch.no_grad():
+            t_obs = torch.from_numpy(prev_obs).to(device)
+            t_logits = agent.policy_logits(t_obs)[:, :NUM_ACTIONS]
+            t_masks = torch.from_numpy(prev_masks).to(device)
+            t_logits = t_logits.masked_fill(~t_masks, -1e9)
+            probs = torch.softmax(t_logits, dim=-1)[:, opp_aid].cpu().numpy()
+
+        p_sum = float(probs.sum())
+        if p_sum <= 1e-12:
+            continue
+        q_unif = np.full(len(worlds_opp), 1.0 / len(worlds_opp), dtype=np.float64)
+        p_filt = probs.astype(np.float64) / p_sum
+        tv = 0.5 * float(np.abs(q_unif - p_filt).sum())
+        tv_list.append(tv)
+        ll_gain_list.append(float(math.log(max(p_filt[true_idx], 1e-12)) - math.log(q_unif[true_idx])))
+        implausible_list.append(float((probs < 0.05).mean()))
+
+        # Compare 1-step critic Q_unif vs Q_filt across legal root candidates
+        root_lids = legal_ids(action_mask(cur_st.hands[seat], cur_st.incumbent, game.rules))
+        cand_obs = np.empty((len(worlds_opp) * len(root_lids), OBS_DIM), dtype=np.float32)
+        cand_signs = np.empty((len(worlds_opp) * len(root_lids),), dtype=np.float64)
+        cand_done_vals = np.zeros((len(worlds_opp) * len(root_lids),), dtype=np.float64)
+        cand_is_done = np.zeros((len(worlds_opp) * len(root_lids),), dtype=np.bool_)
+        draw_set_base = full_deck - set(cur_st.hands[seat]) - set(cur_st.played) - set(cur_st.trick_cards)
+        ptr = 0
+        for m_i, w_opp in enumerate(worlds_opp):
+            d_cards = tuple(draw_set_base - w_opp)
+            st_m = GameState(
+                hands=(cur_st.hands[0], w_opp) if seat == 0 else (w_opp, cur_st.hands[1]),
+                draw_pile=d_cards,
+                scores=cur_st.scores,
+                trick_points=cur_st.trick_points,
+                trick_cards=cur_st.trick_cards,
+                revealed=cur_st.revealed,
+                current=seat,
+                incumbent=cur_st.incumbent,
+                last_player=cur_st.last_player,
+                collected=cur_st.collected,
+                phase=cur_st.phase,
+                played=cur_st.played,
+                empty_order=cur_st.empty_order,
+                plays=cur_st.plays,
+            )
+            for aid_r in root_lids:
+                nxt_m, _ = game.step(st_m, aid_r)
+                if nxt_m.done:
+                    cand_is_done[ptr] = True
+                    cand_done_vals[ptr] = 1.0 if nxt_m.scores[seat] > nxt_m.scores[opp] else (-1.0 if nxt_m.scores[seat] < nxt_m.scores[opp] else 0.0)
+                    cand_obs[ptr] = 0.0
+                    cand_signs[ptr] = 1.0
+                else:
+                    encode_observation_into(game.view(nxt_m, nxt_m.current), game.rules, obs_buf)
+                    cand_obs[ptr] = obs_buf
+                    cand_signs[ptr] = 1.0 if nxt_m.current == seat else -1.0
+                ptr += 1
+
+        with torch.no_grad():
+            vals_raw = agent.get_value(torch.from_numpy(cand_obs).to(device)).squeeze(-1).cpu().numpy()
+        vals = np.where(cand_is_done, cand_done_vals, (vals_raw - 0.09) / 2.0 * cand_signs)
+        mat = vals.reshape(len(worlds_opp), len(root_lids))
+        q_u = (q_unif[:, None] * mat).sum(axis=0)
+        q_f = (p_filt[:, None] * mat).sum(axis=0)
+        a_u = int(np.argmax(q_u))
+        a_f = int(np.argmax(q_f))
+        top1_agree.append(1.0 if a_u == a_f else 0.0)
+        reg_list.append(float(q_f[a_f] - q_f[a_u]))
+
+    return {
+        "n_states": len(tv_list),
+        "tv_distance_mean": statistics.mean(tv_list),
+        "tv_distance_median": statistics.median(tv_list),
+        "true_world_loglik_gain_mean": statistics.mean(ll_gain_list),
+        "frac_implausible_lt_005_mean": statistics.mean(implausible_list),
+        "top1_agreement_rate": statistics.mean(top1_agree),
+        "mean_value_regret_under_filt": statistics.mean(reg_list),
+    }
+
+
+def _f1_search_decomposition(
+    ckpt_path: Path,
+    *,
+    device_str: str = "cuda",
+    deal_seeds: list[int] | None = None,
+    pairs: int = 80,
+) -> dict[str, Any]:
+    """4-step common-deal search attribution on F1_40m + win_first vs margin parity."""
+    deal_seeds = deal_seeds or [0, 1, 2]
+    device = torch.device(device_str)
+    agent, _ = load_agent(str(ckpt_path), device=device_str)
+    agent.eval()
+
+    arms = {}
+    for label, ob_mode, use_eg in (
+        ("branch0_no_eg", 0, False),
+        ("branch2_no_eg", 2, False),
+        ("branch2_winfirst_eg", 2, True),
+    ):
+        cfg = ISMCTSConfig(
+            search_mode="rollout",
+            num_worlds=64,
+            max_candidates=6,
+            trunc_ply=3,
+            max_rollout_ply=24,
+            shared_root=True,
+            opp_branch_mode=ob_mode,
+            opp_branch_thresh=0.15,
+            prior_weight=0.03,
+            terminal_mode="arcsin",
+            value_scale=2.0,
+            leaf_bias=0.09,
+            use_endgame=use_eg,
+            endgame_mode="win_first",
+        )
+        pol = ISMCTSPolicy(agent, config=cfg, device=device, seed=1)
+        try:
+            arms[label] = run_paired_duel_inprocess(
+                f"F1_40m_{label}",
+                pol,
+                "F1_40m_raw",
+                pol.base_policy,
+                deal_seeds=deal_seeds,
+                pairs=pairs,
+            )
+        finally:
+            pol.close()
+
+    # Compare win_first (mode=1) vs margin (mode=0) W/D/L parity on 100 empty-draw states
+    lib = load_mcts_lib()
+    sess = lib.mcts_create(ctypes.c_uint64(7))
+    game = Game(DEFAULT_RULES)
+    wdl_agree = 0
+    margin_exact_agree = 0
+    n_eg = 0
+    try:
+        s_idx = 0
+        while n_eg < 100 and s_idx < 2500:
+            rng = random.Random(6000 + s_idx)
+            s_idx += 1
+            st = game.new(rng)
+            while not st.done:
+                if len(st.draw_pile) == 0 and 2 <= (len(st.hands[0]) + len(st.hands[1])) <= 12:
+                    if len(_legal_action_pairs(game, st)) >= 2:
+                        pr = extract_public_root(game.view(st, st.current), DEFAULT_RULES)
+                        t0, s0, v0, n0 = ctypes.c_int32(-1), ctypes.c_int32(-1), ctypes.c_int32(0), ctypes.c_uint64(0)
+                        t1, s1, v1, n1 = ctypes.c_int32(-1), ctypes.c_int32(-1), ctypes.c_int32(0), ctypes.c_uint64(0)
+                        rc0 = lib.mcts_solve_endgame(
+                            sess, pr["own_hand"], pr["played_bits"], pr["trick_bits"],
+                            pr["rev0"], pr["rev1"], pr["score0"], pr["score1"],
+                            pr["opp_count"], pr["trick_points"], pr["root_seat"], pr["last_player"],
+                            pr["inc_kind"], pr["inc_family"], pr["inc_tier"], pr["inc_size"],
+                            pr["inc_top_rank"], pr["inc_top_suit"], pr["empty_len"], pr["empty0"], pr["empty1"],
+                            0, 2_000_000, 1, ctypes.byref(t0), ctypes.byref(s0), ctypes.byref(v0), ctypes.byref(n0)
+                        )
+                        rc1 = lib.mcts_solve_endgame(
+                            sess, pr["own_hand"], pr["played_bits"], pr["trick_bits"],
+                            pr["rev0"], pr["rev1"], pr["score0"], pr["score1"],
+                            pr["opp_count"], pr["trick_points"], pr["root_seat"], pr["last_player"],
+                            pr["inc_kind"], pr["inc_family"], pr["inc_tier"], pr["inc_size"],
+                            pr["inc_top_rank"], pr["inc_top_suit"], pr["empty_len"], pr["empty0"], pr["empty1"],
+                            1, 2_000_000, 1, ctypes.byref(t1), ctypes.byref(s1), ctypes.byref(v1), ctypes.byref(n1)
+                        )
+                        if rc0 == 1 and rc1 == 1:
+                            n_eg += 1
+                            sgn0 = 1 if v0.value > 0 else (-1 if v0.value < 0 else 0)
+                            sgn1 = 1 if v1.value > 0 else (-1 if v1.value < 0 else 0)
+                            if sgn0 == sgn1:
+                                wdl_agree += 1
+                            if v0.value == v1.value:
+                                margin_exact_agree += 1
+                        break
+                lids = legal_ids(action_mask(st.hands[st.current], st.incumbent, game.rules))
+                st, _ = game.step(st, rng.choice(lids))
+    finally:
+        lib.mcts_free(sess)
+
+    return {
+        "deal_seeds": deal_seeds,
+        "pairs_per_seed": pairs,
+        "arms_vs_raw": arms,
+        "winfirst_vs_margin_states": n_eg,
+        "winfirst_vs_margin_wdl_agree_rate": wdl_agree / max(1, n_eg),
+        "winfirst_vs_margin_exact_margin_rate": margin_exact_agree / max(1, n_eg),
+    }
+
+
+def run_v4_diagnostics(
+    *,
+    run_dir: Path,
+    ckpt_path: Path,
+    out_dir: Path,
+    steps: int = 20_000_000,
+    device_str: str = "cpu",
+) -> dict[str, Any]:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    clip_audit = _sign_aligned_clip_audit(run_dir, steps=steps)
+    flops_audit = _flops_and_rare_template_audit(run_dir, steps=steps)
+    post_audit = _posterior_sampler_audit(ckpt_path, device_str=device_str)
+    search_decomp = _f1_search_decomposition(ckpt_path, device_str=device_str)
+    doc = {
+        "sign_aligned_clip_audit": clip_audit,
+        "flops_and_rare_template_audit": flops_audit,
+        "posterior_sampler_audit": post_audit,
+        "f1_search_decomposition": search_decomp,
+    }
+    (out_dir / "v4_diagnostics.json").write_text(
+        json.dumps(doc, indent=2) + "\n", encoding="utf-8"
+    )
+    lines = [
+        "# v4 Reviewer Diagnostics",
+        "",
+        "## 1. Advantage-Sign-Aligned Spurious Clipping (A3_no_suitmask, 3 seeds)",
+        f"- Two-sided spurious excursion: **{100.0 * clip_audit['two_sided_mean']:.2f}%**",
+        f"- Sign-aligned active spurious clip: **{100.0 * clip_audit['sign_aligned_mean']:.2f}%** ({100.0 * clip_audit['active_share_mean']:.1f}% of excursions)",
+        f"- Relative clipped-surrogate gradient L2 discrepancy: **{clip_audit['rel_grad_l2_diff_mean']:.3f}x**",
+        "",
+        "## 2. Dynamic Policy MACs, SPS & Stratified Endgame Regret (150 states)",
+        "| Arm | Policy MACs | Mean SPS | Regret All | Single/Pass | Multi-Card |",
+        "| --- | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for aid, d in flops_audit["arms"].items():
+        lines.append(
+            f"| `{aid}` | {d['total_policy_macs']:,} | {d['mean_sps']:,.0f} | "
+            f"{d['regret_all_mean']:.2f} | {d['regret_single_pass_mean']:.2f} | {d['regret_multi_card_mean']:.2f} |"
+        )
+    lines.extend([
+        "",
+        "## 3. Small-State Posterior Mismatch Audit",
+        f"- States: {post_audit['n_states']} | TV(q_unif, P_filt) = **{post_audit['tv_distance_mean']:.3f}** (median {post_audit['tv_distance_median']:.3f})",
+        f"- True-world log-prob gain: **+{post_audit['true_world_loglik_gain_mean']:.3f} nats** | Implausible (<0.05) uniform worlds: **{100.0 * post_audit['frac_implausible_lt_005_mean']:.1f}%**",
+        f"- Top-1 candidate agreement: **{100.0 * post_audit['top1_agreement_rate']:.1f}%** | Mean regret under P_filt: **{post_audit['mean_value_regret_under_filt']:.4f}**",
+        "",
+        "## 4. F1_40m 4-Step Search Decomposition (K=64, H=3, C=6, 240 deals)",
+    ])
+    for lbl, r in search_decomp["arms_vs_raw"].items():
+        ed = r["combined"]["elo_diff"]
+        lines.append(f"- `{lbl}` vs raw: **{ed['mean']:+.1f}** [{ed['ci'][0]:+.1f}, {ed['ci'][1]:+.1f}] Elo")
+    lines.append(
+        f"- `win_first` vs `margin` minimax ({search_decomp['winfirst_vs_margin_states']} states): "
+        f"W/D/L agree = **{100.0 * search_decomp['winfirst_vs_margin_wdl_agree_rate']:.1f}%**, "
+        f"exact margin agree = **{100.0 * search_decomp['winfirst_vs_margin_exact_margin_rate']:.1f}%**"
+    )
+    (out_dir / "v4_diagnostics.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return doc
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     if args.checks.strip().lower() == "all":
-        checks = ["learning_curves", "solver_parity", "crn_audit", "equal_compute_search"]
+        checks = ["learning_curves", "solver_parity", "crn_audit", "equal_compute_search", "v4_diagnostics"]
     else:
         checks = [x.strip() for x in args.checks.split(",") if x.strip()]
 
@@ -882,6 +1556,21 @@ def main(argv: list[str] | None = None) -> int:
             f"mcts(sims={ec['matched_mcts_sims_per_world']})={ec['matched_mcts_ms_per_move']:.2f}ms | "
             f"rollout_vs_mcts={ec['rollout_vs_equal_ms_mcts']['combined']['elo_diff']['mean']:+.1f} Elo | "
             f"crn_vs_indep={ec['rollout_crn_vs_indep']['combined']['elo_diff']['mean']:+.1f} Elo"
+        )
+
+    if "v4_diagnostics" in checks:
+        ckpt = _resolve_search_ckpt(args)
+        v4 = run_v4_diagnostics(
+            run_dir=args.run_dir,
+            ckpt_path=ckpt,
+            out_dir=args.out_dir,
+            steps=args.steps,
+            device_str=args.device,
+        )
+        print(
+            f"[v4_diagnostics] sign_clip={100.0 * v4['sign_aligned_clip_audit']['sign_aligned_mean']:.2f}% | "
+            f"tv={v4['posterior_sampler_audit']['tv_distance_mean']:.3f} | "
+            f"top1_agree={100.0 * v4['posterior_sampler_audit']['top1_agreement_rate']:.1f}%"
         )
     return 0
 

@@ -49,6 +49,8 @@ __all__ = [
     "UNIV_PASS_ID",
     "UniversalPfspTracker",
     "all_valid_nh_tables",
+    "arcsin_nzs_reward",
+    "core_nh_tables",
     "encode_universal_oracle",
     "encode_universal_view",
     "encode_universal_views",
@@ -168,6 +170,28 @@ def all_valid_nh_tables() -> tuple[tuple[int, int], ...]:
     return tuple(tables)
 
 
+@cache
+def core_nh_tables() -> tuple[tuple[int, int], ...]:
+    """Core 15-table grid: ``N in {2, 3, 4}``, ``H in {5, 6, 7, 8, 9}``."""
+    return tuple((n, h) for n in range(2, 5) for h in range(5, 10))
+
+
+def _parse_int_span(part: str) -> range:
+    p = part.strip()
+    if ".." in p:
+        lo_s, hi_s = p.split("..", 1)
+    elif "-" in p[1:]:
+        idx = p.index("-", 1)
+        lo_s, hi_s = p[:idx], p[idx + 1 :]
+    else:
+        val = int(p)
+        return range(val, val + 1)
+    lo, hi = int(lo_s), int(hi_s)
+    if lo > hi:
+        raise ValueError(f"invalid descending range {part!r}")
+    return range(lo, hi + 1)
+
+
 def stratified_nh_weights(tables: Sequence[tuple[int, int]]) -> np.ndarray:
     """Turn-balanced sampling weights: ``P(N) ~ sqrt(N)``, uniform over ``H | N``."""
     if not tables:
@@ -184,10 +208,12 @@ def stratified_nh_weights(tables: Sequence[tuple[int, int]]) -> np.ndarray:
 
 
 def parse_nh_tables(spec: str) -> tuple[tuple[int, int], ...]:
-    """Parse ``'all'`` or comma-separated ``'2x7,3x7,4x9'`` into validated ``(N, H)`` tuples."""
+    """Parse ``'all'``, ``'core'``, or comma-separated ``'3x7'`` / ``'2..4x5..9'`` specs."""
     cleaned = spec.strip().lower()
     if cleaned == "all":
         return all_valid_nh_tables()
+    if cleaned == "core":
+        return core_nh_tables()
     tables: list[tuple[int, int]] = []
     for token in cleaned.split(","):
         tok = token.strip()
@@ -197,9 +223,10 @@ def parse_nh_tables(spec: str) -> tuple[tuple[int, int], ...]:
         if sep is None:
             raise ValueError(f"invalid table token {tok!r}; expected NxH (e.g. 3x7)")
         n_str, h_str = tok.split(sep, 1)
-        n, h = int(n_str), int(h_str)
-        rules_for_table(n, h)  # validate bounds
-        tables.append((n, h))
+        for n in _parse_int_span(n_str):
+            for h in _parse_int_span(h_str):
+                rules_for_table(n, h)  # validate bounds
+                tables.append((n, h))
     if not tables:
         raise ValueError(f"no tables parsed from {spec!r}")
     return tuple(dict.fromkeys(tables))
@@ -577,6 +604,32 @@ def terminal_win_nzs_reward(
     return margin + float(win_jump) * rank_centered_outcome(scores, seat)
 
 
+def arcsin_nzs_reward(
+    scores: Sequence[int],
+    seat: int,
+    total_points: int = 100,
+    win_jump: float = 1.0,
+    arcsin_mix: float = 0.5,
+) -> float:
+    """Zero-sum N-symmetric arcsin-shaped reward (matches ``env.py`` ``arcsin`` at ``N=2``)."""
+    alpha = float(arcsin_mix)
+    if not (0.0 <= alpha <= 1.0):
+        raise ValueError(f"arcsin_mix must lie in [0, 1], got {arcsin_mix!r}")
+    if alpha == 0.0:
+        return terminal_win_nzs_reward(
+            scores, seat, total_points=total_points, win_jump=win_jump
+        )
+    n = len(scores)
+    own = scores[seat]
+    tp = float(total_points)
+    shaped_sum = 0.0
+    for j, s in enumerate(scores):
+        if j != seat:
+            d = max(-1.0, min(1.0, (own - s) / tp))
+            shaped_sum += (1.0 - alpha) * d + alpha * (2.0 / math.pi) * math.asin(d)
+    return (shaped_sum / float(n - 1)) + float(win_jump) * rank_centered_outcome(scores, seat)
+
+
 class UniversalPfspTracker:
     """Float-weighted PFSP tracker for multi-player pairwise opponent attribution."""
 
@@ -601,6 +654,10 @@ class UniversalPfspTracker:
         else:
             rec[2] += float(weight)
 
+    def total_games(self, member_id: str) -> float:
+        rec = self.records.get(member_id)
+        return float(rec[0] + rec[1] + rec[2]) if rec else 0.0
+
     def win_rate(self, member_id: str) -> float:
         rec = self.records.get(member_id)
         if not rec:
@@ -610,6 +667,13 @@ class UniversalPfspTracker:
             return 0.5
         return (rec[0] + 0.5 * rec[1]) / tot
 
+    def smoothed_win_rate(self, member_id: str, prior_games: float = 10.0) -> float:
+        rec = self.records.get(member_id)
+        if not rec:
+            return 0.5
+        tot = rec[0] + rec[1] + rec[2]
+        return (rec[0] + 0.5 * rec[1] + 0.5 * prior_games) / (tot + prior_games)
+
     def weights(self, member_ids: Sequence[str], *, p: float = 2.0) -> list[float]:
         raw: list[float] = []
         for mid in member_ids:
@@ -617,3 +681,25 @@ class UniversalPfspTracker:
             # Focus on opponents where learner win rate is lower (or evenly matched)
             raw.append(max(1e-3, (1.0 - wr) ** p))
         return raw
+
+    def weights_smoothed(
+        self,
+        member_ids: Sequence[str],
+        *,
+        p: float = 2.0,
+        floor: float = 0.05,
+        prior_games: float = 10.0,
+    ) -> list[float]:
+        return [
+            (1.0 - self.smoothed_win_rate(mid, prior_games)) ** p + floor
+            for mid in member_ids
+        ]
+
+    def decay(self, factor: float = 0.85) -> None:
+        for rec in self.records.values():
+            rec[0] *= factor
+            rec[1] *= factor
+            rec[2] *= factor
+
+    def reset_member(self, member_id: str) -> None:
+        self.records.pop(member_id, None)

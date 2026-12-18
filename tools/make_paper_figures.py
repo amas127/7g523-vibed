@@ -82,7 +82,7 @@ def render_fig_architecture() -> str:
 \draw[arr, dashed] (trunk) -- (belief);
 \draw[arr, densely dotted, thick, purple!80!black] (tpl.east) -| node[above, pos=0.25, font=\tiny] {$\mathcal{I}(o,a_0)$} (suit.north);
 \end{tikzpicture}
-\caption{Quotient-action actor + hybrid afterstate scoring.}
+\caption{Factored quotient-action actor and post-play scoring head.}
 \end{subfigure}
 \hfill
 \begin{subfigure}[t]{0.49\textwidth}
@@ -94,12 +94,12 @@ def render_fig_architecture() -> str:
 ]
 \node[phase, fill=blue!6, text width=5.6cm] (p1) at (0,2.55) {
     \textbf{Phase I: $t < \tau_{\text{empty}}$ ($|D_t| > 0$, Imperfect Info)}\\
-    Sample $K$ CRN worlds $\{\omega_k\}_{k=1}^K \sim P(\cdot\mid I_t)$\\
+    Sample $K$ CRN worlds $\{\omega_k\}_{k=1}^K \sim \mu_t(\cdot\mid o_t)$\\
     Observation-restricted $H$-step CRN rollouts $\pi_\theta(\cdot\mid o(s_h)) \to V_\theta$
 };
 \node[phase, fill=orange!10, text width=5.6cm] (gate) at (0,1.25) {
     \textbf{Stopping Time $\tau_{\text{empty}} = \inf\{t : |D_t|=0\}$}\\
-    2p DSIIG collapse: $H_{-i,t} = \mathcal{D}\setminus(H_{i,t}\cup P_t\cup T_t) \implies |I_t|=1$
+    2p depletion collapse: $H_{-i,t} = \mathcal{D}\setminus(H_{i,t}\cup P_t\cup T_t) \implies \text{unique payoff state } s_t$
 };
 \node[phase, fill=green!8, text width=5.6cm] (p2) at (0,0.0) {
     \textbf{Phase II: $t \ge \tau_{\text{empty}}$ (Exact Perfect Info)}\\
@@ -108,9 +108,9 @@ def render_fig_architecture() -> str:
 \draw[arr] (p1) -- (gate);
 \draw[arr] (gate) -- (p2);
 \end{tikzpicture}
-\caption{DSIIG phase-transition search at $\tau_{\text{empty}}$.}
+\caption{Rollout search and post-depletion minimax at $\tau_{\text{empty}}$.}
 \end{subfigure}
-\caption{Overview of the two core mechanisms: (a) factorized quotient-action policy optimization with hybrid FiLM + full-rank afterstate scoring and training-only belief supervision; (b) phase-transition search switching from observation-restricted CRN rollouts to exact C99 $\alpha$-$\beta$ minimax upon draw-stock depletion.}
+\caption{Overview of the two components: (a) factored quotient-action policy optimization with post-play scoring and training-only auxiliary belief supervision; (b) evaluation-time search switching from observation-restricted CRN rollouts to exact C99 $\alpha$-$\beta$ minimax upon draw-stock depletion.}
 \label{fig:architecture}
 \end{figure}
 """
@@ -126,7 +126,7 @@ def render_fig_master_ladder(master: dict[str, Any]) -> str:
         ("lvl2", "PPO-8k (lvl2)"),
         ("lvl3", "PPO-65k (lvl3)"),
         ("lvl4", "PPO-1M (lvl4)"),
-        ("bres221_9M", "Flat ResNet Plateau (11M)"),
+        ("bres221_9M", "Flat ResNet Baseline (11M)"),
         ("A1_no_actcond_20m", "A1: No ActCond (h=883, 20M)"),
         ("A3_no_suitmask_20m", "A3: No SuitMask (20M)"),
         ("B2_oracle_critic_20m", "B2: Oracle Critic (20M)"),
@@ -171,7 +171,7 @@ def render_fig_master_ladder(master: dict[str, Any]) -> str:
     clip=false,
 ]
 \draw[dashed, thick, red!65!black] (axis cs:{plat_mu:.2f},-0.7) -- (axis cs:{plat_mu:.2f},{len(order) - 0.3:.1f})
-    node[pos=0.96, right, font=\scriptsize, text=red!65!black] {{Flat Plateau ({plat_mu:.1f})}};
+    node[pos=0.96, right, font=\scriptsize, text=red!65!black] {{Flat Baseline ({plat_mu:.1f})}};
 \addplot+[
     only marks,
     mark=*,
@@ -185,7 +185,7 @@ def render_fig_master_ladder(master: dict[str, Any]) -> str:
 }};
 \end{{axis}}
 \end{{tikzpicture}}
-\caption{{Unified anchored probit-MLE master ladder across {master['meta']['total_games']:,} \texttt{{revision 3}} games (\texttt{{rules\_id=2e36dbea44893696}}, 1,000 deal-clustered bootstrap replicates). All pre-\texttt{{F1}} flat ResNet baselines saturate near $\mu \approx 198$, whereas \texttt{{F1\_full}} (20M/40M) and C99 phase-transition search reach $\mu = 249.9 \to 265.0 \to 271.6$.}}
+\caption{{Unified anchored probit-MLE checkpoint ladder across {master['meta']['total_games']:,} \texttt{{revision 3}} games (\texttt{{rules\_id=2e36dbea44893696}}, 1,000 deal-clustered bootstrap replicates). The earlier flat ResNet baselines sit near $\mu \approx 198$, whereas \texttt{{F1\_full}} (20M/40M) and C99 rollout+minimax search reach $\mu = 249.9 \to 265.0 \to 271.6$.}}
 \label{{fig:master_ladder}}
 \end{{figure}}
 """
@@ -243,7 +243,7 @@ def render_fig_e1_synthetic(e1: dict[str, Any]) -> str:
 \addlegendentry{{Naive MultiDiscrete}}
 \end{{axis}}
 \end{{tikzpicture}}
-\caption{{E1a: Multiplicity logit bias (Theorem 1.3).}}
+\caption{{E1a: Multiplicity logit bias in flattened PPO.}}
 \end{{subfigure}}
 \hfill
 \begin{{subfigure}}[t]{{0.48\textwidth}}
@@ -270,9 +270,9 @@ def render_fig_e1_synthetic(e1: dict[str, Any]) -> str:
 \addlegendentry{{Hybrid ActCond (Ours)}}
 \end{{axis}}
 \end{{tikzpicture}}
-\caption{{E1b: Rare-quartile MSE vs.\ Zipf skew (Prop.\ 2.2).}}
+\caption{{E1b: Rare-quartile MSE vs.\ Zipf skew (bandit check).}}
 \end{{subfigure}}
-\caption{{Controlled 10-seed synthetic verification (mean $\pm$ SE). (a) Flattening the quotient space induces a growing $+\alpha H(\pi_1)$ preference for active actions even when optimal payoffs tie; inert masking removes both multiplicity bias and spurious inert clipping ($0.075\text{{--}}0.098 \to 0.0000$). (b) Hybrid FiLM + full-rank scoring avoids both flat rare-action starvation and low-rank common-action bias, achieving the lowest greedy regret at all $\gamma$.}}
+\caption{{Controlled 10-seed synthetic checks (mean $\pm$ SE). (a) Flattening the quotient space induces an entropy-scaled preference for active actions even when optimal payoffs tie; inert masking removes both multiplicity bias and spurious inert clipping ($0.075\text{{--}}0.098 \to 0.0000$). (b) In a Zipf-skewed contextual bandit, hybrid FiLM + full-rank scoring avoids flat rare-action starvation and low-rank common-action bias, achieving the lowest greedy regret across $\gamma$.}}
 \label{{fig:e1_synthetic}}
 \end{{figure}}
 """
@@ -366,7 +366,7 @@ def render_fig_e3_search(e3: dict[str, Any]) -> str:
 \end{{tikzpicture}}
 \caption{{E3b: Horizon tradeoff \& strategy fusion (800 deals/pt).}}
 \end{{subfigure}}
-\caption{{Phase-transition search scaling (Theorem 3). (a) Beyond the uncalibrated-critic collapse at \texttt{{lvl1}}, search gain compresses monotonically as $\pi_\theta$ approaches $\pi^*$ ($+182.3 \to +21.0$ Elo). (b) Root-committed CRN rollouts ($H \ge 5$) avoid strategy fusion and outperform determinized MCTS at less than half the wall-clock cost.}}
+\caption{{Rollout and minimax search scaling. (a) Beyond the uncalibrated-critic collapse at \texttt{{lvl1}}, rollout gain shrinks from \texttt{{lvl3}} ($+182.3$ Elo) to \texttt{{F1\_40m}} ($+21.0$ Elo). (b) Root-committed CRN rollouts ($H \ge 5$) outperform the tested IS-MCTS baselines at lower CPU wall-clock cost.}}
 \label{{fig:e3_search}}
 \end{{figure}}
 """
@@ -558,7 +558,7 @@ def render_e5_placement(e5: dict[str, Any]) -> tuple[str, str]:
 \addlegendentry{{Leaky S3 Grouped-CV Prior}}
 \end{{axis}}
 \end{{tikzpicture}}
-\caption{{Active \texttt{{revision 3}} placement RMSE vs.\ outcome-only Cram\'er--Rao Lower Bound (Proposition 4.1, 1,680 games across 7 ladder levels). Hybrid LOLO-S1 beats the unbiased outcome-only CRLB at every $n$, whereas trusting Grouped-CV uncertainty on S3 degrades both RMSE and 95\% CI coverage.}}
+\caption{{Active \texttt{{revision 3}} placement RMSE vs.\ outcome-only Cram\'er--Rao Lower Bound (Appendix~\ref{{app:placement}}, 1,680 games across 7 ladder levels). Hybrid LOLO-S1 beats the unbiased outcome-only CRLB at every $n$, whereas trusting Grouped-CV uncertainty on S3 degrades both RMSE and 95\% CI coverage.}}
 \label{{fig:e5_placement}}
 \end{{figure}}
 """
@@ -673,6 +673,7 @@ def render_tab_review_checks(
     sp: dict[str, Any],
     crn_a: dict[str, Any],
     eq_s: dict[str, Any] | None,
+    v4_d: dict[str, Any] | None = None,
 ) -> str:
     comp = e2["comparisons"]
     seed_rows = []
@@ -707,10 +708,29 @@ def render_tab_review_checks(
             f"CRN vs.\\ independent rollout $= {ci_m['mean']:+.1f}$ $[{ci_m['ci'][0]:+.1f}, {ci_m['ci'][1]:+.1f}]$ Elo."
         )
 
+    v4_line = ""
+    if v4_d is not None:
+        ca = v4_d["sign_aligned_clip_audit"]
+        pa = v4_d["posterior_sampler_audit"]
+        sd = v4_d["f1_search_decomposition"]
+        fl = v4_d["flops_and_rare_template_audit"]["arms"]
+        v4_line = (
+            f" Sign-aligned spurious PPO clip on \\texttt{{A3}}: {100.0 * ca['sign_aligned_mean']:.2f}\\% "
+            f"({100.0 * ca['active_share_mean']:.1f}\\% of excursions, rel.\\ grad $L_2$ diff {ca['rel_grad_l2_diff_mean']:.2f}$\\times$). "
+            f"Dynamic MACs: \\texttt{{A1}} {fl['A1_no_actcond']['total_policy_macs']:,}, "
+            f"\\texttt{{C3}} {fl['C3_combo_only_no_res']['total_policy_macs']:,}, "
+            f"\\texttt{{F1}} {fl['F1_full']['total_policy_macs']:,}. "
+            f"Small-state posterior audit ({pa['n_states']} states): "
+            f"$\\mathrm{{TV}}(q_{{\\text{{unif}}}}, P_{{\\text{{filt}}}})={pa['tv_distance_mean']:.3f}$, "
+            f"top-1 agree {100.0 * pa['top1_agreement_rate']:.1f}\\%. "
+            f"\\texttt{{win\\_first}} vs.\\ \\texttt{{margin}} W/D/L parity: "
+            f"{100.0 * sd['winfirst_vs_margin_wdl_agree_rate']:.1f}\\%."
+        )
+
     return rf"""% Auto-generated by tools/make_paper_figures.py
 \begin{{table}}[t]
 \centering
-\caption{{Per-seed E2 $\Delta$Elo vs.\ \texttt{{F1\_full}} ($df=2$ Student-$t$ 95\% CI, $t_{{0.975,2}}=4.303$) and supplementary audit checks. Independent pure-Python vs.\ C99 minimax parity: {sp['matches']}/{sp['total_compared']} ({100.0 * sp['parity_rate']:.1f}\%). Single-world CRN correlation ({crn_a['n_states_valid']} states $\times$ {crn_a['worlds_per_state']} worlds): $\bar{{\rho}}={crn_a['mean_rho']:+.3f}$ (median {crn_a['median_rho']:+.3f}, p10 {crn_a['p10_rho']:+.3f}, p90 {crn_a['p90_rho']:+.3f}, negative on {100.0 * crn_a['frac_negative_rho']:.1f}\% of states, pooled exact ratio {crn_a['pooled_exact_ratio']:.2f}$\times$). {eq_line}}}
+\caption{{Per-seed E2 $\Delta$Elo vs.\ \texttt{{F1\_full}} ($df=2$ Student-$t$ 95\% CI, $t_{{0.975,2}}=4.303$) and supplementary audit checks. Independent pure-Python vs.\ C99 minimax parity: {sp['matches']}/{sp['total_compared']} ({100.0 * sp['parity_rate']:.1f}\%). Single-world CRN correlation ({crn_a['n_states_valid']} states $\times$ {crn_a['worlds_per_state']} worlds): $\bar{{\rho}}={crn_a['mean_rho']:+.3f}$ (median {crn_a['median_rho']:+.3f}, p10 {crn_a['p10_rho']:+.3f}, p90 {crn_a['p90_rho']:+.3f}, negative on {100.0 * crn_a['frac_negative_rho']:.1f}\% of states, pooled exact ratio {crn_a['pooled_exact_ratio']:.2f}$\times$). {eq_line}{v4_line}}}
 \label{{tab:review_checks}}
 \resizebox{{\textwidth}}{{!}}{{%
 \begin{{tabular}}{{lrrrrrr}}
@@ -718,6 +738,97 @@ def render_tab_review_checks(
 Arm vs.\ \texttt{{F1\_full}} & Seed 1 & Seed 2 & Seed 3 & Mean & Seed SD & $df=2$ Student-$t$ 95\% CI \\
 \midrule
 {seed_rows_str}
+\bottomrule
+\end{{tabular}}%
+}}
+\end{{table}}
+"""
+
+
+def render_tab_tier2_controls(tier2: dict[str, Any]) -> str:
+    duels = tier2["duels_vs_f1"]
+    tel = tier2["telemetry"]
+    arm_labels = (
+        ("C1_flat_no_suitmask", r"\texttt{C1\_flat\_no\_suitmask} (\texttt{deep\_lnres}, no mask)"),
+        ("C2_ratio_mask_only", r"\texttt{C2\_ratio\_mask\_only} (ratio mask, unmasked ent)"),
+        ("C3_combo_only_no_res", r"\texttt{C3\_combo\_only\_no\_res} (no \texttt{dyn\_proj})"),
+        ("C4_legal_lambda1", r"\texttt{C4\_legal\_lambda1} (obs critic, $\lambda{=}1.0$)"),
+        ("C5_oracle_lambda095", r"\texttt{C5\_oracle\_lambda095} (oracle critic, $\lambda{=}0.95$)"),
+    )
+    arm_rows = []
+    for aid, label in arm_labels:
+        d = duels[aid]
+        cb = d["combined_bootstrap"]["combined"]
+        ed = cb["elo_diff"]
+        wr = 100.0 * cb["winrate"]["mean"]
+        st = d["student_t_95"]
+        tlist = tel[aid]
+        ent_suit = _mean([m["ent_suit"] for m in tlist])
+        clip = _mean([m["mean_clipfrac"] for m in tlist])
+        sp_clip = _mean([m["mean_spurious_inert_clipfrac"] for m in tlist])
+        ev = _mean([m["explained_variance"] for m in tlist])
+        arm_rows.append(
+            f"{label} & ${ed['mean']:+.1f}$ $[{ed['ci'][0]:+.1f}, {ed['ci'][1]:+.1f}]$ & "
+            f"$[{st['ci_low']:+.1f}, {st['ci_high']:+.1f}]$ & {wr:.1f}\\% & {st['sd']:.1f} & "
+            f"{ent_suit:.3f} & {clip:.4f} & {sp_clip:.4f} & {ev:.3f} \\\\"
+        )
+
+    bridge_rows = []
+    for d in tier2["bridge_duels"].values():
+        st = d["student_t_95"]
+        lbl = _tex_escape(d["label"])
+        elos = d["per_seed_elo_diff"]
+        bridge_rows.append(
+            f"{lbl} & ${elos[0]:+.1f}, {elos[1]:+.1f}, {elos[2]:+.1f}$ & "
+            f"${st['mean']:+.1f}$ & {st['sd']:.1f} & $[{st['ci_low']:+.1f}, {st['ci_high']:+.1f}]$ \\\\"
+        )
+    fac = tier2.get("factorial_2x2") or {}
+    for name, key in (
+        (r"2$\times$2 ActCond$\times$SuitMask: Main ActCond", "main_effect_actcond"),
+        (r"2$\times$2 ActCond$\times$SuitMask: Main SuitMask", "main_effect_suitmask"),
+        (r"2$\times$2 ActCond$\times$SuitMask: Interaction", "interaction_actcond_x_suitmask"),
+    ):
+        if key in fac:
+            st = fac[key]
+            bridge_rows.append(
+                f"{name} & --- & ${st['mean']:+.1f}$ & {st['sd']:.1f} & $[{st['ci_low']:+.1f}, {st['ci_high']:+.1f}]$ \\\\"
+            )
+    ctde = tier2.get("ctde_2x2") or {}
+    for name, key in (
+        (r"2$\times$2 CTDE: Main Oracle Critic", "main_effect_oracle"),
+        (r"2$\times$2 CTDE: Main GAE $\lambda{=}1.0$", "main_effect_lambda1"),
+        (r"2$\times$2 CTDE: Interaction Oracle$\times\lambda{=}1.0$", "interaction_oracle_x_lambda1"),
+    ):
+        if key in ctde:
+            st = ctde[key]
+            bridge_rows.append(
+                f"{name} & --- & ${st['mean']:+.1f}$ & {st['sd']:.1f} & $[{st['ci_low']:+.1f}, {st['ci_high']:+.1f}]$ \\\\"
+            )
+
+    arm_rows_str = "\n".join(arm_rows)
+    bridge_rows_str = "\n".join(bridge_rows)
+    return rf"""% Auto-generated by tools/make_paper_figures.py
+\begin{{table}}[t]
+\centering
+\caption{{Tier-2 orthogonal control suite (5 arms $\times$ 3 seeds at 20M steps; 39 paired duels $\times$ 1,200 deals = 93,600 games). Top: Tier-2 arms vs.\ \texttt{{F1\_full}}. Bottom: Single-factor bridge contrasts and $2\times 2$ factorial main effects / interactions with $df=2$ Student-$t$ 95\% CIs.}}
+\label{{tab:tier2_controls}}
+\resizebox{{\textwidth}}{{!}}{{%
+\begin{{tabular}}{{lrrrrrrrr}}
+\toprule
+Arm vs.\ \texttt{{F1\_full}} & $\Delta$Elo [Deal CI] & Seed $t$-CI ($df{{=}}2$) & WR & SD & $H_{{\text{{suit}}}}$ & Clip & Spurious & EV \\\\
+\midrule
+{arm_rows_str}
+\bottomrule
+\end{{tabular}}%
+}}
+
+\vspace{{1.2ex}}
+\resizebox{{\textwidth}}{{!}}{{%
+\begin{{tabular}}{{lrrrr}}
+\toprule
+Orthogonal Contrast / Factorial Term & Seed Elos ($s_1, s_2, s_3$) & Mean $\Delta$Elo & SD & $df=2$ Student-$t$ 95\% CI \\\\
+\midrule
+{bridge_rows_str}
 \bottomrule
 \end{{tabular}}%
 }}
@@ -738,6 +849,9 @@ def build_all_outputs(artifacts_dir: Path) -> dict[str, str]:
     crn_a = _load_json(rc_dir / "crn_audit.json")
     eq_path = rc_dir / "equal_compute_search.json"
     eq_s = _load_json(eq_path) if eq_path.is_file() else None
+    v4_path = rc_dir / "v4_diagnostics.json"
+    v4_d = _load_json(v4_path) if v4_path.is_file() else None
+    tier2 = _load_json(artifacts_dir / "tier2/summary.json")
 
     fig_e5, tab_e5 = render_e5_placement(e5)
     return {
@@ -749,7 +863,8 @@ def build_all_outputs(artifacts_dir: Path) -> dict[str, str]:
         "tab_e2_ablations.tex": render_tab_e2_ablations(e2),
         "tab_e3c_endgame.tex": render_tab_e3c_endgame(e3),
         "tab_e4_3p.tex": render_tab_e4_3p(e4),
-        "tab_review_checks.tex": render_tab_review_checks(e2, sp, crn_a, eq_s),
+        "tab_review_checks.tex": render_tab_review_checks(e2, sp, crn_a, eq_s, v4_d),
+        "tab_tier2_controls.tex": render_tab_tier2_controls(tier2),
         "fig_e5_placement.tex": fig_e5,
         "tab_e5_placement.tex": tab_e5,
     }

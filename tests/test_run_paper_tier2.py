@@ -21,6 +21,7 @@ from tools.run_paper_ablations import (
 from tools.run_paper_review_checks import run_solver_parity
 from tools.run_paper_tier2 import (
     _load_e2_vs_f1,
+    compute_ctde_2x2,
     compute_factorial_2x2,
     main as tier2_main,
     student_t_95_ci,
@@ -103,6 +104,19 @@ def test_student_t_ci_and_factorial_2x2() -> None:
     assert math.isclose(
         fac["interaction_actcond_x_suitmask"]["mean"], -10.0, rel_tol=1e-9
     )
+
+    ctde = compute_ctde_2x2(
+        a4_vs_f1=[-10.0, -10.0, -10.0],
+        c4_vs_f1=[-18.0, -18.0, -18.0],
+        c5_vs_f1=[-14.0, -14.0, -14.0],
+        b2_vs_f1=[-26.0, -26.0, -26.0],
+    )
+    # Main oracle = 0.5 * ((-14 - -10) + (-26 - -18)) = -6.0
+    # Main lambda1 = 0.5 * ((-18 - -10) + (-26 - -14)) = -10.0
+    # Interaction = (-26 - -14) - (-18 - -10) = -4.0
+    assert math.isclose(ctde["main_effect_oracle"]["mean"], -6.0, rel_tol=1e-9)
+    assert math.isclose(ctde["main_effect_lambda1"]["mean"], -10.0, rel_tol=1e-9)
+    assert math.isclose(ctde["interaction_oracle_x_lambda1"]["mean"], -4.0, rel_tol=1e-9)
 
 
 def test_solver_parity_smoke(tmp_path: Path) -> None:

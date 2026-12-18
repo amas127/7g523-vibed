@@ -616,7 +616,6 @@ static void end_trick(NhEnvState *e, int immediate_digger) {
     e->last_player = -1;
     e->passed_in_trick_mask = 0;
     e->passed_vs_inc_mask = 0;
-    memset(e->seat_ev_cursor, 0, sizeof(e->seat_ev_cursor));
 }
 
 static void advance_turn(NhEnvState *e) {
@@ -923,6 +922,7 @@ typedef struct {
     int num_envs;
     int learner;
     double win_jump;
+    double arcsin_mix;
     NhEnvState *envs;
 } NhVecEnv;
 
@@ -931,6 +931,7 @@ SEVEN523_API NhVecEnv *nh_vec_create(int num_envs, int learner, uint64_t seed, d
     v->num_envs = num_envs;
     v->learner = learner;
     v->win_jump = win_jump;
+    v->arcsin_mix = 0.0;
     v->envs = (NhEnvState *)calloc((size_t)num_envs, sizeof(NhEnvState));
     for (int i = 0; i < num_envs; ++i) {
         rng_seed(&v->envs[i].rng, seed + (uint64_t)i + 1u);
@@ -941,6 +942,10 @@ SEVEN523_API NhVecEnv *nh_vec_create(int num_envs, int learner, uint64_t seed, d
         v->envs[i].cpairs_max = 3;
     }
     return v;
+}
+
+SEVEN523_API void nh_vec_set_arcsin_mix(NhVecEnv *v, double arcsin_mix) {
+    if (v) v->arcsin_mix = arcsin_mix;
 }
 
 SEVEN523_API void nh_vec_free(NhVecEnv *v) {
@@ -974,7 +979,9 @@ SEVEN523_API void nh_vec_load_deck(
     init_env_from_deck(e, deck);
 }
 
-static double compute_nzs_reward(const NhEnvState *e, int learner, double win_jump, double *out_rank_outcome) {
+static double compute_nzs_reward(
+    const NhEnvState *e, int learner, double win_jump, double arcsin_mix, double *out_rank_outcome
+) {
     int n = e->num_players;
     int own = e->scores[learner];
     int sum_all = 0;
@@ -987,8 +994,20 @@ static double compute_nzs_reward(const NhEnvState *e, int learner, double win_ju
     }
     double ro = (double)r_tot / (double)(n - 1);
     if (out_rank_outcome) *out_rank_outcome = ro;
-    double margin = ((double)own / (double)TOTAL_POINTS) - ((double)(sum_all - own) / ((double)(n - 1) * (double)TOTAL_POINTS));
-    return margin + win_jump * ro;
+    if (arcsin_mix <= 0.0) {
+        double margin = ((double)own / (double)TOTAL_POINTS) - ((double)(sum_all - own) / ((double)(n - 1) * (double)TOTAL_POINTS));
+        return margin + win_jump * ro;
+    }
+    double shaped_sum = 0.0;
+    for (int s = 0; s < n; ++s) {
+        if (s != learner) {
+            double d = (double)(own - e->scores[s]) / (double)TOTAL_POINTS;
+            if (d > 1.0) d = 1.0;
+            if (d < -1.0) d = -1.0;
+            shaped_sum += (1.0 - arcsin_mix) * d + arcsin_mix * (2.0 / PI_D) * asin(d);
+        }
+    }
+    return (shaped_sum / (double)(n - 1)) + win_jump * ro;
 }
 
 SEVEN523_API void nh_vec_step_learner(
@@ -1000,7 +1019,7 @@ SEVEN523_API void nh_vec_step_learner(
         env_apply_action(e, univ_tpl_actions[i], suit_actions[i]);
         e->ep_length += 1;
         if (e->done) {
-            double r = compute_nzs_reward(e, learner, v->win_jump, NULL);
+            double r = compute_nzs_reward(e, learner, v->win_jump, v->arcsin_mix, NULL);
             e->step_reward = r;
             e->ep_return += r;
         } else {
@@ -1040,7 +1059,7 @@ SEVEN523_API int nh_vec_advance_and_gather_opponents(
                 int pick = legal[rng_bounded(&e->bot_rng, (uint32_t)n_legal)];
                 env_apply_action(e, pick, -1);
                 if (e->done) {
-                    double r = compute_nzs_reward(e, learner, v->win_jump, NULL);
+                    double r = compute_nzs_reward(e, learner, v->win_jump, v->arcsin_mix, NULL);
                     e->step_reward = r;
                     e->ep_return += r;
                 }
@@ -1092,7 +1111,7 @@ SEVEN523_API void nh_vec_apply_opponent_actions(
         }
         env_apply_action(e, aid, suit);
         if (e->done) {
-            double r = compute_nzs_reward(e, learner, v->win_jump, NULL);
+            double r = compute_nzs_reward(e, learner, v->win_jump, v->arcsin_mix, NULL);
             e->step_reward = r;
             e->ep_return += r;
         }
@@ -1122,7 +1141,7 @@ SEVEN523_API void nh_vec_check_done_and_scores(
         }
         if (e->done) {
             double ro = 0.0;
-            compute_nzs_reward(e, learner, v->win_jump, &ro);
+            compute_nzs_reward(e, learner, v->win_jump, v->arcsin_mix, &ro);
             out_rank_outcomes[i] = ro;
         } else {
             out_rank_outcomes[i] = 0.0;
@@ -1375,7 +1394,7 @@ SEVEN523_API int nh_vec_async_step_and_gather(
             int pick = legal[rng_bounded(&e->bot_rng, (uint32_t)n_legal)];
             env_apply_action(e, pick, -1);
             if (e->done) {
-                double r = compute_nzs_reward(e, learner, v->win_jump, NULL);
+                double r = compute_nzs_reward(e, learner, v->win_jump, v->arcsin_mix, NULL);
                 e->step_reward = r;
                 e->ep_return += r;
             }
@@ -1479,7 +1498,7 @@ SEVEN523_API void nh_vec_apply_seat_actions(
             e->ep_length += 1;
         }
         if (e->done) {
-            double r = compute_nzs_reward(e, learner, v->win_jump, NULL);
+            double r = compute_nzs_reward(e, learner, v->win_jump, v->arcsin_mix, NULL);
             e->step_reward = r;
             e->ep_return += r;
         } else if (is_learner[k]) {

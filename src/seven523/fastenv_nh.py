@@ -104,6 +104,8 @@ def _load_nh_lib() -> ctypes.CDLL | None:
 
     lib.nh_vec_create.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_double]
     lib.nh_vec_create.restype = c_vp
+    lib.nh_vec_set_arcsin_mix.argtypes = [c_vp, ctypes.c_double]
+    lib.nh_vec_set_arcsin_mix.restype = None
     lib.nh_vec_free.argtypes = [c_vp]
     lib.nh_vec_free.restype = None
 
@@ -218,6 +220,7 @@ class FastUniversalCVecEnv:
         learner: int = 0,
         seed: int = 1,
         win_jump: float = 1.0,
+        arcsin_mix: float = 0.0,
         opponent_slots: Sequence[Sequence[Policy]] | None = None,
         pfsp: UniversalPfspTracker | None = None,
         ev_stride: int | None = None,
@@ -229,6 +232,7 @@ class FastUniversalCVecEnv:
         self.num_envs = int(num_envs)
         self.learner = int(learner)
         self.win_jump = float(win_jump)
+        self.arcsin_mix = float(arcsin_mix)
         self.tables = tuple(tables) if tables is not None else all_valid_nh_tables()
         self.table_rules: dict[tuple[int, int], Rules] = {
             (n, h): rules_for_table(n, h) for n, h in self.tables
@@ -263,6 +267,7 @@ class FastUniversalCVecEnv:
             self._opp_slots = [list(row) for row in opponent_slots]
 
         self._handle = lib.nh_vec_create(self.num_envs, self.learner, int(seed), self.win_jump)
+        lib.nh_vec_set_arcsin_mix(self._handle, self.arcsin_mix)
         self._env_nh: list[tuple[int, int]] = [(2, 7)] * self.num_envs
         self._active_member_ids: list[list[str | None]] = [
             [None] * K_MAX for _ in range(self.num_envs)
@@ -693,6 +698,8 @@ class FastUniversalCVecEnv:
         finished_infos: list[dict[str, Any]] = []
 
         while env_active.any():
+            if set(self._pid_to_policy.keys()) != known_pids:
+                bank, pid_to_bank, pid_is_greedy, known_pids = _build_bank()
             cnt = self._lib.nh_vec_async_step_and_gather(
                 self._handle,
                 self._opp_pid_grid.ctypes.data_as(c_i32_p),
@@ -760,8 +767,6 @@ class FastUniversalCVecEnv:
                     cache.reset_env(i)
                     self._configure_and_deal(i)
                 self._rebuild_policy_ids()
-                if set(self._pid_to_policy.keys()) != known_pids:
-                    bank, pid_to_bank, pid_is_greedy, known_pids = _build_bank()
 
             if cnt == 0:
                 continue
@@ -888,7 +893,6 @@ class FastUniversalCVecEnv:
                     ps = int(pending_step[i_env])
                     if ps >= 0:
                         st_rewards[ps, i_env] = 0.0
-                        prev_done[i_env] = 0.0
 
                     sp = int(step_ptr[i_env])
                     st_ego[sp, i_env] = self._g_ego[g_k]
@@ -899,6 +903,7 @@ class FastUniversalCVecEnv:
                     st_logprobs[sp, i_env] = float(lv_np[pos_j, 0])
                     st_values[sp, i_env] = float(lv_np[pos_j, 1])
                     st_dones[sp, i_env] = float(prev_done[i_env])
+                    prev_done[i_env] = 0.0
                     st_masks[sp, i_env] = self._g_mask[g_k] > 0.5
                     st_cloc[sp, i_env] = self._card_loc[g_k]
                     st_opts[sp, i_env] = self._opp_hidden_pts[g_k]

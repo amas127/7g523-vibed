@@ -20,6 +20,8 @@ from seven523.universal import (
     UNIV_PASS_ID,
     UniversalPfspTracker,
     all_valid_nh_tables,
+    arcsin_nzs_reward,
+    core_nh_tables,
     encode_universal_oracle,
     encode_universal_view,
     encode_universal_views,
@@ -95,6 +97,11 @@ def test_stratified_weights_and_parse_nh_tables() -> None:
     w_n10 = sum(w[i] for i, (n, _h) in enumerate(all_t) if n == 10)
     assert np.isclose(w_n10 / w_n2, np.sqrt(10.0) / np.sqrt(2.0))
     assert parse_nh_tables("2x7,3x7,2x7") == ((2, 7), (3, 7))
+    core_t = parse_nh_tables("core")
+    assert len(core_t) == 15
+    assert core_t == core_nh_tables()
+    assert parse_nh_tables("2..4x5..9") == core_t
+    assert parse_nh_tables("2-4x5-9") == core_t
 
 
 def test_view_rules_and_encoder_across_edge_states() -> None:
@@ -171,3 +178,21 @@ def test_terminal_win_nzs_zero_sum_and_pfsp() -> None:
     pfsp.record_pairwise("m2", 20, 80, weight=0.5)
     w = pfsp.weights(["m1", "m2"])
     assert w[1] > w[0]
+
+    # arcsin_nzs zero-sum + 2p parity + smoothed/decayed PFSP
+    for scores in [(100, 0), (50, 50), (60, 40, 0), (35, 35, 30, 0), (20, 20, 20, 20, 20)]:
+        r_arc = [arcsin_nzs_reward(scores, i, total_points=100, win_jump=1.0, arcsin_mix=0.5) for i in range(len(scores))]
+        assert np.isclose(sum(r_arc), 0.0, atol=1e-6)
+    d2 = (75 - 25) / 100.0
+    exp_n2 = 0.5 * d2 + 0.5 * (2.0 / np.pi) * np.arcsin(d2) + 1.0
+    assert np.isclose(arcsin_nzs_reward((75, 25), 0, win_jump=1.0, arcsin_mix=0.5), exp_n2)
+    assert np.isclose(arcsin_nzs_reward((75, 25), 0, arcsin_mix=0.0), terminal_win_nzs_reward((75, 25), 0))
+
+    assert np.isclose(pfsp.total_games("m1"), 0.5)
+    assert pfsp.smoothed_win_rate("m1") > 0.5 > pfsp.smoothed_win_rate("m2")
+    ws = pfsp.weights_smoothed(["m1", "m2"])
+    assert ws[1] > ws[0] >= 0.05
+    pfsp.decay(0.5)
+    assert np.isclose(pfsp.total_games("m1"), 0.25)
+    pfsp.reset_member("m1")
+    assert pfsp.total_games("m1") == 0.0
