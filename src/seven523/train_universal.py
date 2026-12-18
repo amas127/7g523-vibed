@@ -251,7 +251,12 @@ def train_universal(args: argparse.Namespace) -> Path:
     opt_params = list(agent.parameters())
     if belief_head is not None:
         opt_params.extend(belief_head.parameters())
-    optimizer = torch.optim.Adam(opt_params, lr=args.learning_rate, eps=1e-5)
+    optimizer = torch.optim.Adam(
+        opt_params,
+        lr=args.learning_rate,
+        eps=1e-5,
+        fused=(device.type == "cuda"),
+    )
 
     pfsp = UniversalPfspTracker()
     latest_pol: NeuralPolicy | None = None

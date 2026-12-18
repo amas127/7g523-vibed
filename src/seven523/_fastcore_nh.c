@@ -73,6 +73,8 @@ static uint8_t CARD_PTS[NUM_CARDS];
 static uint8_t CARD_KEY[NUM_CARDS];
 static uint64_t POINT_CARD_MASK = 0;
 static uint8_t RANK_TO_CID_BASE[NUM_RANKS];
+static float SIN_TABLE[MAX_PLAYERS + 1][MAX_PLAYERS];
+static float COS_TABLE[MAX_PLAYERS + 1][MAX_PLAYERS];
 
 typedef struct {
     uint8_t kind;
@@ -176,6 +178,14 @@ SEVEN523_API void nh_init_tables(
     RANK_TO_CID_BASE[12] = 52;
     RANK_TO_CID_BASE[13] = 53;
     RANK_TO_CID_BASE[14] = 48;
+
+    for (int n = 2; n <= MAX_PLAYERS; ++n) {
+        for (int k = 0; k < n; ++k) {
+            double ang = (2.0 * PI_D * (double)k) / (double)n;
+            SIN_TABLE[n][k] = (float)sin(ang);
+            COS_TABLE[n][k] = (float)cos(ang);
+        }
+    }
 
     N_SINGLES = N_PAIRS = N_STRAIGHTS = N_CPAIRS = N_SMALL_TRIPLES = N_BIG_BOMBS = 0;
     for (int i = 0; i < NUM_UNIV_ACTIONS; ++i) {
@@ -894,13 +904,12 @@ static void encode_univ_for_seat(
         row[24] = (float)active_ahead / active_denom;
         if (cnt_k > 0) active_ahead++;
 
-        double ang = (2.0 * PI_D * (double)k) / (double)n;
         row[25] = (k == 1) ? 1.0f : 0.0f;
         row[26] = (k == n - 1) ? 1.0f : 0.0f;
         row[27] = (float)k / (float)n;
         row[28] = (float)(n - k) / (float)n;
-        row[29] = (float)sin(ang);
-        row[30] = (float)cos(ang);
+        row[29] = SIN_TABLE[n][k];
+        row[30] = COS_TABLE[n][k];
 
         for (int r = 0; r < NUM_RANKS; ++r) {
             row[31 + r] = (float)e->played_rank_cnt[s_k][r] / 4.0f;
@@ -1319,13 +1328,12 @@ static void encode_univ_delta_for_seat(
         row[24] = (float)active_ahead / active_denom;
         if (cnt_k > 0) active_ahead++;
 
-        double ang = (2.0 * PI_D * (double)k) / (double)n;
         row[25] = (k == 1) ? 1.0f : 0.0f;
         row[26] = (k == n - 1) ? 1.0f : 0.0f;
         row[27] = (float)k / (float)n;
         row[28] = (float)(n - k) / (float)n;
-        row[29] = (float)sin(ang);
-        row[30] = (float)cos(ang);
+        row[29] = SIN_TABLE[n][k];
+        row[30] = COS_TABLE[n][k];
 
         for (int r = 0; r < NUM_RANKS; ++r) {
             row[31 + r] = (float)e->played_rank_cnt[s_k][r] / 4.0f;
@@ -1534,5 +1542,247 @@ SEVEN523_API void nh_vec_get_env_full_events(
             | (((int64_t)(pr->went_out & 1)) << 19);
         out_ev_records[t * 2 + 0] = (int64_t)pr->card_bits;
         out_ev_records[t * 2 + 1] = w1;
+    }
+}
+
+SEVEN523_API int nh_vec_get_batch_full_events(
+    const NhVecEnv *v,
+    int count,
+    const int32_t *env_ids,
+    const int32_t *step_ptrs,
+    int num_envs,
+    int ev_stride,
+    int64_t *st_ev_r,
+    int64_t *st_ev_l
+) {
+    int seat = v->learner;
+    int max_flen = 1;
+    for (int k = 0; k < count; ++k) {
+        int i_env = env_ids[k];
+        int sp = step_ptrs[k];
+        const NhEnvState *e = &v->envs[i_env];
+        int n = e->num_players;
+        int t_len = (int)e->play_len;
+        int start = (t_len > MAX_EVENTS) ? (t_len - MAX_EVENTS) : 0;
+        int ev_cnt = t_len - start;
+        size_t slot = (size_t)sp * (size_t)num_envs + (size_t)i_env;
+        st_ev_l[slot] = (int64_t)ev_cnt;
+        if (ev_cnt > max_flen) max_flen = ev_cnt;
+        int copy_lim = ev_cnt < ev_stride ? ev_cnt : ev_stride;
+        int64_t *dst = st_ev_r + slot * (size_t)ev_stride * 2u;
+        for (int t = 0; t < copy_lim; ++t) {
+            const PlayRec *pr = &e->plays[start + t];
+            int rel = ((int)pr->seat - seat + n) % n;
+            int64_t w1 = ((int64_t)(rel & 0xF))
+                | (((int64_t)(n & 0xF)) << 4)
+                | (((int64_t)(pr->kind_id & 0x7)) << 8)
+                | (((int64_t)(pr->size & 0x3F)) << 11)
+                | (((int64_t)(pr->is_pass & 1)) << 17)
+                | (((int64_t)(pr->opens_trick & 1)) << 18)
+                | (((int64_t)(pr->went_out & 1)) << 19);
+            dst[t * 2 + 0] = (int64_t)pr->card_bits;
+            dst[t * 2 + 1] = w1;
+        }
+    }
+    return max_flen;
+}
+
+/* Exact legacy OBS_VERSION=5 encoder (119 + 21*n floats) for C99 evaluation. */
+static void encode_obs_v5_for_seat(const NhEnvState *e, int seat, float *out_obs) {
+    int n = e->num_players;
+    int h = e->hand_size;
+    int obs_dim = 119 + 21 * n;
+    float total_pts = (float)TOTAL_POINTS;
+    memset(out_obs, 0, (size_t)obs_dim * sizeof(float));
+
+    uint64_t hand = e->hands[seat];
+    uint64_t rem = hand;
+    while (rem) {
+        int cid = __builtin_ctzll(rem);
+        out_obs[cid] = 1.0f;
+        rem &= rem - 1;
+    }
+    if (e->inc_kind >= 0) {
+        out_obs[54 + e->inc_top_rank] = 1.0f;
+        if (e->inc_top_suit >= 0) out_obs[69 + e->inc_top_suit] = 1.0f;
+        out_obs[73 + e->inc_kind] = 1.0f;
+        out_obs[79] = (float)e->inc_size / (float)h;
+    }
+    out_obs[80] = (float)(NUM_CARDS - e->draw_pos) / (float)NUM_CARDS;
+
+    int off = 81;
+    int scores_sum = 0;
+    for (int k = 0; k < n; ++k) {
+        int s_k = (seat + k) % n;
+        int sc = e->scores[s_k];
+        scores_sum += sc;
+        out_obs[off + k] = (float)sc / total_pts;
+    }
+    off += n;
+    for (int k = 1; k < n; ++k) {
+        int s_k = (seat + k) % n;
+        out_obs[off + (k - 1)] = (float)popcount64(e->hands[s_k]) / (float)h;
+    }
+    off += (n - 1);
+    for (int k = 1; k < n; ++k) {
+        int s_k = (seat + k) % n;
+        uint8_t rev = e->revealed[s_k];
+        out_obs[off + CARD_RANK[rev]] = 1.0f;
+        if (CARD_SUIT[rev] >= 0) out_obs[off + 15 + CARD_SUIT[rev]] = 1.0f;
+        off += 19;
+    }
+    out_obs[off++] = (float)e->trick_points / total_pts;
+    out_obs[off++] = (float)(TOTAL_POINTS - scores_sum - e->trick_points) / total_pts;
+    out_obs[off++] = (float)hand_points(hand) / total_pts;
+
+    uint64_t unseen = (~(hand | e->revealed_bits | e->played_bits | e->trick_bits)) & MASK54;
+    while (unseen) {
+        int cid = __builtin_ctzll(unseen);
+        out_obs[off + cid] = 1.0f;
+        unseen &= unseen - 1;
+    }
+    off += NUM_CARDS;
+    out_obs[off] = (e->last_player >= 0) ? ((float)(e->last_player + 1) / (float)n) : 0.0f;
+}
+
+SEVEN523_API void nh_vec_eval_load_chunk(
+    NhVecEnv *v,
+    int count,
+    int num_players,
+    int hand_size,
+    int straight_max,
+    int cpairs_max,
+    const uint8_t *decks_54,
+    const uint64_t *bot_seeds
+) {
+    for (int i = 0; i < count; ++i) {
+        NhEnvState *e = &v->envs[i];
+        e->num_players = (uint8_t)num_players;
+        e->hand_size = (uint8_t)hand_size;
+        e->straight_max = (uint8_t)straight_max;
+        e->cpairs_max = (uint8_t)cpairs_max;
+        rng_seed(&e->bot_rng, bot_seeds[i]);
+        init_env_from_deck(e, decks_54 + (size_t)i * NUM_CARDS);
+    }
+}
+
+SEVEN523_API void nh_vec_eval_step_and_gather(
+    NhVecEnv *v,
+    int count,
+    const int32_t *seat_pids,
+    const uint8_t *pid_kind,
+    int obs_v5_dim,
+    int ev_stride,
+    int *out_n_univ,
+    int32_t *u_env_ids,
+    int32_t *u_seats,
+    int32_t *u_pids,
+    float *u_ego,
+    float *u_opp_f,
+    uint8_t *u_opp_m,
+    int64_t *u_delta_ev,
+    int64_t *u_delta_lens,
+    uint8_t *u_mask_u8,
+    int *out_n_v5,
+    int32_t *v5_env_ids,
+    int32_t *v5_pids,
+    float *v5_obs,
+    uint8_t *v5_mask_u8,
+    int64_t *out_random_moves
+) {
+    int nu = 0;
+    int nv5 = 0;
+    int64_t rmoves = 0;
+    uint8_t mask_bits[NUM_UNIV_ACTIONS];
+    uint16_t legal[NUM_UNIV_ACTIONS];
+
+    for (int i = 0; i < count; ++i) {
+        NhEnvState *e = &v->envs[i];
+        while (!e->done) {
+            int seat = e->current;
+            int pid = seat_pids[i * MAX_PLAYERS + seat];
+            if (pid == 0) {
+                compute_mask_bits(e, seat, mask_bits);
+                int n_legal = 0;
+                for (int a = 0; a < NUM_UNIV_ACTIONS; ++a) {
+                    if (mask_bits[a]) legal[n_legal++] = (uint16_t)a;
+                }
+                int pick = legal[rng_bounded(&e->bot_rng, (uint32_t)n_legal)];
+                env_apply_action(e, pick, -1);
+                rmoves++;
+                continue;
+            }
+            uint8_t kind = pid_kind[pid];
+            compute_mask_bits(e, seat, mask_bits);
+            if (kind == 1) {
+                u_env_ids[nu] = i;
+                u_seats[nu] = seat;
+                u_pids[nu] = pid;
+                int cursor = (int)e->seat_ev_cursor[seat];
+                encode_univ_delta_for_seat(
+                    e,
+                    seat,
+                    cursor,
+                    u_ego + (size_t)nu * EGO_DIM,
+                    u_opp_f + (size_t)nu * MAX_OPPS * OPP_FEAT_DIM,
+                    u_opp_m + (size_t)nu * MAX_OPPS,
+                    u_delta_ev + (size_t)nu * (size_t)ev_stride * 2u,
+                    u_delta_lens + nu,
+                    ev_stride
+                );
+                e->seat_ev_cursor[seat] = e->play_len;
+                memcpy(u_mask_u8 + (size_t)nu * NUM_UNIV_ACTIONS, mask_bits, NUM_UNIV_ACTIONS);
+                nu++;
+            } else {
+                v5_env_ids[nv5] = i;
+                v5_pids[nv5] = pid;
+                encode_obs_v5_for_seat(e, seat, v5_obs + (size_t)nv5 * (size_t)obs_v5_dim);
+                memcpy(v5_mask_u8 + (size_t)nv5 * NUM_UNIV_ACTIONS, mask_bits, NUM_UNIV_ACTIONS);
+                nv5++;
+            }
+            break;
+        }
+    }
+    *out_n_univ = nu;
+    *out_n_v5 = nv5;
+    *out_random_moves = rmoves;
+}
+
+SEVEN523_API int nh_vec_eval_apply_actions(
+    NhVecEnv *v,
+    int count,
+    const int32_t *env_ids,
+    const int32_t *univ_tpl_actions,
+    const int32_t *suit_actions
+) {
+    int illegal = 0;
+    uint8_t mask_bits[NUM_UNIV_ACTIONS];
+    for (int k = 0; k < count; ++k) {
+        int i = env_ids[k];
+        NhEnvState *e = &v->envs[i];
+        int aid = univ_tpl_actions[k];
+        int suit = suit_actions[k];
+        compute_mask_bits(e, e->current, mask_bits);
+        if (aid < 0 || aid >= NUM_UNIV_ACTIONS || !mask_bits[aid]) {
+            illegal++;
+            continue;
+        }
+        env_apply_action(e, aid, suit);
+    }
+    return illegal;
+}
+
+SEVEN523_API void nh_vec_eval_get_scores(
+    const NhVecEnv *v,
+    int count,
+    int32_t *out_scores_10,
+    uint8_t *out_dones
+) {
+    for (int i = 0; i < count; ++i) {
+        const NhEnvState *e = &v->envs[i];
+        out_dones[i] = e->done;
+        for (int s = 0; s < MAX_PLAYERS; ++s) {
+            out_scores_10[i * MAX_PLAYERS + s] = (s < e->num_players) ? (int32_t)e->scores[s] : 0;
+        }
     }
 }

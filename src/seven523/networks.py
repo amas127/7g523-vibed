@@ -36,6 +36,7 @@ from .rules import DEFAULT_RULES, Rules
 from .universal import (
     NUM_UNIV_TEMPLATES,
     encode_universal_views,
+    local_to_univ,
     project_mask_to_univ,
     univ_to_local,
     validate_universal_view,
@@ -1955,6 +1956,18 @@ class NeuralPolicy:
             if self._is_universal
             else np.empty(self.agent.obs_dim, dtype=np.float32)
         )
+        self._univ_rules_cache: dict[Rules, tuple[tuple[int, ...], tuple[int, ...], int, torch.Tensor]] = {}
+
+    def _univ_tables_for(self, r: Rules) -> tuple[tuple[int, ...], tuple[int, ...], int, torch.Tensor]:
+        cached = self._univ_rules_cache.get(r)
+        if cached is None:
+            l2u = local_to_univ(r)
+            u2l = univ_to_local(r)
+            loc_mask = (1 << len(l2u)) - 1
+            active_t = torch.tensor(sorted(set(l2u)), dtype=torch.long, device=self.device)
+            cached = (l2u, u2l, loc_mask, active_t)
+            self._univ_rules_cache[r] = cached
+        return cached
 
     def _validate_legacy_rules(self, view: View) -> Rules:
         r = view.rules if view.rules is not None else self.rules
@@ -1969,24 +1982,39 @@ class NeuralPolicy:
 
     def _act_universal_batch(self, views: Sequence[View]) -> list[tuple[int, int | None]]:
         eff_rules: list[Rules] = []
-        masks_np = np.empty((len(views), NUM_UNIV_TEMPLATES), dtype=np.bool_)
+        masks_np = np.zeros((len(views), NUM_UNIV_TEMPLATES), dtype=np.bool_)
+        first_r: Rules | None = None
+        same_rules = True
         for i, v in enumerate(views):
             r = validate_universal_view(v, self.rules)
-            loc_len = len(catalog_for(r))
-            if (int(v.mask) & ((1 << loc_len) - 1)) == 0:
+            l2u, _, loc_mask, _ = self._univ_tables_for(r)
+            m = int(v.mask) & loc_mask
+            if m == 0:
                 raise ValueError("NeuralPolicy was asked to act with no legal action")
             eff_rules.append(r)
-            masks_np[i] = project_mask_to_univ(v.mask, r)[:NUM_UNIV_TEMPLATES]
+            if first_r is None:
+                first_r = r
+            elif r != first_r:
+                same_rules = False
+            row = masks_np[i]
+            while m:
+                lsb = m & -m
+                row[l2u[lsb.bit_length() - 1]] = True
+                m ^= lsb
 
         enc = encode_universal_views(views, fallback_rules=self.rules)
+        k_w = (first_r.num_players - 1) if (same_rules and first_r is not None) else enc["opp_feats"].shape[1]
+        active_tpl_t = self._univ_tables_for(first_r)[3] if (same_rules and first_r is not None) else None
         ego = torch.from_numpy(enc["ego"]).to(self.device)
-        opp_feats = torch.from_numpy(enc["opp_feats"]).to(self.device)
-        opp_mask = torch.from_numpy(enc["opp_mask"]).to(self.device)
+        opp_feats = torch.from_numpy(enc["opp_feats"][:, :k_w]).to(self.device)
+        opp_mask = torch.from_numpy(enc["opp_mask"][:, :k_w]).to(self.device)
         ev_rec = torch.from_numpy(enc["event_records"]).to(self.device)
         ev_len = torch.from_numpy(enc["event_lengths"]).to(self.device)
         head0_mask = torch.from_numpy(masks_np).to(self.device)
 
-        logits = self.agent.policy_logits(ego, opp_feats, opp_mask, ev_rec, ev_len)
+        logits = self.agent.policy_logits(
+            ego, opp_feats, opp_mask, ev_rec, ev_len, active_tpl_idx=active_tpl_t
+        )
         n0 = NUM_UNIV_TEMPLATES
         head0_logits = logits[:, :n0].masked_fill(~head0_mask, -1e8)
         if self.sample:
@@ -2005,11 +2033,19 @@ class NeuralPolicy:
             c1_list = logits[:, n0 : n0 + 4].argmax(dim=1).tolist()
 
         out: list[tuple[int, int | None]] = []
-        for r, u_id, s_id in zip(eff_rules, u_list, c1_list):
-            loc_id = univ_to_local(r)[u_id]
-            if loc_id < 0:
-                raise RuntimeError(f"universal template {u_id} is not representable in {r!r}")
-            out.append((loc_id, s_id))
+        if same_rules and first_r is not None:
+            u2l = self._univ_tables_for(first_r)[1]
+            for u_id, s_id in zip(u_list, c1_list):
+                loc_id = u2l[u_id]
+                if loc_id < 0:
+                    raise RuntimeError(f"universal template {u_id} is not representable in {first_r!r}")
+                out.append((loc_id, s_id))
+        else:
+            for r, u_id, s_id in zip(eff_rules, u_list, c1_list):
+                loc_id = self._univ_tables_for(r)[1][u_id]
+                if loc_id < 0:
+                    raise RuntimeError(f"universal template {u_id} is not representable in {r!r}")
+                out.append((loc_id, s_id))
         return out
 
     @torch.inference_mode()

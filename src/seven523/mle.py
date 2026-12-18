@@ -482,7 +482,7 @@ class MleFit:
 
 @dataclass(frozen=True, slots=True)
 class _Pair:
-    """One seat-pair likelihood term with the fixed homoscedastic scale ``s``."""
+    """One (possibly aggregated) seat-pair likelihood term with scale ``s``."""
 
     first: int  # free-parameter index, or -1 for an anchor
     second: int
@@ -490,6 +490,7 @@ class _Pair:
     second_mu: float
     s: float
     kind: int  # +1 first wins, -1 second wins, 0 tie
+    weight: float = 1.0
 
 
 def _clean_tie_terms(
@@ -631,6 +632,54 @@ def _tie_terms(
     return _clean_tie_terms(log_p, ld, ldd, le, lee, lde)
 
 
+def _evaluate_value_only(
+    x: Sequence[float],
+    t: float,
+    pairs: Sequence[_Pair],
+    prior_mean: Sequence[float],
+    prior_precision: Sequence[float],
+    *,
+    estimate_eps: bool,
+    fixed_eps: float,
+) -> float:
+    """Scalar negative MAP objective for Armijo line search (skips grad/Hessian)."""
+    log_likelihood = 0.0
+    eps = math.exp(t) if estimate_eps else fixed_eps
+    for pair in pairs:
+        first, second = pair.first, pair.second
+        mu_first = x[first] if first >= 0 else pair.first_mu
+        mu_second = x[second] if second >= 0 else pair.second_mu
+        d = mu_first - mu_second
+        if not math.isfinite(d):
+            d = math.copysign(_TAIL_CUTOFF, d) if math.isinf(d) else 0.0
+        w = pair.weight
+        if pair.kind > 0:
+            log_p = _log_gaussian_cdf((d - eps) / pair.s)
+        elif pair.kind < 0:
+            log_p = _log_gaussian_cdf((-d - eps) / pair.s)
+        else:
+            s = pair.s
+            a = _clip_tail((eps - d) / s)
+            b = _clip_tail((-eps - d) / s)
+            width = 2.0 * eps / s
+            if width > 2.0 * _TAIL_CUTOFF:
+                width = 2.0 * _TAIL_CUTOFF
+            if width <= 0.0:
+                log_p = -math.inf
+            else:
+                middle = 0.5 * (a + b)
+                if width * (abs(middle) + 1.0) <= _NARROW_WIDTH:
+                    log_p = _density_expansion_log_p(middle, width)
+                else:
+                    log_p = _log_cdf_diff(a, b)
+        log_likelihood += w * log_p
+    value = -log_likelihood
+    for index in range(len(x)):
+        offset = x[index] - prior_mean[index]
+        value += 0.5 * prior_precision[index] * offset * offset
+    return value
+
+
 def _evaluate(
     x: Sequence[float],
     t: float,
@@ -658,6 +707,7 @@ def _evaluate(
             # Finite anchors whose difference overflows float: clamp to the
             # documented tail window so the tail helpers stay total.
             d = math.copysign(_TAIL_CUTOFF, d) if math.isinf(d) else 0.0
+        w = pair.weight
         le = lde = 0.0
         if pair.kind > 0:
             log_p, first_derivative, second_derivative = _decisive_terms(
@@ -668,7 +718,7 @@ def _evaluate(
             ldd = second_derivative
             lee = second_derivative
             lde = -second_derivative
-            log_likelihood += log_p
+            log_likelihood += w * log_p
         elif pair.kind < 0:
             log_p, first_derivative, second_derivative = _decisive_terms(
                 (-d - eps) / pair.s, pair.s
@@ -678,7 +728,7 @@ def _evaluate(
             ldd = second_derivative
             lee = second_derivative
             lde = second_derivative
-            log_likelihood += log_p
+            log_likelihood += w * log_p
         else:
             log_p, ld, ldd, le, lee, lde = _tie_terms(
                 (eps - d) / pair.s,
@@ -686,7 +736,13 @@ def _evaluate(
                 pair.s,
                 2.0 * eps / pair.s,
             )
-            log_likelihood += log_p
+            log_likelihood += w * log_p
+        if w != 1.0:
+            ld *= w
+            ldd *= w
+            le *= w
+            lee *= w
+            lde *= w
         if first >= 0:
             grad[first] -= ld
             hess[first][first] -= ldd
@@ -739,11 +795,50 @@ def _solve(matrix: Sequence[Sequence[float]], rhs: Sequence[float]) -> list[floa
     return x
 
 
+def _cholesky_solve(lower: Sequence[Sequence[float]], rhs: Sequence[float]) -> list[float]:
+    """Solve ``(L @ L.T) @ x = rhs`` from lower Cholesky factor ``L`` in ``O(n^2)``."""
+    n = len(rhs)
+    y = [0.0] * n
+    for i in range(n):
+        row = lower[i]
+        total = rhs[i] - _accurate_sum(row[k] * y[k] for k in range(i))
+        diag = row[i]
+        if abs(diag) < _PIVOT_FLOOR:
+            raise ValueError("singular Cholesky factor")
+        y[i] = total / diag
+    x = [0.0] * n
+    for i in range(n - 1, -1, -1):
+        total = y[i] - _accurate_sum(lower[k][i] * x[k] for k in range(i + 1, n))
+        x[i] = total / lower[i][i]
+    return x
+
+
 def _inverse_diagonal(matrix: Sequence[Sequence[float]]) -> list[float]:
-    """Diagonal of ``matrix ** -1`` by Gauss-Jordan elimination."""
+    """Diagonal of ``matrix ** -1`` (Cholesky fast-path, Gauss-Jordan fallback)."""
     n = len(matrix)
     if n == 0:
         return []
+    lower = _cholesky(matrix)
+    if lower is not None:
+        # For SPD A = L L^T, (A^-1)_{ii} = ||(L^-1)[:, i]||_2^2.
+        inv_diag = [0.0] * n
+        for col in range(n):
+            diag_c = lower[col][col]
+            if abs(diag_c) < _PIVOT_FLOOR:
+                break
+            v_col = [0.0] * n
+            v_col[col] = 1.0 / diag_c
+            acc = v_col[col] * v_col[col]
+            for row in range(col + 1, n):
+                l_row = lower[row]
+                s_val = -_accurate_sum(l_row[k] * v_col[k] for k in range(col, row))
+                val = s_val / l_row[row]
+                v_col[row] = val
+                acc += val * val
+            inv_diag[col] = acc
+        else:
+            if all(math.isfinite(d) and d > 0.0 for d in inv_diag):
+                return inv_diag
     a = [
         list(row) + [1.0 if row_index == col else 0.0 for col in range(n)]
         for row_index, row in enumerate(matrix)
@@ -801,10 +896,11 @@ def _newton_step(
         damped = [list(row) for row in hess]
         for index in range(n):
             damped[index][index] += augment
-        if _cholesky(damped) is None:
+        lower = _cholesky(damped)
+        if lower is None:
             continue
         try:
-            step = _solve(damped, [-entry for entry in grad])
+            step = _cholesky_solve(lower, [-entry for entry in grad])
         except ValueError:
             continue
         slope = _accurate_sum(entry * move for entry, move in zip(grad, step))
@@ -839,12 +935,14 @@ def _initial_draw_margin(pairs: Sequence[_Pair]) -> float:
     """Observed-tie-rate starting point for the jointly estimated margin."""
     if not pairs:
         return _EPS_FLOOR
-    ties = sum(1 for pair in pairs if pair.kind == 0)
-    tie_rate = min(ties / len(pairs), 0.999)
+    count = _accurate_sum(pair.weight for pair in pairs)
+    if count <= 0.0:
+        return _EPS_FLOOR
+    ties = _accurate_sum(pair.weight for pair in pairs if pair.kind == 0)
+    tie_rate = min(ties / count, 0.999)
     # Scale before summing: ``math.fsum`` of large finite ``s`` values would
     # otherwise raise ``OverflowError`` ('intermediate overflow in fsum').
-    count = len(pairs)
-    s_mean = _accurate_sum(pair.s / count for pair in pairs)
+    s_mean = _accurate_sum(pair.s * (pair.weight / count) for pair in pairs)
     quantile = _gaussian_ppf(0.5 * (1.0 + tie_rate))
     return max(s_mean * quantile, _EPS_FLOOR)
 
@@ -897,7 +995,7 @@ def fit_mle(
     Errors: ``ValueError`` for a non-finite anchor, a prior for a pinned
     anchor, an invalid prior or an invalid ``config``.
     """
-    games = tuple(sorted(games, key=lambda game: (game.seed, game.seats, game.scores)))
+    games = tuple(games)
     anchors = dict(anchors)
     for id_, value in anchors.items():
         if isinstance(value, bool) or not isinstance(value, (int, float)):
@@ -927,33 +1025,82 @@ def fit_mle(
     # pair, and a prior sigma enters only the MAP penalty below.
     pair_s = _pair_scale(config.beta)
 
-    pairs: list[_Pair] = []
+    # Sufficient-statistic compression: aggregate identical unordered seat pairs
+    # in one pass, then sort the unique canonical keys so the arithmetic is
+    # bit-for-bit independent of input game order while reducing Newton evals
+    # from O(games) to O(unique pairs).
+    pair_counts: dict[tuple[int, int, float, float], list[int]] = {}
+    n_free = len(free_ids)
+    anchor_wins = [0] * n_free
+    anchor_nonwins = [0] * n_free
+    n_pairs = 0
+    n_ties = 0
+    idx_get = index.get
+    anc_get = anchors.get
+
     for game in games:
         seats = game.seats
-        for first in range(len(seats)):
-            for second in range(first + 1, len(seats)):
-                left, right = seats[first], seats[second]
-                if game.scores[first] > game.scores[second]:
+        scores = game.scores
+        n_seats = len(seats)
+        for first in range(n_seats):
+            left = seats[first]
+            sc_l = scores[first]
+            i_l = idx_get(left, -1)
+            mu_l = 0.0 if i_l >= 0 else anc_get(left, 0.0)
+            for second in range(first + 1, n_seats):
+                right = seats[second]
+                sc_r = scores[second]
+                i_r = idx_get(right, -1)
+                mu_r = 0.0 if i_r >= 0 else anc_get(right, 0.0)
+                n_pairs += 1
+                if sc_l > sc_r:
                     kind = 1
-                elif game.scores[first] < game.scores[second]:
+                elif sc_l < sc_r:
                     kind = -1
                 else:
                     kind = 0
-                pairs.append(
-                    _Pair(
-                        first=index.get(left, -1),
-                        second=index.get(right, -1),
-                        first_mu=anchors.get(left, 0.0),
-                        second_mu=anchors.get(right, 0.0),
-                        s=pair_s,
-                        kind=kind,
-                    )
-                )
+                    n_ties += 1
+                # Track free-vs-anchor separation record in the same single pass
+                if i_l >= 0 and i_r < 0:
+                    if kind > 0:
+                        anchor_wins[i_l] += 1
+                    else:
+                        anchor_nonwins[i_l] += 1
+                elif i_r >= 0 and i_l < 0:
+                    if kind < 0:
+                        anchor_wins[i_r] += 1
+                    else:
+                        anchor_nonwins[i_r] += 1
+                # Canonical unordered-pair key (swap flips kind sign)
+                if (i_l, mu_l) <= (i_r, mu_r):
+                    key = (i_l, i_r, mu_l, mu_r)
+                else:
+                    key = (i_r, i_l, mu_r, mu_l)
+                    kind = -kind
+                bucket = pair_counts.get(key)
+                if bucket is None:
+                    bucket = [0, 0, 0]
+                    pair_counts[key] = bucket
+                if kind > 0:
+                    bucket[0] += 1
+                elif kind < 0:
+                    bucket[1] += 1
+                else:
+                    bucket[2] += 1
+
+    pairs: list[_Pair] = []
+    for key in sorted(pair_counts):
+        i_a, i_b, mu_a, mu_b = key
+        w_pos, w_neg, w_tie = pair_counts[key]
+        if w_pos:
+            pairs.append(_Pair(i_a, i_b, mu_a, mu_b, pair_s, 1, float(w_pos)))
+        if w_neg:
+            pairs.append(_Pair(i_a, i_b, mu_a, mu_b, pair_s, -1, float(w_neg)))
+        if w_tie:
+            pairs.append(_Pair(i_a, i_b, mu_a, mu_b, pair_s, 0, float(w_tie)))
 
     prior_mean = [prior_for(id_).mu for id_ in free_ids]
     prior_precision = [_prior_precision(prior_for(id_).sigma) for id_ in free_ids]
-    n_pairs = len(pairs)
-    n_ties = sum(1 for pair in pairs if pair.kind == 0)
     if config.draw_margin is not None:
         estimate_eps = False
         fixed_eps = max(float(config.draw_margin), _EPS_FLOOR)
@@ -1034,7 +1181,7 @@ def fit_mle(
                 trial_t = t
             if trial_x == x and trial_t == t:
                 break  # zero-length step: no further progress is possible
-            trial_value = _evaluate(
+            trial_value = _evaluate_value_only(
                 trial_x,
                 trial_t,
                 pairs,
@@ -1042,7 +1189,7 @@ def fit_mle(
                 prior_precision,
                 estimate_eps=estimate_eps,
                 fixed_eps=fixed_eps,
-            )[0]
+            )
             if math.isfinite(trial_value) and trial_value < value + 1e-4 * alpha * slope:
                 accepted = True
                 break
@@ -1125,29 +1272,13 @@ def fit_mle(
             ratings[id_] = Rating(x[position], sigma_by_id[id_], counts[id_])
 
     separated: set[str] = set(unidentified)
-    for id_ in free_ids:
+    for position, id_ in enumerate(free_ids):
         if counts.get(id_, 0) == 0:
             continue
         prior = prior_for(id_)
-        if abs(x[index[id_]] - prior.mu) > 5.0 * prior.sigma:
+        if abs(x[position] - prior.mu) > 5.0 * prior.sigma:
             separated.add(id_)
-        wins = losses = ties = 0
-        for game in games:
-            if id_ not in game.seats:
-                continue
-            seat = game.seats.index(id_)
-            mine = game.scores[seat]
-            for other_seat, other_id in enumerate(game.seats):
-                if other_id == id_ or other_id not in anchors:
-                    continue
-                other = game.scores[other_seat]
-                if mine > other:
-                    wins += 1
-                elif mine < other:
-                    losses += 1
-                else:
-                    ties += 1
-        if wins > 0 and losses == 0 and ties == 0:
+        if anchor_wins[position] > 0 and anchor_nonwins[position] == 0:
             separated.add(id_)
 
     return MleFit(

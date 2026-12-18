@@ -265,17 +265,41 @@ def project_mask_to_univ(mask: int, rules: Rules) -> np.ndarray:
     return out
 
 
+_RING_GEOM: tuple[tuple[tuple[float, float, float, float, float, float], ...], ...] = tuple(
+    tuple(
+        (
+            1.0 if k == 1 else 0.0,
+            1.0 if k == n - 1 else 0.0,
+            float(k) / float(n),
+            float(n - k) / float(n),
+            math.sin(2.0 * math.pi * float(k) / float(n)),
+            math.cos(2.0 * math.pi * float(k) / float(n)),
+        )
+        if (n >= 2 and 1 <= k < n)
+        else (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+        for k in range(N_MAX)
+    )
+    for n in range(N_MAX + 1)
+)
+
+
 @lru_cache(maxsize=65536)
-def _card_tuple_info(cards: tuple[Card, ...]) -> tuple[int, int, int]:
-    """Cached ``(54-bit mask, kind_id, n_cards)`` for a played card tuple."""
+def _card_tuple_info(cards: tuple[Card, ...]) -> tuple[int, int, int, int, tuple[int, ...]]:
+    """Cached ``(54-bit mask, kind_id, n_cards, pts_sum, rank_ints)`` for a played card tuple."""
     if not cards:
-        return (0, KIND_TO_ID[None], 0)
+        return (0, KIND_TO_ID[None], 0, 0, ())
     bitmask = 0
+    pts_sum = 0
+    ranks: list[int] = []
+    c_idx = CARD_INDEX
+    p_tab = CARD_POINT_TABLE
     for c in cards:
-        bitmask |= 1 << CARD_INDEX[c]
+        bitmask |= 1 << c_idx[c]
+        pts_sum += p_tab[c]
+        ranks.append(int(c.rank))
     combo = classify(cards, MASTER_RULES)
     kind_id = KIND_TO_ID[combo.kind] if combo is not None else KIND_TO_ID[None]
-    return (bitmask, kind_id, len(cards))
+    return (bitmask, kind_id, len(cards), pts_sum, tuple(ranks))
 
 
 def validate_universal_view(view: View, fallback_rules: Rules) -> Rules:
@@ -313,23 +337,32 @@ def _encode_single_view_into(
     ego_out: np.ndarray,
     opp_out: np.ndarray,
     opp_mask_out: np.ndarray,
+    ev_out: np.ndarray | None = None,
+    *,
+    already_zeroed: bool = False,
 ) -> tuple[np.ndarray, int]:
-    """Encode one validated ``View`` into pre-allocated ego/opp rows + packed events."""
+    """Encode one validated ``View`` into pre-allocated ego/opp/event rows."""
     n = rules.num_players
     h = rules.hand_size
     total_pts = float(rules.total_points)
+    inv_total_pts = 1.0 / total_pts
+    inv_h = 1.0 / float(h)
     seat = view.seat
     card_idx = CARD_INDEX
     pts_table = CARD_POINT_TABLE
 
-    ego_out.fill(0.0)
-    opp_out.fill(0.0)
-    opp_mask_out.fill(False)
+    if not already_zeroed:
+        ego_out.fill(0.0)
+        opp_out.fill(0.0)
+        opp_mask_out.fill(False)
 
     # 1. Ego vector (165-d)
+    ego_out[85:139] = 1.0
     point_hold = 0
     for card in view.hand:
-        ego_out[card_idx[card]] = 1.0
+        ci = card_idx[card]
+        ego_out[ci] = 1.0
+        ego_out[85 + ci] = 0.0
         point_hold += pts_table[card]
 
     inc = view.incumbent
@@ -339,34 +372,30 @@ def _encode_single_view_into(
         if top.suit is not None:
             ego_out[69 + int(top.suit)] = 1.0
         ego_out[73 + KIND_TO_ID[inc.kind]] = 1.0
-        ego_out[79] = inc.size / float(h)
+        ego_out[79] = inc.size * inv_h
         ego_out[143] = inc.size / float(H_MAX)
 
     ego_out[80] = view.draw_count / float(NUM_CARDS)
     scores_sum = sum(view.scores)
     trick_points = 0
     for card in view.trick_cards:
+        ego_out[85 + card_idx[card]] = 0.0
         trick_points += pts_table[card]
 
-    ego_out[81] = view.scores[seat] / total_pts
-    ego_out[82] = trick_points / total_pts
-    ego_out[83] = (total_pts - scores_sum - trick_points) / total_pts
-    ego_out[84] = point_hold / total_pts
+    ego_out[81] = view.scores[seat] * inv_total_pts
+    ego_out[82] = trick_points * inv_total_pts
+    ego_out[83] = (total_pts - scores_sum - trick_points) * inv_total_pts
+    ego_out[84] = point_hold * inv_total_pts
 
-    ego_out[85:139] = 1.0
-    for card in view.hand:
-        ego_out[85 + card_idx[card]] = 0.0
     for card in view.revealed:
         ego_out[85 + card_idx[card]] = 0.0
     for card in view.played:
-        ego_out[85 + card_idx[card]] = 0.0
-    for card in view.trick_cards:
         ego_out[85 + card_idx[card]] = 0.0
 
     ego_out[139] = 1.0 / float(n)
     ego_out[140] = (n - 2) / 8.0
     ego_out[141] = h / float(H_MAX)
-    ego_out[142] = len(view.hand) / float(h)
+    ego_out[142] = len(view.hand) * inv_h
     ego_out[144] = 1.0 if view.last_player == seat else 0.0
 
     ego_rev = view.revealed[seat]
@@ -380,29 +409,32 @@ def _encode_single_view_into(
     if len(plays) > T_MAX:
         plays = plays[-T_MAX:]
     t_len = len(plays)
-    ev_arr = np.zeros((max(1, t_len), 2), dtype=np.int64)
 
     # Tallies indexed by relative offset k in 1..n-1 (row k-1 in opp_out)
-    played_ranks = np.zeros((n, 15), dtype=np.float32)
+    played_ranks = [[0] * 15 for _ in range(n)]
     pts_played = [0] * n
     cards_played = [0] * n
     non_pass = [0] * n
     passes = [0] * n
     tricks_opened = [0] * n
     went_out = [0] * n
+    n_shifted = (n & 0xF) << 4
+    cti = _card_tuple_info
 
+    w0_list: list[int] = [0] * t_len
+    w1_list: list[int] = [0] * t_len
     for idx, play in enumerate(plays):
         rel = (play.seat - seat) % n
-        cbits, kind_id, n_cards = _card_tuple_info(play.cards)
-        is_pass = 1 if not play.cards else 0
+        cbits, kind_id, n_cards, p_pts, p_ranks = cti(play.cards)
+        is_pass = 1 if n_cards == 0 else 0
         opens = 1 if play.opens_trick else 0
         wout = 1 if play.went_out else 0
-        ev_arr[idx, 0] = cbits
-        ev_arr[idx, 1] = (
+        w0_list[idx] = cbits
+        w1_list[idx] = (
             (rel & 0xF)
-            | ((n & 0xF) << 4)
+            | n_shifted
             | ((kind_id & 0x7) << 8)
-            | ((min(n_cards, NUM_CARDS) & 0x3F) << 11)
+            | ((n_cards if n_cards <= NUM_CARDS else NUM_CARDS) << 11)
             | (is_pass << 17)
             | (opens << 18)
             | (wout << 19)
@@ -413,19 +445,30 @@ def _encode_single_view_into(
             else:
                 non_pass[rel] += 1
                 cards_played[rel] += n_cards
-                for c in play.cards:
-                    played_ranks[rel, int(c.rank)] += 1.0
-                    pts_played[rel] += pts_table[c]
+                pts_played[rel] += p_pts
+                pr_row = played_ranks[rel]
+                for rk in p_ranks:
+                    pr_row[rk] += 1
             if opens:
                 tricks_opened[rel] += 1
             if wout:
                 went_out[rel] += 1
 
+    if ev_out is not None:
+        if t_len > 0:
+            ev_out[:t_len, 0] = w0_list
+            ev_out[:t_len, 1] = w1_list
+        ev_arr = ev_out
+    else:
+        ev_arr = np.zeros((max(1, t_len), 2), dtype=np.int64)
+        if t_len > 0:
+            ev_arr[:t_len, 0] = w0_list
+            ev_arr[:t_len, 1] = w1_list
+
     # Current-trick pass flags (strictly 0.0 when no incumbent is on the table)
     passed_in_trick = [0.0] * n
     passed_vs_inc = [0.0] * n
     if inc is not None and plays:
-        # Walk backward to the trick opener
         trick_start = 0
         for j in range(t_len - 1, -1, -1):
             if plays[j].opens_trick:
@@ -447,49 +490,52 @@ def _encode_single_view_into(
                 passed_vs_inc[rel] = 1.0
 
     # 3. Opponent ring features (54-d per active opponent k=1..n-1)
-    active_opps = sum(1 for m in range(1, n) if view.counts[(seat + m) % n] > 0)
-    active_opps_denom = float(max(active_opps, 1))
+    counts = view.counts
+    scores = view.scores
+    revealed = view.revealed
+    last_player = view.last_player
+    active_opps = sum(1 for m in range(1, n) if counts[(seat + m) % n] > 0)
+    inv_active_opps = 1.0 / float(max(active_opps, 1))
     active_ahead = 0
+    ring_n = _RING_GEOM[n]
+    inv_hmax = 1.0 / float(H_MAX)
+    inv_ncards = 1.0 / float(NUM_CARDS)
+
     for k in range(1, n):
         s_k = (seat + k) % n
-        row = opp_out[k - 1]
         opp_mask_out[k - 1] = True
-
-        # obs_v5 block (21 dims)
-        row[0] = view.scores[s_k] / total_pts
-        row[1] = view.counts[s_k] / float(h)
-        rev = view.revealed[s_k]
-        row[2 + RANK_INDEX[rev.rank]] = 1.0
+        cnt_k = counts[s_k]
+        rev = revealed[s_k]
+        g0, g1, g2, g3, g4, g5 = ring_n[k]
+        pr_row = played_ranks[k]
+        r_list = [0.0] * OPP_FEAT_DIM
+        r_list[0] = scores[s_k] * inv_total_pts
+        r_list[1] = cnt_k * inv_h
+        r_list[2 + RANK_INDEX[rev.rank]] = 1.0
         if rev.suit is not None:
-            row[17 + int(rev.suit)] = 1.0
-
-        # Status & turn order (4 dims)
-        row[21] = view.counts[s_k] / float(H_MAX)
-        row[22] = 1.0 if view.counts[s_k] == 0 else 0.0
-        row[23] = 1.0 if view.last_player == s_k else 0.0
-        row[24] = float(active_ahead) / active_opps_denom
-        if view.counts[s_k] > 0:
+            r_list[17 + int(rev.suit)] = 1.0
+        r_list[21] = cnt_k * inv_hmax
+        r_list[22] = 1.0 if cnt_k == 0 else 0.0
+        r_list[23] = 1.0 if last_player == s_k else 0.0
+        r_list[24] = active_ahead * inv_active_opps
+        if cnt_k > 0:
             active_ahead += 1
-
-        # Relative geometry (6 dims)
-        ang = 2.0 * math.pi * float(k) / float(n)
-        row[25] = 1.0 if k == 1 else 0.0
-        row[26] = 1.0 if k == n - 1 else 0.0
-        row[27] = float(k) / float(n)
-        row[28] = float(n - k) / float(n)
-        row[29] = math.sin(ang)
-        row[30] = math.cos(ang)
-
-        # Constant-denominator public tallies (23 dims)
-        row[31:46] = played_ranks[k] / 4.0
-        row[46] = pts_played[k] / 100.0
-        row[47] = cards_played[k] / float(NUM_CARDS)
-        row[48] = non_pass[k] / float(H_MAX)
-        row[49] = passes[k] / float(H_MAX)
-        row[50] = tricks_opened[k] / float(H_MAX)
-        row[51] = went_out[k] / 5.0
-        row[52] = passed_in_trick[k]
-        row[53] = passed_vs_inc[k]
+        r_list[25] = g0
+        r_list[26] = g1
+        r_list[27] = g2
+        r_list[28] = g3
+        r_list[29] = g4
+        r_list[30] = g5
+        r_list[31:46] = [c * 0.25 for c in pr_row]
+        r_list[46] = pts_played[k] * 0.01
+        r_list[47] = cards_played[k] * inv_ncards
+        r_list[48] = non_pass[k] * inv_hmax
+        r_list[49] = passes[k] * inv_hmax
+        r_list[50] = tricks_opened[k] * inv_hmax
+        r_list[51] = went_out[k] * 0.2
+        r_list[52] = passed_in_trick[k]
+        r_list[53] = passed_vs_inc[k]
+        opp_out[k - 1] = r_list
 
     return ev_arr, t_len
 
@@ -510,23 +556,26 @@ def encode_universal_views(
     opp_feats = np.zeros((bsz, K_MAX, OPP_FEAT_DIM), dtype=np.float32)
     opp_mask = np.zeros((bsz, K_MAX), dtype=bool)
     event_lengths = np.zeros((bsz,), dtype=np.int64)
-    per_ev: list[np.ndarray] = []
     max_t = 1
+    for view in views:
+        tl = len(view.plays)
+        if tl > T_MAX:
+            tl = T_MAX
+        if tl > max_t:
+            max_t = tl
+    event_records = np.zeros((bsz, max_t, 2), dtype=np.int64)
     for i, view in enumerate(views):
         r = validate_universal_view(view, fallback_rules)
-        ev_arr, t_len = _encode_single_view_into(
-            view, r, ego[i], opp_feats[i], opp_mask[i]
+        _, t_len = _encode_single_view_into(
+            view,
+            r,
+            ego[i],
+            opp_feats[i],
+            opp_mask[i],
+            event_records[i],
+            already_zeroed=True,
         )
-        per_ev.append(ev_arr)
         event_lengths[i] = t_len
-        if t_len > max_t:
-            max_t = t_len
-
-    event_records = np.zeros((bsz, max_t, 2), dtype=np.int64)
-    for i, ev_arr in enumerate(per_ev):
-        t_len = int(event_lengths[i])
-        if t_len > 0:
-            event_records[i, :t_len] = ev_arr[:t_len]
 
     return {
         "ego": ego,

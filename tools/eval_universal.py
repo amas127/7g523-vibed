@@ -29,6 +29,7 @@ import torch
 
 from seven523.duel import combine_duel_seeds, paired_duel_stats
 from seven523.elo import PlayedGame
+from seven523.fastenv_nh import run_fast_eval_games
 from seven523.game import Game, seat_outcome
 from seven523.mle import MleConfig, fit_mle
 from seven523.networks import NeuralPolicy, load_any_agent
@@ -84,9 +85,17 @@ def run_batched_games(
     schedule: Sequence[tuple[int, tuple[str, ...]]],
     policies: Mapping[str, NeuralPolicy | None],
     *,
-    chunk_size: int = 512,
+    chunk_size: int = 2048,
+    amp: bool = True,
 ) -> tuple[list[_SeatGame], int]:
-    """Run ``schedule`` lockstep in GPU-batched chunks, verifying every move's legality."""
+    """Run ``schedule`` lockstep in C99+GPU batched chunks, verifying every move's legality."""
+    fast = run_fast_eval_games(rules, schedule, policies, chunk_size=chunk_size, amp=amp)
+    if fast is not None:
+        raw_rows, moves_checked = fast
+        return [
+            _SeatGame(seed=ds, seats=seats, scores=sc) for ds, seats, sc in raw_rows
+        ], moves_checked
+
     game = Game(rules)
     played: list[_SeatGame] = []
     moves_checked = 0
@@ -170,20 +179,19 @@ def _pair_elo_from_deals(
     n = len(win_arr)
     floor = 1.0 / max(2, 2 * n)
     idx = rng.integers(0, n, size=(bootstrap, n))
-    wrs = np.clip(win_arr[idx].mean(axis=1), floor, 1.0 - floor)
+    raw_wrs = win_arr[idx].mean(axis=1)
+    wrs = np.clip(raw_wrs, floor, 1.0 - floor)
     elos = 400.0 * np.log10(wrs / (1.0 - wrs))
     w_m = float(np.clip(win_arr.mean(), floor, 1.0 - floor))
     e_m = 400.0 * math.log10(w_m / (1.0 - w_m))
     lo, hi = np.percentile(elos, [2.5, 97.5])
+    w_lo, w_hi = np.percentile(raw_wrs, [2.5, 97.5])
     return {
         "elo_diff": float(e_m),
         "elo_diff_ci": [float(lo), float(hi)],
         "elo_se": float(elos.std(ddof=1)) if n > 1 else 0.0,
         "winrate": float(win_arr.mean()),
-        "winrate_ci": [
-            float(np.percentile(win_arr[idx].mean(axis=1), 2.5)),
-            float(np.percentile(win_arr[idx].mean(axis=1), 97.5)),
-        ],
+        "winrate_ci": [float(w_lo), float(w_hi)],
     }
 
 
@@ -592,7 +600,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=str,
         default="cuda" if torch.cuda.is_available() else "cpu",
     )
-    p.add_argument("--chunk-size", type=int, default=512)
+    p.add_argument("--chunk-size", type=int, default=2048)
     p.add_argument("--bootstrap", type=int, default=2000)
     p.add_argument("--smoke", action="store_true", help="Fast 2-deal smoke evaluation")
     return p.parse_args(argv)

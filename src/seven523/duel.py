@@ -96,9 +96,18 @@ def _binomial_two_sided_p(successes: int, trials: int) -> float:
     """
     if trials <= 0:
         return 1.0
-    pmf = [math.comb(trials, k) for k in range(trials + 1)]
-    observed = pmf[min(max(successes, 0), trials)]
-    return min(1.0, sum(value for value in pmf if value <= observed) / (1 << trials))
+    k = min(max(successes, 0), trials)
+    k_tail = min(k, trials - k)
+    if 2 * k_tail == trials:
+        return 1.0
+    # Exact O(k_tail) integer recurrence: C(n, j) = C(n, j-1) * (n - j + 1) // j
+    c = 1
+    tail_sum = 1
+    for j in range(1, k_tail + 1):
+        c = (c * (trials - j + 1)) // j
+        tail_sum += c
+    # Exact integer-to-float division (handles trials > 1024 without float(1 << trials) overflow)
+    return min(1.0, (2 * tail_sum) / (1 << trials))
 
 
 def paired_duel_stats(
@@ -201,25 +210,60 @@ def paired_duel_stats(
     mean_score_diff = margin_total / total_games
     elo_diff = _elo_diff(winrate, deals)
 
-    winrates: list[float] = []
-    margins: list[float] = []
-    elo_diffs: list[float] = []
-    for _ in range(bootstrap):
-        winrate_sum = 0.0
-        margin_sum = 0.0
-        for _ in range(deals):
-            deal_winrate, deal_margin = per_deal[rng.randrange(deals)]
-            winrate_sum += deal_winrate
-            margin_sum += deal_margin
-        p = winrate_sum / deals
-        winrates.append(p)
-        margins.append(margin_sum / deals)
-        elo_diffs.append(_elo_diff(p, deals))
-    winrates.sort()
-    margins.sort()
-    elo_diffs.sort()
-
     alpha = (1.0 - confidence) / 2.0
+    used_vec = False
+    if bootstrap * deals >= 10_000:
+        try:
+            import numpy as np  # lazy fast-path; pure-Python fallback below
+
+            seed64 = rng.getrandbits(64)
+            np_rng = np.random.default_rng(seed64)
+            w_arr = np.fromiter((dw for dw, _ in per_deal), dtype=np.float64, count=deals)
+            m_arr = np.fromiter((dm for _, dm in per_deal), dtype=np.float64, count=deals)
+            # Chunk to cap peak temporary index memory (~32 MB) even for huge bootstraps
+            chunk_b = max(1, min(bootstrap, 4_000_000 // max(deals, 1)))
+            w_boot = np.empty(bootstrap, dtype=np.float64)
+            m_boot = np.empty(bootstrap, dtype=np.float64)
+            for b0 in range(0, bootstrap, chunk_b):
+                b1 = min(bootstrap, b0 + chunk_b)
+                idx = np_rng.integers(0, deals, size=(b1 - b0, deals), dtype=np.int32)
+                w_boot[b0:b1] = w_arr[idx].mean(axis=1)
+                m_boot[b0:b1] = m_arr[idx].mean(axis=1)
+            floor = 1.0 / (2 * deals)
+            w_clamped = np.clip(w_boot, floor, 1.0 - floor)
+            e_boot = DEFAULT_ELO_SCALE * np.log10(w_clamped / (1.0 - w_clamped))
+            w_lo, w_hi = np.quantile(w_boot, [alpha, 1.0 - alpha])
+            m_lo, m_hi = np.quantile(m_boot, [alpha, 1.0 - alpha])
+            e_lo, e_hi = np.quantile(e_boot, [alpha, 1.0 - alpha])
+            winrate_ci = [float(w_lo), float(w_hi)]
+            margin_ci = [float(m_lo), float(m_hi)]
+            elo_ci = [float(e_lo), float(e_hi)]
+            used_vec = True
+        except ImportError:
+            used_vec = False
+
+    if not used_vec:
+        winrates: list[float] = []
+        margins: list[float] = []
+        elo_diffs: list[float] = []
+        for _ in range(bootstrap):
+            winrate_sum = 0.0
+            margin_sum = 0.0
+            for _ in range(deals):
+                deal_winrate, deal_margin = per_deal[rng.randrange(deals)]
+                winrate_sum += deal_winrate
+                margin_sum += deal_margin
+            p = winrate_sum / deals
+            winrates.append(p)
+            margins.append(margin_sum / deals)
+            elo_diffs.append(_elo_diff(p, deals))
+        winrates.sort()
+        margins.sort()
+        elo_diffs.sort()
+        winrate_ci = [_quantile(winrates, alpha), _quantile(winrates, 1.0 - alpha)]
+        margin_ci = [_quantile(margins, alpha), _quantile(margins, 1.0 - alpha)]
+        elo_ci = [_quantile(elo_diffs, alpha), _quantile(elo_diffs, 1.0 - alpha)]
+
     sign_p = _binomial_two_sided_p(net_wins, net_wins + net_losses)
     return {
         "left_id": left_id,
@@ -230,18 +274,12 @@ def paired_duel_stats(
         "draws": draws,
         "losses": losses,
         "winrate": winrate,
-        "winrate_ci": [_quantile(winrates, alpha), _quantile(winrates, 1.0 - alpha)],
+        "winrate_ci": winrate_ci,
         "mean_score_diff": mean_score_diff,
-        "mean_score_diff_ci": [
-            _quantile(margins, alpha),
-            _quantile(margins, 1.0 - alpha),
-        ],
+        "mean_score_diff_ci": margin_ci,
         "mean_return": mean_score_diff / 100.0,
         "elo_diff": elo_diff,
-        "elo_diff_ci": [
-            _quantile(elo_diffs, alpha),
-            _quantile(elo_diffs, 1.0 - alpha),
-        ],
+        "elo_diff_ci": elo_ci,
         "deal_sign": {
             "left_net_wins": net_wins,
             "left_net_losses": net_losses,

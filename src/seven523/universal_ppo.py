@@ -66,40 +66,52 @@ def universal_ppo_update(
     """Run clipped PPO + optional ``UniversalBeliefAuxHead`` in a single trunk pass."""
     n = batch.size
     mb_size = max(1, n // config.num_minibatches)
-    inds = np.arange(n)
+    device = batch.ego.device
+    inds = np.arange(n, dtype=np.int64)
+    ev_lens_cpu = batch.event_lengths.detach().cpu().numpy()
 
-    clipfracs: list[float] = []
-    spurious_clipfracs: list[float] = []
-    suit_active_fracs: list[float] = []
-    ent_tpls: list[float] = []
-    ent_suits: list[float] = []
-    belief_losses: list[float] = []
+    n_mb_done = 0
+    clipfrac_sum = torch.zeros((), dtype=torch.float32, device=device)
+    spurious_clip_sum = torch.zeros((), dtype=torch.float32, device=device)
+    suit_active_sum = torch.zeros((), dtype=torch.float32, device=device)
+    ent_tpl_sum = torch.zeros((), dtype=torch.float32, device=device)
+    ent_suit_sum = torch.zeros((), dtype=torch.float32, device=device)
+    belief_loss_sum = torch.zeros((), dtype=torch.float32, device=device)
+    has_diag = False
+    has_belief = belief_head is not None and config.belief_aux_coef > 0.0
 
-    pg_loss = torch.tensor(0.0)
-    v_loss = torch.tensor(0.0)
-    entropy_loss = torch.tensor(0.0)
-    approx_kl = torch.tensor(0.0)
-    old_approx_kl = torch.tensor(0.0)
+    pg_loss = torch.zeros((), dtype=torch.float32, device=device)
+    v_loss = torch.zeros((), dtype=torch.float32, device=device)
+    entropy_loss = torch.zeros((), dtype=torch.float32, device=device)
+    approx_kl = torch.zeros((), dtype=torch.float32, device=device)
+    old_approx_kl = torch.zeros((), dtype=torch.float32, device=device)
 
     params: list[nn.Parameter] = list(agent.parameters())
-    if belief_head is not None and config.belief_aux_coef > 0.0:
+    if has_belief:
+        assert belief_head is not None
         params.extend(belief_head.parameters())
 
-    use_amp = bool(config.amp and batch.ego.device.type == "cuda")
+    use_amp = bool(config.amp and device.type == "cuda")
     for _epoch in range(config.update_epochs):
         np.random.shuffle(inds)
+        inds_gpu = torch.from_numpy(inds).to(device, non_blocking=True)
         for start in range(0, n, mb_size):
-            mb = inds[start : start + mb_size]
+            end = min(start + mb_size, n)
+            mb_np = inds[start:end]
+            mb = inds_gpu[start:end]
+            t_mb = max(1, int(ev_lens_cpu[mb_np].max()))
             mb_ev_len = batch.event_lengths[mb]
-            t_mb = max(1, int(mb_ev_len.max().item()))
             mb_ev_rec = batch.event_records[mb, :t_mb]
+            mb_ego = batch.ego[mb]
+            mb_oppf = batch.opp_feats[mb]
+            mb_oppm = batch.opp_mask[mb]
 
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
                 _, newlogprob, entropy, newvalue, u_tilde, trunk_h = (
                     agent.get_action_and_value_universal(
-                        batch.ego[mb],
-                        batch.opp_feats[mb],
-                        batch.opp_mask[mb],
+                        mb_ego,
+                        mb_oppf,
+                        mb_oppm,
                         mb_ev_rec,
                         mb_ev_len,
                         batch.action_masks[mb],
@@ -116,19 +128,18 @@ def universal_ppo_update(
                     old_approx_kl = (-logratio).mean()
                     approx_kl = ((ratio - 1.0) - logratio).mean()
                     clipped = (ratio - 1.0).abs() > config.clip_coef
-                    clipfracs.append(float(clipped.float().mean().item()))
+                    clipfrac_sum = clipfrac_sum + clipped.float().mean()
+                    n_mb_done += 1
 
                     diag = agent._last_diag
                     if diag is not None:
-                        ent_tpls.append(float(diag["ent_tpl"].item()))
-                        ent_suits.append(float(diag["ent_suit"].item()))
+                        has_diag = True
+                        ent_tpl_sum = ent_tpl_sum + diag["ent_tpl"].float()
+                        ent_suit_sum = ent_suit_sum + diag["ent_suit"].float()
                         sa = diag["suit_active"]
-                        suit_active_fracs.append(float(sa.mean().item()))
-                        inert = sa < 0.5
-                        if config.mask_inert_suit:
-                            spurious_clipfracs.append(0.0)
-                        else:
-                            spurious_clipfracs.append(float((clipped & inert).float().mean().item()))
+                        suit_active_sum = suit_active_sum + sa.float().mean()
+                        if not config.mask_inert_suit:
+                            spurious_clip_sum = spurious_clip_sum + (clipped & (sa < 0.5)).float().mean()
 
                 mb_adv = batch.advantages[mb]
                 if config.norm_adv:
@@ -139,30 +150,33 @@ def universal_ppo_update(
                 pg_loss = torch.max(pg_loss1, pg_loss2).mean()
 
                 newvalue = newvalue.view(-1)
+                mb_ret = batch.returns[mb]
                 if config.clip_vloss:
-                    v_unclipped = (newvalue - batch.returns[mb]) ** 2
-                    v_clipped = batch.values[mb] + torch.clamp(
-                        newvalue - batch.values[mb], -config.clip_coef, config.clip_coef
+                    mb_val = batch.values[mb]
+                    v_unclipped = (newvalue - mb_ret) ** 2
+                    v_clipped = mb_val + torch.clamp(
+                        newvalue - mb_val, -config.clip_coef, config.clip_coef
                     )
-                    v_loss = 0.5 * torch.max(v_unclipped, (v_clipped - batch.returns[mb]) ** 2).mean()
+                    v_loss = 0.5 * torch.max(v_unclipped, (v_clipped - mb_ret) ** 2).mean()
                 else:
-                    v_loss = 0.5 * ((newvalue - batch.returns[mb]) ** 2).mean()
+                    v_loss = 0.5 * ((newvalue - mb_ret) ** 2).mean()
 
                 entropy_loss = entropy.mean()
                 loss = pg_loss - config.ent_coef * entropy_loss + config.vf_coef * v_loss
 
-                if belief_head is not None and config.belief_aux_coef > 0.0:
+                if has_belief:
+                    assert belief_head is not None
                     b_loss = belief_head.loss(
                         u_tilde,
                         trunk_h,
-                        batch.ego[mb],
-                        batch.opp_feats[mb],
-                        batch.opp_mask[mb],
+                        mb_ego,
+                        mb_oppf,
+                        mb_oppm,
                         batch.card_loc[mb],
                         batch.opp_hidden_pts[mb],
                         batch.stock_pts[mb],
                     )
-                    belief_losses.append(float(b_loss.detach().item()))
+                    belief_loss_sum = belief_loss_sum + b_loss.detach().float()
                     loss = loss + config.belief_aux_coef * b_loss
 
             optimizer.zero_grad(set_to_none=True)
@@ -173,22 +187,44 @@ def universal_ppo_update(
         if config.target_kl is not None and approx_kl.item() > config.target_kl:
             break
 
-    y_pred = batch.values.detach().cpu().numpy()
-    y_true = batch.returns.detach().cpu().numpy()
-    var_y = float(np.var(y_true))
-    explained_var = float("nan") if var_y == 0.0 else float(1.0 - np.var(y_true - y_pred) / var_y)
+    with torch.no_grad():
+        y_pred = batch.values.detach().float()
+        y_true = batch.returns.detach().float()
+        var_y = torch.var(y_true, correction=0)
+        var_diff = torch.var(y_true - y_pred, correction=0)
+        denom = float(max(1, n_mb_done))
+        packed_stats = torch.stack(
+            [
+                pg_loss.detach().float(),
+                v_loss.detach().float(),
+                entropy_loss.detach().float(),
+                ent_tpl_sum / denom if has_diag else torch.zeros((), device=device),
+                ent_suit_sum / denom if has_diag else torch.zeros((), device=device),
+                suit_active_sum / denom if has_diag else torch.zeros((), device=device),
+                clipfrac_sum / denom if n_mb_done > 0 else torch.zeros((), device=device),
+                spurious_clip_sum / denom if has_diag else torch.zeros((), device=device),
+                approx_kl.detach().float(),
+                old_approx_kl.detach().float(),
+                belief_loss_sum / denom if (has_belief and n_mb_done > 0) else torch.zeros((), device=device),
+                var_y,
+                var_diff,
+            ]
+        ).cpu().tolist()
+
+    var_y_f = float(packed_stats[11])
+    explained_var = float("nan") if var_y_f == 0.0 else float(1.0 - float(packed_stats[12]) / var_y_f)
 
     return {
-        "pg_loss": float(pg_loss.item()),
-        "v_loss": float(v_loss.item()),
-        "entropy": float(entropy_loss.item()),
-        "ent_tpl": float(np.mean(ent_tpls)) if ent_tpls else 0.0,
-        "ent_suit": float(np.mean(ent_suits)) if ent_suits else 0.0,
-        "suit_active_frac": float(np.mean(suit_active_fracs)) if suit_active_fracs else 0.0,
-        "clipfrac": float(np.mean(clipfracs)) if clipfracs else 0.0,
-        "spurious_inert_clipfrac": float(np.mean(spurious_clipfracs)) if spurious_clipfracs else 0.0,
-        "approx_kl": float(approx_kl.item()),
-        "old_approx_kl": float(old_approx_kl.item()),
+        "pg_loss": float(packed_stats[0]),
+        "v_loss": float(packed_stats[1]),
+        "entropy": float(packed_stats[2]),
+        "ent_tpl": float(packed_stats[3]),
+        "ent_suit": float(packed_stats[4]),
+        "suit_active_frac": float(packed_stats[5]),
+        "clipfrac": float(packed_stats[6]),
+        "spurious_inert_clipfrac": float(packed_stats[7]),
+        "approx_kl": float(packed_stats[8]),
+        "old_approx_kl": float(packed_stats[9]),
         "explained_variance": explained_var,
-        "belief_loss": float(np.mean(belief_losses)) if belief_losses else 0.0,
+        "belief_loss": float(packed_stats[10]),
     }
