@@ -82,10 +82,10 @@ def test_format_master_report_smoke() -> None:
         "mle_pooled": {
             "converged": True,
             "separation": [],
-            "draw_margin": 14.77,
+            "estimator": {"draw_margin": 14.77},
             "levels": {"random": 0.0, "F1_full_20m": 255.0},
             "sigmas": {"random": 0.0, "F1_full_20m": 4.2},
-            "ci95": {"random": [0.0, 0.0], "F1_full_20m": [247.0, 263.0]},
+            "ci": {"random": [0.0, 0.0], "F1_full_20m": [247.0, 263.0]},
             "n": {"random": 4800, "F1_full_20m": 64800},
         },
         "arm_seed_stats": {

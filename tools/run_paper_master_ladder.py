@@ -302,52 +302,58 @@ def run_master_ladder(
     env_cpu["CUDA_VISIBLE_DEVICES"] = ""
     env_cpu["OMP_NUM_THREADS"] = "1"
 
-    subprocess.run(
-        [
-            sys.executable,
-            "tools/refit_mle.py",
-            "--games",
-            str(hist_bank),
-            "--games",
-            str(bridge_pooled_bank),
-            "--games",
-            str(e2_pooled_bank),
-            "--anchors",
-            "random=0",
-            "--bootstrap",
-            str(bootstrap),
-            "--bootstrap-workers",
-            "4",
-            "--seed",
-            "0",
-            "--out",
-            str(mle_pooled_path),
-            "--json",
-        ],
-        env=env_cpu,
-        check=True,
-    )
-    subprocess.run(
-        [
-            sys.executable,
-            "tools/refit_mle.py",
-            "--games",
-            str(hist_bank),
-            "--games",
-            str(bridge_per_seed_bank),
-            "--games",
-            str(e2_per_seed_bank),
-            "--anchors",
-            "random=0",
-            "--bootstrap",
-            "0",
-            "--out",
-            str(mle_per_seed_path),
-            "--json",
-        ],
-        env=env_cpu,
-        check=True,
-    )
+    if not force and mle_pooled_path.is_file():
+        print(f"[skip] {mle_pooled_path.name}", flush=True)
+    else:
+        subprocess.run(
+            [
+                sys.executable,
+                "tools/refit_mle.py",
+                "--games",
+                str(hist_bank),
+                "--games",
+                str(bridge_pooled_bank),
+                "--games",
+                str(e2_pooled_bank),
+                "--anchors",
+                "random=0",
+                "--bootstrap",
+                str(bootstrap),
+                "--bootstrap-workers",
+                "4",
+                "--seed",
+                "0",
+                "--out",
+                str(mle_pooled_path),
+                "--json",
+            ],
+            env=env_cpu,
+            check=True,
+        )
+    if not force and mle_per_seed_path.is_file():
+        print(f"[skip] {mle_per_seed_path.name}", flush=True)
+    else:
+        subprocess.run(
+            [
+                sys.executable,
+                "tools/refit_mle.py",
+                "--games",
+                str(hist_bank),
+                "--games",
+                str(bridge_per_seed_bank),
+                "--games",
+                str(e2_per_seed_bank),
+                "--anchors",
+                "random=0",
+                "--bootstrap",
+                "0",
+                "--out",
+                str(mle_per_seed_path),
+                "--json",
+            ],
+            env=env_cpu,
+            check=True,
+        )
 
     mle_pooled = json.loads(mle_pooled_path.read_text(encoding="utf-8"))
     mle_per_seed = json.loads(mle_per_seed_path.read_text(encoding="utf-8"))
@@ -395,12 +401,13 @@ def format_master_report(doc: dict[str, Any]) -> str:
     mle = doc["mle_pooled"]
     levels = mle["levels"]
     sigmas = mle["sigmas"]
-    ci95 = mle["ci95"]
+    ci95 = mle.get("ci") or mle.get("ci95") or {}
     n_games = mle["n"]
+    draw_margin = mle.get("draw_margin") or mle.get("estimator", {}).get("draw_margin", 0.0)
     lines = [
         "# Unified Anchored Probit-MLE Master Ladder (`revision 3`, `Random = 0`)",
         "",
-        f"- Contract: `rules_id={m['rules_id']}` (rev {m['rules_revision']}), `converged={mle['converged']}`, `separation={mle['separation']}`, `draw_margin={mle['draw_margin']:.2f}`",
+        f"- Contract: `rules_id={m['rules_id']}` (rev {m['rules_revision']}), `converged={mle['converged']}`, `separation={mle['separation']}`, `draw_margin={draw_margin:.2f}`",
         f"- Pooled Games: `{m['total_games']:,}` (`{m['historical_games']:,}` historical + `{m['bridge_games']:,}` bridge + `{m['e2_games']:,}` E2) in `{m['elapsed_seconds']}s`",
         "",
         "## 1. Bridge Head-to-Head (`F1_full_20m` 3 Seeds × 1,200 Paired Deals = 3,600 Deals Each)",
@@ -416,9 +423,10 @@ def format_master_report(doc: dict[str, Any]) -> str:
         e = c["elo_diff"]
         w = c["winrate"]
         sd_diff = c["mean_score_diff"]
+        seed_sd = e.get("between_seed_sd", e.get("seed_sd", 0.0))
         lines.append(
             f"| {label} | **{e['mean']:+.1f} [{e['ci'][0]:+.1f}, {e['ci'][1]:+.1f}]** | "
-            f"{100.0 * w['mean']:.1f}% | {sd_diff['mean']:+.2f} | {e['seed_sd']:.1f} | {c['deal_sign']['p_value']:.3g} |"
+            f"{100.0 * w['mean']:.1f}% | {sd_diff['mean']:+.2f} | {seed_sd:.1f} | {c['deal_sign']['p_value']:.3g} |"
         )
 
     lines.extend(
