@@ -8,10 +8,11 @@ See ``docs/intent/universal-nh-spec.md`` for full architectural details.
 """
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -24,6 +25,7 @@ from .universal import (
     K_MAX,
     NUM_UNIV_TEMPLATES,
     OPP_FEAT_DIM,
+    SUIT_N,
     UNIVERSAL_CATALOG,
     UNIVERSAL_SCHEMA,
     UNIV_NVEC,
@@ -34,6 +36,7 @@ __all__ = [
     "UniversalAgent",
     "UniversalBeliefAuxHead",
     "UniversalEventCache",
+    "UniversalPolicyBank",
     "exact_universal_suit_active",
     "is_universal_checkpoint",
     "load_any_agent",
@@ -784,10 +787,13 @@ class UniversalAgent(nn.Module):
             ).float()
             last_cur = torch.where(d_has.unsqueeze(-1), d_last, last_cur)
 
-            cache.h_gru[slot_ids] = h_cur
-            cache.ev_sum[slot_ids, :k_w] = sum_cur
-            cache.ev_last[slot_ids, :k_w] = last_cur
-            cache.ev_cnt[slot_ids, :k_w] = cnt_cur
+        h_cur = h_cur.float()
+        sum_cur = sum_cur.float()
+        last_cur = last_cur.float()
+        cache.h_gru[slot_ids] = h_cur
+        cache.ev_sum[slot_ids, :k_w] = sum_cur
+        cache.ev_last[slot_ids, :k_w] = last_cur
+        cache.ev_cnt[slot_ids, :k_w] = cnt_cur
 
         has_acted = cnt_cur > 0
         no_ev = self.z_no_event.view(1, 1, self.event_dim).expand(bsz, k_w, self.event_dim)
@@ -883,6 +889,408 @@ class UniversalAgent(nn.Module):
             entropy = ent0_raw + ent1_raw
 
         return action, logprob, entropy, value, u_tilde, trunk_h
+
+
+class UniversalPolicyBank:
+    """Batched inference bank stacking multiple homogeneous ``UniversalAgent`` models."""
+
+    @staticmethod
+    def is_compatible(base: UniversalAgent, candidate: Any) -> bool:
+        """True iff ``candidate`` is a ``UniversalAgent`` with identical structural dims."""
+        return isinstance(candidate, UniversalAgent) and (
+            candidate.hidden,
+            candidate.blocks_n,
+            candidate.event_dim,
+            candidate.opp_dim,
+            candidate.act_dim,
+            candidate.use_direct,
+            candidate.activation,
+        ) == (
+            base.hidden,
+            base.blocks_n,
+            base.event_dim,
+            base.opp_dim,
+            base.act_dim,
+            base.use_direct,
+            base.activation,
+        )
+
+    def __init__(
+        self,
+        models: Sequence[UniversalAgent],
+        *,
+        device: torch.device,
+        amp: bool = True,
+    ) -> None:
+        if not models:
+            raise ValueError("UniversalPolicyBank requires at least one UniversalAgent")
+        self.models = list(models)
+        self.num_models = len(self.models)
+        self.device = device
+        self.use_amp = bool(amp and device.type == "cuda")
+        self.work_dtype = torch.bfloat16 if self.use_amp else torch.float32
+        m0 = self.models[0]
+        self.act_fn = {"silu": F.silu, "relu": F.relu, "gelu": F.gelu}[m0.activation]
+
+        if self.num_models == 1:
+            return
+
+        dt = self.work_dtype
+
+        def sw(fn: Any) -> torch.Tensor:
+            return torch.stack([fn(m).detach().to(dt).t() for m in self.models], dim=0).contiguous()
+
+        def sb(fn: Any) -> torch.Tensor:
+            return torch.stack([fn(m).detach().to(dt) for m in self.models], dim=0).unsqueeze(1).contiguous()
+
+        self.ev0_w = sw(lambda m: m.event_mlp[0].weight)
+        self.ev0_b = sb(lambda m: m.event_mlp[0].bias)
+        self.ev2_w = sw(lambda m: m.event_mlp[2].weight)
+        self.ev2_b = sb(lambda m: m.event_mlp[2].bias)
+        self.z_init = torch.stack([m.z_global_init.detach().float() for m in self.models], dim=0).contiguous()
+        self.z_noev = torch.stack([m.z_no_event.detach().float() for m in self.models], dim=0).contiguous()
+
+        self.opp_w = sw(lambda m: m.opp_proj.weight)
+        self.opp_b = sb(lambda m: m.opp_proj.bias)
+        self.tin_w = sw(lambda m: m.trunk_in[0].weight)
+        self.tin_b = sb(lambda m: m.trunk_in[0].bias)
+        self.blks = [
+            (
+                sb(lambda m, i=i: m.trunk_blocks[i][0].weight),
+                sb(lambda m, i=i: m.trunk_blocks[i][0].bias),
+                sw(lambda m, i=i: m.trunk_blocks[i][1].weight),
+                sb(lambda m, i=i: m.trunk_blocks[i][1].bias),
+                sw(lambda m, i=i: m.trunk_blocks[i][3].weight),
+                sb(lambda m, i=i: m.trunk_blocks[i][3].bias),
+            )
+            for i in range(m0.blocks_n)
+        ]
+        self.tn_w = sb(lambda m: m.trunk_norm.weight)
+        self.tn_b = sb(lambda m: m.trunk_norm.bias)
+        self.cr_w = sw(lambda m: m.critic.weight)
+        self.cr_b = sb(lambda m: m.critic.bias)
+
+        with torch.no_grad():
+            self.st_emb = torch.stack(
+                [m.actor.static_proj(m.actor.act_static).detach().to(dt) for m in self.models], dim=0
+            ).unsqueeze(1).contiguous()
+        self.dyn_w = sw(lambda m: m.actor.dyn_proj.weight)
+        self.ao_w = sw(lambda m: m.actor.act_out.weight)
+        self.ao_b = sb(lambda m: m.actor.act_out.bias)
+        self.flm_w = sw(lambda m: m.actor.state_film.weight)
+        self.flm_b = sb(lambda m: m.actor.state_film.bias)
+        self.sc_w = sw(lambda m: m.actor.score_out.weight)
+        self.sc_b = sb(lambda m: m.actor.score_out.bias)
+        self.ext_w = sw(lambda m: m.actor.extra_head.weight)
+        self.ext_b = sb(lambda m: m.actor.extra_head.bias)
+        if m0.use_direct:
+            self.dir_w: torch.Tensor | None = sw(lambda m: m.actor.direct_head.weight)
+            self.dir_b: torch.Tensor | None = sb(lambda m: m.actor.direct_head.bias)
+        else:
+            self.dir_w = None
+            self.dir_b = None
+
+    def forward_cached(
+        self,
+        bank_idx_np: np.ndarray,
+        slot_ids: torch.Tensor,
+        ego: torch.Tensor,
+        opp_feats: torch.Tensor,
+        opp_mask: torch.Tensor,
+        delta_records: torch.Tensor,
+        delta_lengths: torch.Tensor,
+        cache: UniversalEventCache,
+        *,
+        max_delta_len: int,
+        active_tpl_idx: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Run grouped multi-model cached inference across active models in ``bank_idx_np``."""
+        counts = np.bincount(bank_idx_np, minlength=self.num_models)
+        act_p = [p for p in range(self.num_models) if counts[p] > 0]
+        if len(act_p) == 1:
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=self.use_amp):
+                return self.models[act_p[0]].forward_cached(
+                    slot_ids,
+                    ego,
+                    opp_feats,
+                    opp_mask,
+                    delta_records,
+                    delta_lengths,
+                    cache,
+                    max_delta_len=max_delta_len,
+                    active_tpl_idx=active_tpl_idx,
+                )
+
+        m0 = self.models[0]
+        bsz = ego.shape[0]
+        k_w = opp_feats.shape[1]
+        dt = self.work_dtype
+        dev = self.device
+        ev_dim = m0.event_dim
+        opp_dim = m0.opp_dim
+        d_half = opp_dim // 2
+        hid = m0.hidden
+        act_dim = m0.act_dim
+
+        pa = len(act_p)
+        bp = int(counts.max())
+        groups = [np.flatnonzero(bank_idx_np == p) for p in act_p]
+        pad_idx_np = np.zeros((pa, bp), dtype=np.int64)
+        unpad_pos_np = np.empty(bsz, dtype=np.int64)
+        for gi, g in enumerate(groups):
+            pad_idx_np[gi, : len(g)] = g
+            unpad_pos_np[g] = gi * bp + np.arange(len(g))
+
+        p_t = torch.from_numpy(np.asarray(bank_idx_np, dtype=np.int64)).to(dev)
+        pad_t = torch.from_numpy(pad_idx_np.reshape(-1)).to(dev)
+        unpad_t = torch.from_numpy(unpad_pos_np).to(dev)
+        act_p_t = torch.tensor(act_p, dtype=torch.long, device=dev)
+
+        init_mask = ~cache.initialized[slot_ids]
+        h_cur = torch.where(init_mask.unsqueeze(-1), self.z_init[p_t], cache.h_gru[slot_ids])
+        sum_cur = torch.where(init_mask.view(bsz, 1, 1), 0.0, cache.ev_sum[slot_ids, :k_w])
+        last_cur = torch.where(init_mask.view(bsz, 1, 1), 0.0, cache.ev_last[slot_ids, :k_w])
+        cnt_cur = torch.where(init_mask.view(bsz, 1), 0, cache.ev_cnt[slot_ids, :k_w])
+        cache.initialized[slot_ids] = True
+
+        if max_delta_len > 0:
+            ev_raw, valid_mask, rel_seat = m0._expand_events(
+                delta_records[:, :max_delta_len], delta_lengths, dt
+            )
+            td = ev_raw.shape[1]
+            ev_g = ev_raw[pad_t].view(pa, bp * td, 72)
+            ev_h = F.silu(torch.baddbmm(self.ev0_b[act_p_t], ev_g, self.ev0_w[act_p_t]))
+            ev_emb_g = torch.baddbmm(self.ev2_b[act_p_t], ev_h, self.ev2_w[act_p_t]).view(
+                pa, bp, td, ev_dim
+            )
+            ev_emb_g = ev_emb_g * valid_mask[pad_t].view(pa, bp, td, 1).to(dt)
+            h0_g = h_cur[pad_t].view(pa, bp, ev_dim).to(dt)
+
+            h_seq_list: list[torch.Tensor] = []
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=self.use_amp):
+                for gi, p in enumerate(act_p):
+                    n_g = len(groups[gi])
+                    hr, _ = self.models[p].gru_global(ev_emb_g[gi, :n_g], h0_g[gi, :n_g].unsqueeze(0))
+                    hr = hr.to(dt)
+                    if n_g < bp:
+                        hr = F.pad(hr, (0, 0, 0, 0, 0, bp - n_g))
+                    h_seq_list.append(hr)
+            h_seq = torch.stack(h_seq_list, dim=0).view(pa * bp, td, ev_dim)[unpad_t]
+            h_seq = h_seq * valid_mask.unsqueeze(-1).to(dt)
+
+            h_cur = (
+                torch.cat([h_cur.to(dt).unsqueeze(1), h_seq], dim=1)
+                .gather(1, delta_lengths.view(bsz, 1, 1).expand(bsz, 1, ev_dim))
+                .squeeze(1)
+                .float()
+            )
+            t_idx = torch.arange(1, td + 1, device=dev).view(1, 1, td)
+            k_vals = torch.arange(1, k_w + 1, device=dev).view(1, k_w, 1)
+            m_bk = valid_mask.unsqueeze(1) & (rel_seat.unsqueeze(1) == k_vals)
+            d_cnt = m_bk.sum(dim=-1)
+            sum_cur = sum_cur + torch.bmm(m_bk.to(dt), h_seq).float()
+            cnt_cur = cnt_cur + d_cnt
+            d_last_pos = (m_bk.to(torch.int64) * t_idx).argmax(dim=-1)
+            d_last = h_seq.gather(1, d_last_pos.unsqueeze(-1).expand(bsz, k_w, ev_dim)).float()
+            last_cur = torch.where((d_cnt > 0).unsqueeze(-1), d_last, last_cur)
+
+        h_cur = h_cur.float()
+        sum_cur = sum_cur.float()
+        last_cur = last_cur.float()
+        cache.h_gru[slot_ids] = h_cur
+        cache.ev_sum[slot_ids, :k_w] = sum_cur
+        cache.ev_last[slot_ids, :k_w] = last_cur
+        cache.ev_cnt[slot_ids, :k_w] = cnt_cur
+
+        has_acted = cnt_cur > 0
+        no_ev = self.z_noev[p_t].unsqueeze(1).expand(bsz, k_w, ev_dim)
+        z_mean = torch.where(
+            has_acted.unsqueeze(-1), sum_cur / cnt_cur.clamp(min=1).unsqueeze(-1).float(), no_ev
+        )
+        z_last = torch.where(has_acted.unsqueeze(-1), last_cur, no_ev)
+
+        opp_in = torch.cat(
+            [opp_feats.to(dt), z_last.to(dt), z_mean.to(dt), has_acted.unsqueeze(-1).to(dt)],
+            dim=-1,
+        )
+        opp_g = F.silu(
+            torch.baddbmm(
+                self.opp_b[act_p_t], opp_in[pad_t].view(pa, bp * k_w, opp_in.shape[-1]), self.opp_w[act_p_t]
+            )
+        ).view(pa, bp, k_w, opp_dim)
+        opp_g = opp_g * opp_mask[pad_t].view(pa, bp, k_w, 1).to(dt)
+        opp_lens = opp_mask.sum(dim=1).clamp(min=1)
+        k_idx = torch.arange(k_w, device=dev).unsqueeze(0)
+        rev_1d = (opp_lens.unsqueeze(1) - 1 - k_idx).clamp(min=0)
+
+        uf_l: list[torch.Tensor] = []
+        ur_l: list[torch.Tensor] = []
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=self.use_amp):
+            for gi, p in enumerate(act_p):
+                g_np = groups[gi]
+                n_g = len(g_np)
+                og = opp_g[gi, :n_g]
+                rg = rev_1d[torch.from_numpy(g_np).to(dev)].unsqueeze(-1).expand(n_g, k_w, opp_dim)
+                uf_p, _ = self.models[p].gru_opp_fwd(og)
+                urr_p, _ = self.models[p].gru_opp_rev(og.gather(1, rg))
+                uf_p = uf_p.to(dt)
+                ur_p = urr_p.to(dt).gather(
+                    1, rev_1d[torch.from_numpy(g_np).to(dev)].unsqueeze(-1).expand(n_g, k_w, d_half)
+                )
+                if n_g < bp:
+                    uf_p = F.pad(uf_p, (0, 0, 0, 0, 0, bp - n_g))
+                    ur_p = F.pad(ur_p, (0, 0, 0, 0, 0, bp - n_g))
+                uf_l.append(uf_p)
+                ur_l.append(ur_p)
+        uf = torch.stack(uf_l, dim=0).view(pa * bp, k_w, d_half)[unpad_t]
+        ur = torch.stack(ur_l, dim=0).view(pa * bp, k_w, d_half)[unpad_t]
+        hf_last = uf.gather(1, (opp_lens - 1).view(bsz, 1, 1).expand(bsz, 1, d_half)).squeeze(1)
+        hr_first = ur[:, 0]
+        u_local = torch.cat([uf, ur], dim=-1) * opp_mask.unsqueeze(-1).to(dt)
+        u_mean = u_local.sum(dim=1) / opp_lens.unsqueeze(1).to(dt)
+        u_pool = torch.cat([hf_last, hr_first, u_mean], dim=-1)
+
+        ego_dt = ego.to(dt)
+        hand54 = ego_dt[:, :54]
+        unseen54 = ego_dt[:, 85:139]
+        c2r = m0.card_to_rank.to(dt)
+        c2n = m0.card_to_nat.to(dt)
+        trunk_in = torch.cat(
+            [
+                ego_dt,
+                (hand54 @ c2r) * 0.25,
+                (unseen54 @ c2r) * 0.25,
+                ((hand54 @ c2n) > 0.5).to(dt),
+                hand54.sum(dim=1, keepdim=True) / float(H_MAX),
+                (ego_dt[:, 80:81] <= 1e-6).to(dt),
+                h_cur.to(dt),
+                u_pool,
+            ],
+            dim=-1,
+        )
+        hg = self.act_fn(
+            torch.baddbmm(self.tin_b[act_p_t], trunk_in[pad_t].view(pa, bp, -1), self.tin_w[act_p_t])
+        )
+        for lnw, lnb, w1, b1, w2, b2 in self.blks:
+            xn = F.layer_norm(hg, (hid,)) * lnw[act_p_t] + lnb[act_p_t]
+            xn = self.act_fn(torch.baddbmm(b1[act_p_t], xn, w1[act_p_t]))
+            hg = hg + torch.baddbmm(b2[act_p_t], xn, w2[act_p_t])
+        th = F.layer_norm(hg, (hid,)) * self.tn_w[act_p_t] + self.tn_b[act_p_t]
+        val = torch.baddbmm(self.cr_b[act_p_t], th, self.cr_w[act_p_t]).view(pa * bp, 1)[unpad_t].float()
+
+        ac = m0.actor
+        slice_active = active_tpl_idx is not None and active_tpl_idx.numel() < NUM_UNIV_TEMPLATES
+        if slice_active:
+            assert active_tpl_idx is not None
+            act_need = ac.act_need[active_tpl_idx].to(dt)
+            act_size = ac.act_size[active_tpl_idx].to(dt)
+            act_is_pass = ac.act_is_pass[active_tpl_idx]
+            act_family = ac.act_family[active_tpl_idx]
+            act_is_non_bomb = ac.act_is_non_bomb[active_tpl_idx]
+            act_is_non_big_bomb = ac.act_is_non_big_bomb[active_tpl_idx]
+            act_is_single_joker = ac.act_is_single_joker[active_tpl_idx]
+            st_emb_sub = self.st_emb[act_p_t][:, :, active_tpl_idx]
+            m_act = int(active_tpl_idx.numel())
+        else:
+            act_need = ac.act_need.to(dt)
+            act_size = ac.act_size.to(dt)
+            act_is_pass = ac.act_is_pass
+            act_family = ac.act_family
+            act_is_non_bomb = ac.act_is_non_bomb
+            act_is_non_big_bomb = ac.act_is_non_big_bomb
+            act_is_single_joker = ac.act_is_single_joker
+            st_emb_sub = self.st_emb[act_p_t]
+            m_act = NUM_UNIV_TEMPLATES
+
+        hand_counts = hand54 @ c2r
+        hand_size = hand54.sum(dim=1, keepdim=True)
+        h_table = (ego_dt[:, 141:142] * float(H_MAX)).clamp(min=1.0)
+        draw_empty = (ego_dt[:, 80:81] <= 1e-6).to(dt)
+        res_counts = (hand_counts.unsqueeze(1) - act_need.unsqueeze(0)).clamp(min=0.0)
+        act_sz = act_size.view(1, m_act, 1)
+        cards_left = (hand_size.unsqueeze(1) - act_sz).clamp(min=0.0)
+        non_pass_mask = (~act_is_pass).to(dt).view(1, m_act, 1)
+        empties_hand = (
+            (hand_size.unsqueeze(1) > 0.5).to(dt)
+            * (cards_left <= 0.5).to(dt)
+            * non_pass_mask
+        )
+        triggers_dig = empties_hand * draw_empty.unsqueeze(1)
+        pts_left = torch.matmul(res_counts, ac.rank_pts.to(dt)).unsqueeze(-1)
+
+        pairs_before = (hand_counts >= 1.5).to(dt).sum(dim=-1, keepdim=True).unsqueeze(1)
+        pairs_after = (res_counts >= 1.5).to(dt).sum(dim=-1, keepdim=True)
+        bombs3_before = (hand_counts >= 2.5).to(dt).sum(dim=-1, keepdim=True).unsqueeze(1)
+        bombs3_after = (res_counts >= 2.5).to(dt).sum(dim=-1, keepdim=True)
+        bombs4_before = (hand_counts >= 3.5).to(dt).sum(dim=-1, keepdim=True).unsqueeze(1)
+        bombs4_after = (res_counts >= 3.5).to(dt).sum(dim=-1, keepdim=True)
+        joker_before = ((hand_counts[:, 12:13] >= 0.5) & (hand_counts[:, 13:14] >= 0.5)).to(dt).unsqueeze(1)
+        joker_after = ((res_counts[:, :, 12:13] >= 0.5) & (res_counts[:, :, 13:14] >= 0.5)).to(dt)
+        breaks_pair = ((pairs_before - pairs_after) > 0.5).to(dt) * (act_family == 0).to(dt).view(1, m_act, 1)
+        breaks_bomb3 = ((bombs3_before - bombs3_after) > 0.5).to(dt) * act_is_non_bomb.to(dt).view(1, m_act, 1)
+        breaks_bomb4 = ((bombs4_before - bombs4_after) > 0.5).to(dt) * act_is_non_big_bomb.to(dt).view(1, m_act, 1)
+        breaks_joker = ((joker_before - joker_after) > 0.5).to(dt) * act_is_single_joker.to(dt).view(1, m_act, 1)
+        singletons_after = ((res_counts > 0.5) & (res_counts < 1.5)).to(dt).sum(dim=-1, keepdim=True)
+
+        h_b = h_table.unsqueeze(1)
+        half_h = (0.5 * h_b).clamp(min=1.0)
+        dyn_feat = torch.cat(
+            [
+                res_counts * 0.25,
+                act_sz.expand(bsz, -1, -1) / h_b,
+                cards_left / h_b,
+                cards_left / float(H_MAX),
+                empties_hand,
+                triggers_dig,
+                pts_left,
+                pairs_after / half_h,
+                pairs_after / 13.0,
+                bombs3_after / 6.0,
+                bombs4_after / 6.0,
+                joker_after,
+                breaks_pair,
+                breaks_bomb3,
+                breaks_bomb4,
+                breaks_joker,
+                singletons_after / h_b,
+                singletons_after / 15.0,
+            ],
+            dim=-1,
+        )
+
+        df_g = dyn_feat[pad_t].view(pa, bp * m_act, 32)
+        h_act = F.silu(st_emb_sub + torch.bmm(df_g, self.dyn_w[act_p_t]).view(pa, bp, m_act, act_dim))
+        a_emb = torch.baddbmm(
+            self.ao_b[act_p_t], h_act.view(pa, bp * m_act, act_dim), self.ao_w[act_p_t]
+        ).view(pa, bp, m_act, act_dim)
+        gate, bias = torch.baddbmm(self.flm_b[act_p_t], th, self.flm_w[act_p_t]).chunk(2, dim=-1)
+        fused = F.silu(a_emb * (1.0 + gate.unsqueeze(2)) + bias.unsqueeze(2))
+        sub_g = torch.baddbmm(
+            self.sc_b[act_p_t], fused.view(pa, bp * m_act, act_dim), self.sc_w[act_p_t]
+        ).view(pa, bp, m_act)
+        if self.dir_w is not None and self.dir_b is not None:
+            if slice_active:
+                assert active_tpl_idx is not None
+                dw = self.dir_w[act_p_t][:, :, active_tpl_idx]
+                db = self.dir_b[act_p_t][:, :, active_tpl_idx]
+            else:
+                dw = self.dir_w[act_p_t]
+                db = self.dir_b[act_p_t]
+            sub_g = sub_g + torch.baddbmm(db, th, dw)
+
+        sub_logits = sub_g.view(pa * bp, m_act)[unpad_t]
+        if slice_active:
+            assert active_tpl_idx is not None
+            tpl_logits = sub_logits.new_full((bsz, NUM_UNIV_TEMPLATES), -1e8)
+            tpl_logits[:, active_tpl_idx] = sub_logits
+        else:
+            tpl_logits = sub_logits
+
+        ext_logits = torch.baddbmm(self.ext_b[act_p_t], th, self.ext_w[act_p_t]).view(pa * bp, SUIT_N)[
+            unpad_t
+        ]
+        logits = torch.cat([tpl_logits, ext_logits], dim=-1).float()
+        return logits, val
 
 
 class UniversalBeliefAuxHead(nn.Module):

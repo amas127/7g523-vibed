@@ -25,6 +25,8 @@ from seven523.universal import (
 from seven523.universal_net import (
     UniversalAgent,
     UniversalBeliefAuxHead,
+    UniversalEventCache,
+    UniversalPolicyBank,
     exact_universal_suit_active,
     is_universal_checkpoint,
     load_any_agent,
@@ -375,3 +377,152 @@ def test_active_template_slicing_matches_full_318_masked_logits_and_grads() -> N
     for (n1, p1), (_, p2) in zip(a1.named_parameters(), a2.named_parameters()):
         if p1.grad is not None or p2.grad is not None:
             assert torch.allclose(p1.grad, p2.grad, atol=1e-5), f"grad mismatch on {n1}"
+
+
+def test_forward_cached_turn0_nonzero_z_init_parity() -> None:
+    torch.manual_seed(17)
+    agent = UniversalAgent(hidden=64, use_direct=True, allow_low_rank_direct=True).eval()
+    with torch.no_grad():
+        agent.z_global_init.normal_(0.0, 0.5)
+        agent.z_no_event.normal_(0.0, 0.5)
+
+    r = rules_for_table(3, 7)
+    g = Game(r)
+    s = g.new(random.Random(42))
+    v0 = g.view(s, s.current)
+    enc0 = encode_universal_view(v0)
+    ego0, oppf0, oppm0, evr0, evl0 = _to_tensors(enc0)
+
+    cache = UniversalEventCache(1, max_players=10, event_dim=agent.event_dim, device="cpu")
+    # Pre-poison cache slot 0 to verify Turn-0 initialization overwrites it
+    cache.h_gru[0].fill_(99.0)
+    cache.ev_sum[0].fill_(99.0)
+    cache.ev_last[0].fill_(99.0)
+    cache.ev_cnt[0].fill_(99)
+
+    slot_ids = torch.tensor([0], dtype=torch.long)
+    c_lg0, c_v0 = agent.forward_cached(
+        slot_ids, ego0, oppf0, oppm0, evr0, evl0, cache, max_delta_len=int(evl0.max().item())
+    )
+    f_lg0, f_v0, _, _ = agent.forward_with_context(ego0, oppf0, oppm0, evr0, evl0)
+    assert torch.allclose(c_lg0, f_lg0, atol=1e-5)
+    assert torch.allclose(c_v0, f_v0, atol=1e-5)
+    assert torch.allclose(cache.h_gru[0], agent.z_global_init, atol=1e-6)
+    assert (cache.ev_cnt[0] == 0).all()
+
+    # Advance 3 steps so delta_len > 0 on Turn 1
+    rng = random.Random(43)
+    for _ in range(3):
+        if s.done:
+            break
+        v = g.view(s, s.current)
+        legal = [a for a in range(len(catalog_for(r))) if (v.mask >> a) & 1]
+        s, _ = g.step(s, rng.choice(legal))
+
+    v1 = g.view(s, s.current)
+    enc1 = encode_universal_view(v1)
+    ego1, oppf1, oppm1, evr1, evl1 = _to_tensors(enc1)
+    d_start = int(evl0.item())
+    d_len = int(evl1.item()) - d_start
+    d_evr = evr1[:, d_start : d_start + max(1, d_len)]
+    d_evl = torch.tensor([d_len], dtype=torch.long)
+
+    c_lg1, c_v1 = agent.forward_cached(
+        slot_ids, ego1, oppf1, oppm1, d_evr, d_evl, cache, max_delta_len=d_len
+    )
+    f_lg1, f_v1, _, _ = agent.forward_with_context(ego1, oppf1, oppm1, evr1, evl1)
+    assert torch.allclose(c_lg1, f_lg1, atol=1e-5)
+    assert torch.allclose(c_v1, f_v1, atol=1e-5)
+
+
+@pytest.mark.parametrize("use_direct,slice_active", [(True, True), (False, False)])
+def test_universal_policy_bank_exact_parity(use_direct: bool, slice_active: bool) -> None:
+    torch.manual_seed(23)
+    models = []
+    for _ in range(3):
+        m = UniversalAgent(hidden=64, blocks=2, use_direct=use_direct, allow_low_rank_direct=True).eval()
+        with torch.no_grad():
+            m.z_global_init.normal_(0.0, 0.3)
+            m.z_no_event.normal_(0.0, 0.3)
+        models.append(m)
+
+    r = rules_for_table(3, 7)
+    active_idx = (
+        torch.tensor(sorted(set(local_to_univ(r))), dtype=torch.long) if slice_active else None
+    )
+    g = Game(r)
+    rng = random.Random(77)
+    states = [g.new(random.Random(10 + i)) for i in range(6)]
+    p_np = np.array([0, 1, 2, 0, 2, 1], dtype=np.int64)
+    slot_ids = torch.arange(6, dtype=torch.long)
+
+    cache_ref = UniversalEventCache(6, max_players=10, event_dim=models[0].event_dim, device="cpu")
+    cache_bnk = UniversalEventCache(6, max_players=10, event_dim=models[0].event_dim, device="cpu")
+    bank = UniversalPolicyBank(models, device=torch.device("cpu"), amp=False)
+
+    prev_lens = np.zeros(6, dtype=np.int64)
+    for step_idx in range(2):
+        views = [g.view(st, st.current) for st in states]
+        encs = [encode_universal_view(v) for v in views]
+        ego = torch.from_numpy(np.concatenate([e["ego"] for e in encs], axis=0))
+        oppf = torch.from_numpy(np.concatenate([e["opp_feats"] for e in encs], axis=0))
+        oppm = torch.from_numpy(np.concatenate([e["opp_mask"] for e in encs], axis=0))
+
+        # Delta events relative to previous step
+        cur_lens = np.array([int(e["event_lengths"][0]) for e in encs], dtype=np.int64)
+        d_lens = cur_lens - prev_lens
+        max_d = int(d_lens.max())
+        d_evr = torch.zeros((6, max(1, max_d), 2), dtype=torch.int64)
+        for i, e in enumerate(encs):
+            if d_lens[i] > 0:
+                d_evr[i, : d_lens[i]] = torch.from_numpy(
+                    e["event_records"][0, prev_lens[i] : cur_lens[i]]
+                )
+        d_evl = torch.from_numpy(d_lens)
+        prev_lens = cur_lens
+
+        ref_lg = torch.empty((6, NUM_UNIV_TEMPLATES + 4), dtype=torch.float32)
+        ref_v = torch.empty((6, 1), dtype=torch.float32)
+        for p in range(3):
+            idx = torch.from_numpy(np.flatnonzero(p_np == p))
+            lg_p, v_p = models[p].forward_cached(
+                slot_ids[idx],
+                ego[idx],
+                oppf[idx],
+                oppm[idx],
+                d_evr[idx],
+                d_evl[idx],
+                cache_ref,
+                max_delta_len=max_d,
+                active_tpl_idx=active_idx,
+            )
+            ref_lg[idx] = lg_p
+            ref_v[idx] = v_p
+
+        bnk_lg, bnk_v = bank.forward_cached(
+            p_np,
+            slot_ids,
+            ego,
+            oppf,
+            oppm,
+            d_evr,
+            d_evl,
+            cache_bnk,
+            max_delta_len=max_d,
+            active_tpl_idx=active_idx,
+        )
+
+        assert torch.allclose(bnk_lg, ref_lg, atol=1e-5), f"step {step_idx} logits mismatch"
+        assert torch.allclose(bnk_v, ref_v, atol=1e-5), f"step {step_idx} value mismatch"
+        assert torch.allclose(cache_bnk.h_gru, cache_ref.h_gru, atol=1e-5)
+        assert torch.allclose(cache_bnk.ev_sum, cache_ref.ev_sum, atol=1e-5)
+        assert torch.allclose(cache_bnk.ev_last, cache_ref.ev_last, atol=1e-5)
+        assert torch.equal(cache_bnk.ev_cnt, cache_ref.ev_cnt)
+
+        # Step games 4 times so step 1 has max_d > 0
+        for _ in range(4):
+            for i in range(6):
+                if not states[i].done:
+                    v_i = g.view(states[i], states[i].current)
+                    legal = [a for a in range(len(catalog_for(r))) if (v_i.mask >> a) & 1]
+                    states[i], _ = g.step(states[i], rng.choice(legal))

@@ -567,8 +567,9 @@ def _benchmark_policy_ms(
     agent: Any,
     cfg: ISMCTSConfig,
     views: list[tuple[Any, Any]],
+    device: torch.device,
 ) -> float:
-    pol = ISMCTSPolicy(agent, config=cfg, device=torch.device("cpu"), seed=1)
+    pol = ISMCTSPolicy(agent, config=cfg, device=device, seed=1)
     try:
         # Warm up 2 views
         for v, _ in views[:2]:
@@ -679,12 +680,14 @@ def run_equal_compute_search(
     ckpt_path: Path,
     out_dir: Path,
     deal_seeds: list[int] | None = None,
-    pairs: int = 60,
-    rollout_worlds: int = 16,
+    pairs: int = 80,
+    rollout_worlds: int = 32,
+    device_str: str = "cpu",
 ) -> dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
     deal_seeds = deal_seeds or [0, 1, 2]
-    agent, _ = load_agent(str(ckpt_path), device="cpu")
+    device = torch.device(device_str)
+    agent, _ = load_agent(str(ckpt_path), device=device_str)
     agent.eval()
 
     views = _sample_decision_views(num_views=30)
@@ -716,11 +719,11 @@ def run_equal_compute_search(
         leaf_bias=0.09,
         use_endgame=False,
     )
-    rollout_ms = _benchmark_policy_ms(agent, rollout_cfg, views)
-    rollout_indep_ms = _benchmark_policy_ms(agent, rollout_indep_cfg, views)
+    rollout_ms = _benchmark_policy_ms(agent, rollout_cfg, views, device)
+    rollout_indep_ms = _benchmark_policy_ms(agent, rollout_indep_cfg, views, device)
 
     mcts_sweep: list[dict[str, Any]] = []
-    for sims in (2, 4, 6, 8, 12, 16, 20, 25):
+    for sims in (1, 2, 3, 4, 6, 8, 12, 16, 20, 25):
         mcfg = ISMCTSConfig(
             search_mode="mcts",
             num_worlds=rollout_worlds,
@@ -733,7 +736,7 @@ def run_equal_compute_search(
             leaf_bias=0.09,
             use_endgame=False,
         )
-        ms = _benchmark_policy_ms(agent, mcfg, views)
+        ms = _benchmark_policy_ms(agent, mcfg, views, device)
         mcts_sweep.append({"sims_per_world": sims, "ms_per_move": ms})
 
     best_entry = min(mcts_sweep, key=lambda x: abs(x["ms_per_move"] - rollout_ms))
@@ -750,11 +753,11 @@ def run_equal_compute_search(
         use_endgame=False,
     )
 
-    pol_rollout = ISMCTSPolicy(agent, config=rollout_cfg, device=torch.device("cpu"), seed=1)
+    pol_rollout = ISMCTSPolicy(agent, config=rollout_cfg, device=device, seed=1)
     pol_rollout_indep = ISMCTSPolicy(
-        agent, config=rollout_indep_cfg, device=torch.device("cpu"), seed=1
+        agent, config=rollout_indep_cfg, device=device, seed=1
     )
-    pol_mcts = ISMCTSPolicy(agent, config=equal_mcts_cfg, device=torch.device("cpu"), seed=1)
+    pol_mcts = ISMCTSPolicy(agent, config=equal_mcts_cfg, device=device, seed=1)
     try:
         duel_rollout_vs_mcts = run_paired_duel_inprocess(
             "rollout_crn",
@@ -811,6 +814,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--deal-seeds", default="0,1,2")
     p.add_argument("--pairs", type=int, default=60)
     p.add_argument("--rollout-worlds", type=int, default=16)
+    p.add_argument(
+        "--device",
+        default="cuda" if torch.cuda.is_available() else "cpu",
+        help="Device for equal_compute_search (default: cuda if available else cpu)",
+    )
     return p.parse_args(argv)
 
 
@@ -867,6 +875,7 @@ def main(argv: list[str] | None = None) -> int:
             deal_seeds=deal_seeds,
             pairs=args.pairs,
             rollout_worlds=args.rollout_worlds,
+            device_str=args.device,
         )
         print(
             f"[equal_compute_search] rollout={ec['rollout_ms_per_move']:.2f}ms vs "

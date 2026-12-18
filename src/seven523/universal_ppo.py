@@ -18,7 +18,7 @@ __all__ = [
 
 @dataclass(frozen=True, slots=True)
 class UniversalPPOConfig:
-    num_minibatches: int = 4
+    num_minibatches: int = 8
     update_epochs: int = 4
     norm_adv: bool = True
     clip_coef: float = 0.1

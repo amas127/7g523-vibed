@@ -220,7 +220,7 @@ class FastUniversalCVecEnv:
         win_jump: float = 1.0,
         opponent_slots: Sequence[Sequence[Policy]] | None = None,
         pfsp: UniversalPfspTracker | None = None,
-        ev_stride: int = T_MAX,
+        ev_stride: int | None = None,
     ) -> None:
         lib = _load_nh_lib()
         if lib is None:
@@ -229,12 +229,17 @@ class FastUniversalCVecEnv:
         self.num_envs = int(num_envs)
         self.learner = int(learner)
         self.win_jump = float(win_jump)
-        self.ev_stride = int(ev_stride)
         self.tables = tuple(tables) if tables is not None else all_valid_nh_tables()
         self.table_rules: dict[tuple[int, int], Rules] = {
             (n, h): rules_for_table(n, h) for n, h in self.tables
         }
-        self.max_opps = max(n - 1 for n, _ in self.tables)
+        max_n = max(n for n, _ in self.tables)
+        self.ev_stride = (
+            int(ev_stride) if ev_stride is not None else min(T_MAX, NUM_CARDS * max_n)
+        )
+        self.max_opps = max_n - 1
+        self._ro_bufs: dict[int, dict[str, np.ndarray]] = {}
+        self._prev_max_t: int = self.ev_stride
         from .universal import local_to_univ
 
         reachable: set[int] = set()
@@ -567,6 +572,39 @@ class FastUniversalCVecEnv:
             if len(slot_ids) > 0:
                 cache.reset_slots(torch.from_numpy(slot_ids).to(cache.device))
 
+    def _get_rollout_buffers(self, num_steps: int) -> dict[str, np.ndarray]:
+        n_s = int(num_steps)
+        buf = self._ro_bufs.get(n_s)
+        if buf is None:
+            n_e = self.num_envs
+            k_w = self.max_opps
+            buf = {
+                "st_ego": np.empty((n_s, n_e, EGO_DIM), dtype=np.float32),
+                "st_oppf": np.empty((n_s, n_e, k_w, OPP_FEAT_DIM), dtype=np.float32),
+                "st_oppm": np.empty((n_s, n_e, k_w), dtype=bool),
+                "st_ev_r": np.zeros((n_s, n_e, self.ev_stride, 2), dtype=np.int64),
+                "st_ev_l": np.zeros((n_s, n_e), dtype=np.int64),
+                "st_actions": np.empty((n_s, n_e, 2), dtype=np.int64),
+                "st_logprobs": np.empty((n_s, n_e), dtype=np.float32),
+                "st_rewards": np.zeros((n_s, n_e), dtype=np.float32),
+                "st_dones": np.zeros((n_s, n_e), dtype=np.float32),
+                "st_values": np.empty((n_s, n_e), dtype=np.float32),
+                "st_masks": np.empty((n_s, n_e, NUM_UNIV_TEMPLATES + 4), dtype=bool),
+                "st_cloc": np.empty((n_s, n_e, NUM_CARDS), dtype=np.int8),
+                "st_opts": np.empty((n_s, n_e, K_MAX), dtype=np.float32),
+                "st_spts": np.empty((n_s, n_e), dtype=np.float32),
+                "tmp_full_ev": np.zeros((self.ev_stride, 2), dtype=np.int64),
+            }
+            self._ro_bufs[n_s] = buf
+            self._prev_max_t = self.ev_stride
+        else:
+            buf["st_rewards"].fill(0.0)
+            buf["st_dones"].fill(0.0)
+            buf["st_ev_l"].fill(0)
+            if self._prev_max_t > 0:
+                buf["st_ev_r"][:, :, : self._prev_max_t].fill(0)
+        return buf
+
     def collect_rollout(
         self,
         agent: Any,
@@ -578,8 +616,8 @@ class FastUniversalCVecEnv:
         amp: bool = True,
         mask_inert_suit: bool = True,
     ) -> dict[str, Any]:
-        """Async multi-seat rollout with incremental event cache & fused ``pid=1`` batching."""
-        from .universal_net import exact_universal_suit_active
+        """Async multi-seat rollout with incremental event cache & ``UniversalPolicyBank``."""
+        from .universal_net import UniversalPolicyBank, exact_universal_suit_active
 
         n_e = self.num_envs
         n_s = int(num_steps)
@@ -590,21 +628,45 @@ class FastUniversalCVecEnv:
         # Reset learner + latest_pol cursors/cache so updated weights see exact prefixes
         self.reset_pid_cursors(1, cache=cache)
 
-        # Preallocated CPU rollout buffers (transferred to GPU in one shot at end)
-        st_ego = np.empty((n_s, n_e, EGO_DIM), dtype=np.float32)
-        st_oppf = np.empty((n_s, n_e, k_w, OPP_FEAT_DIM), dtype=np.float32)
-        st_oppm = np.empty((n_s, n_e, k_w), dtype=bool)
-        st_ev_r = np.zeros((n_s, n_e, T_MAX, 2), dtype=np.int64)
-        st_ev_l = np.zeros((n_s, n_e), dtype=np.int64)
-        st_actions = np.empty((n_s, n_e, 2), dtype=np.int64)
-        st_logprobs = np.empty((n_s, n_e), dtype=np.float32)
-        st_rewards = np.zeros((n_s, n_e), dtype=np.float32)
-        st_dones = np.zeros((n_s, n_e), dtype=np.float32)
-        st_values = np.empty((n_s, n_e), dtype=np.float32)
-        st_masks = np.empty((n_s, n_e, NUM_UNIV_TEMPLATES + 4), dtype=bool)
-        st_cloc = np.empty((n_s, n_e, NUM_CARDS), dtype=np.int8)
-        st_opts = np.empty((n_s, n_e, K_MAX), dtype=np.float32)
-        st_spts = np.empty((n_s, n_e), dtype=np.float32)
+        # Build stacked homogeneous policy bank (index 0 = learner/latest)
+        def _build_bank() -> tuple[Any, np.ndarray, np.ndarray, set[int]]:
+            max_pid = max([1] + list(self._pid_to_policy.keys()))
+            p2b = np.full((max_pid + 1,), -1, dtype=np.int64)
+            p_greedy = np.zeros((max_pid + 1,), dtype=bool)
+            p2b[1] = 0
+            models = [agent]
+            for pid_k, npol in self._pid_to_policy.items():
+                if pid_k == 1:
+                    continue
+                p_greedy[pid_k] = not bool(npol.sample)
+                if npol.device == device and UniversalPolicyBank.is_compatible(agent, npol.agent):
+                    p2b[pid_k] = len(models)
+                    models.append(npol.agent)
+            return (
+                UniversalPolicyBank(models, device=device, amp=use_amp),
+                p2b,
+                p_greedy,
+                set(self._pid_to_policy.keys()),
+            )
+
+        bank, pid_to_bank, pid_is_greedy, known_pids = _build_bank()
+
+        rb = self._get_rollout_buffers(n_s)
+        st_ego = rb["st_ego"]
+        st_oppf = rb["st_oppf"]
+        st_oppm = rb["st_oppm"]
+        st_ev_r = rb["st_ev_r"]
+        st_ev_l = rb["st_ev_l"]
+        st_actions = rb["st_actions"]
+        st_logprobs = rb["st_logprobs"]
+        st_rewards = rb["st_rewards"]
+        st_dones = rb["st_dones"]
+        st_values = rb["st_values"]
+        st_masks = rb["st_masks"]
+        st_cloc = rb["st_cloc"]
+        st_opts = rb["st_opts"]
+        st_spts = rb["st_spts"]
+        tmp_full_ev = rb["tmp_full_ev"]
 
         # Async per-env state machine
         env_active = np.ones((n_e,), dtype=np.uint8)
@@ -618,7 +680,6 @@ class FastUniversalCVecEnv:
         g_n_done = ctypes.c_int(0)
         g_seats = np.empty((n_e,), dtype=np.int32)
         g_is_learner = np.empty((n_e,), dtype=np.uint8)
-        tmp_full_ev = np.zeros((T_MAX, 2), dtype=np.int64)
         tmp_full_len = ctypes.c_int64(0)
         max_t_rollout = 1
 
@@ -699,36 +760,33 @@ class FastUniversalCVecEnv:
                     cache.reset_env(i)
                     self._configure_and_deal(i)
                 self._rebuild_policy_ids()
+                if set(self._pid_to_policy.keys()) != known_pids:
+                    bank, pid_to_bank, pid_is_greedy, known_pids = _build_bank()
 
             if cnt == 0:
                 continue
 
-            tpl_out = np.empty((cnt,), dtype=np.int32)
-            suit_out = np.empty((cnt,), dtype=np.int32)
             pol_ids = self._g_pol_ids[:cnt]
             env_ids = self._g_env_ids[:cnt]
             seats = g_seats[:cnt]
             is_l = g_is_learner[:cnt]
 
-            for pid in np.unique(pol_ids):
-                idx = np.flatnonzero(pol_ids == pid)
-                pid_i = int(pid)
-                mdl = agent if pid_i == 1 else self._pid_to_policy[pid_i].agent
-                dev = device if pid_i == 1 else self._pid_to_policy[pid_i].device
-                sample_mode = True if pid_i == 1 else bool(self._pid_to_policy[pid_i].sample)
+            max_d = int(self._g_ev_l[:cnt].max())
+            slot_ids_t = torch.from_numpy(
+                env_ids.astype(np.int64) * N_MAX + seats.astype(np.int64)
+            ).to(device)
+            ego_t = torch.from_numpy(self._g_ego[:cnt]).to(device)
+            oppf_t = torch.from_numpy(self._g_opp_f[:cnt, :k_w]).to(device)
+            oppm_t = torch.from_numpy(self._g_opp_m[:cnt, :k_w].astype(bool)).to(device)
+            evr_t = torch.from_numpy(self._g_ev_r[:cnt, : max(1, max_d)]).to(device)
+            evl_t = torch.from_numpy(self._g_ev_l[:cnt]).to(device)
+            mask_t = torch.from_numpy(self._g_mask[:cnt, :NUM_UNIV_TEMPLATES] > 0.5).to(device)
 
-                slot_ids_t = torch.from_numpy(env_ids[idx] * N_MAX + seats[idx]).to(dev)
-                ego_t = torch.from_numpy(self._g_ego[idx]).to(dev)
-                oppf_t = torch.from_numpy(self._g_opp_f[idx, :k_w]).to(dev)
-                oppm_t = torch.from_numpy(self._g_opp_m[idx, :k_w].astype(bool)).to(dev)
-                max_d = int(self._g_ev_l[idx].max())
-                evr_t = torch.from_numpy(self._g_ev_r[idx, : max(1, max_d)]).to(dev)
-                evl_t = torch.from_numpy(self._g_ev_l[idx]).to(dev)
-                mask_t = torch.from_numpy(self._g_mask[idx, :NUM_UNIV_TEMPLATES] > 0.5).to(dev)
-                act_tpl_dev = active_tpl_t if dev == device else active_tpl_t.to(dev)
-
-                with torch.inference_mode(), torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
-                    logits, val = mdl.forward_cached(
+            b_idx = pid_to_bank[pol_ids]
+            with torch.inference_mode():
+                if np.all(b_idx >= 0):
+                    logits, val = bank.forward_cached(
+                        b_idx,
                         slot_ids_t,
                         ego_t,
                         oppf_t,
@@ -737,86 +795,133 @@ class FastUniversalCVecEnv:
                         evl_t,
                         cache,
                         max_delta_len=max_d,
-                        active_tpl_idx=act_tpl_dev,
+                        active_tpl_idx=active_tpl_t,
                     )
-                    h0_logits = logits[:, :NUM_UNIV_TEMPLATES].masked_fill(~mask_t, -1e8)
-                    h1_logits = logits[:, NUM_UNIV_TEMPLATES:]
-                    if sample_mode:
-                        p0 = torch.softmax(h0_logits, dim=1)
-                        p1 = torch.softmax(h1_logits, dim=1)
-                        u = torch.multinomial(p0, 1).squeeze(1)
-                        s = torch.multinomial(p1, 1).squeeze(1)
-                    else:
-                        u = h0_logits.argmax(dim=1)
-                        s = h1_logits.argmax(dim=1)
-
-                    # Compute logprobs only for learner rows
-                    l_sub = np.flatnonzero(is_l[idx] == 1)
-                    if len(l_sub) > 0:
-                        l_sub_t = torch.from_numpy(l_sub).to(dev)
-                        lp0 = torch.log_softmax(h0_logits[l_sub_t], dim=1).gather(
-                            1, u[l_sub_t].unsqueeze(1)
-                        ).squeeze(1)
-                        lp1 = torch.log_softmax(h1_logits[l_sub_t], dim=1).gather(
-                            1, s[l_sub_t].unsqueeze(1)
-                        ).squeeze(1)
-                        if mask_inert_suit:
-                            sa = exact_universal_suit_active(ego_t[l_sub_t], u[l_sub_t])
-                            lp = lp0 + lp1 * sa
-                        else:
-                            lp = lp0 + lp1
-                        lp_np = lp.cpu().numpy()
-                        val_np = val[l_sub_t].view(-1).cpu().numpy()
-                    else:
-                        lp_np = np.empty((0,), dtype=np.float32)
-                        val_np = np.empty((0,), dtype=np.float32)
-
-                u_np = u.cpu().numpy().astype(np.int32)
-                s_np = s.cpu().numpy().astype(np.int32)
-                tpl_out[idx] = u_np
-                suit_out[idx] = s_np
-
-                if len(l_sub) > 0:
-                    for pos_j, local_k in enumerate(l_sub):
-                        g_k = int(idx[local_k])
-                        i_env = int(env_ids[g_k])
-                        ps = int(pending_step[i_env])
-                        if ps >= 0:
-                            st_rewards[ps, i_env] = 0.0
-                            prev_done[i_env] = 0.0
-
-                        sp = int(step_ptr[i_env])
-                        st_ego[sp, i_env] = self._g_ego[g_k]
-                        st_oppf[sp, i_env] = self._g_opp_f[g_k, :k_w]
-                        st_oppm[sp, i_env] = self._g_opp_m[g_k, :k_w].astype(bool)
-                        st_actions[sp, i_env, 0] = int(tpl_out[g_k])
-                        st_actions[sp, i_env, 1] = int(suit_out[g_k])
-                        st_logprobs[sp, i_env] = float(lp_np[pos_j])
-                        st_values[sp, i_env] = float(val_np[pos_j])
-                        st_dones[sp, i_env] = float(prev_done[i_env])
-                        st_masks[sp, i_env] = self._g_mask[g_k] > 0.5
-                        st_cloc[sp, i_env] = self._card_loc[g_k]
-                        st_opts[sp, i_env] = self._opp_hidden_pts[g_k]
-                        st_spts[sp, i_env] = float(self._stock_pts[g_k])
-
-                        self._lib.nh_vec_get_env_full_events(
-                            self._handle,
-                            i_env,
-                            tmp_full_ev.ctypes.data_as(c_i64_p),
-                            ctypes.byref(tmp_full_len),
-                            T_MAX,
+                else:
+                    logits = torch.empty(
+                        (cnt, NUM_UNIV_TEMPLATES + 4), dtype=torch.float32, device=device
+                    )
+                    val = torch.empty((cnt, 1), dtype=torch.float32, device=device)
+                    hom_idx = np.flatnonzero(b_idx >= 0)
+                    if len(hom_idx) > 0:
+                        hom_t = torch.from_numpy(hom_idx).to(device)
+                        lg_h, v_h = bank.forward_cached(
+                            b_idx[hom_idx],
+                            slot_ids_t[hom_t],
+                            ego_t[hom_t],
+                            oppf_t[hom_t],
+                            oppm_t[hom_t],
+                            evr_t[hom_t],
+                            evl_t[hom_t],
+                            cache,
+                            max_delta_len=max_d,
+                            active_tpl_idx=active_tpl_t,
                         )
-                        flen = int(tmp_full_len.value)
-                        st_ev_l[sp, i_env] = flen
-                        if flen > 0:
-                            st_ev_r[sp, i_env, :flen] = tmp_full_ev[:flen]
-                            if flen > max_t_rollout:
-                                max_t_rollout = flen
+                        logits[hom_t] = lg_h
+                        val[hom_t] = v_h
+                    for pid in np.unique(pol_ids[b_idx < 0]):
+                        pid_i = int(pid)
+                        idx = np.flatnonzero(pol_ids == pid_i)
+                        npol = self._pid_to_policy[pid_i]
+                        dev = npol.device
+                        act_tpl_dev = active_tpl_t if dev == device else active_tpl_t.to(dev)
+                        with torch.amp.autocast(
+                            "cuda", dtype=torch.bfloat16, enabled=bool(amp and dev.type == "cuda")
+                        ):
+                            lg_p, v_p = npol.agent.forward_cached(
+                                torch.from_numpy(env_ids[idx] * N_MAX + seats[idx]).to(dev),
+                                torch.from_numpy(self._g_ego[idx]).to(dev),
+                                torch.from_numpy(self._g_opp_f[idx, :k_w]).to(dev),
+                                torch.from_numpy(self._g_opp_m[idx, :k_w].astype(bool)).to(dev),
+                                torch.from_numpy(self._g_ev_r[idx, : max(1, max_d)]).to(dev),
+                                torch.from_numpy(self._g_ev_l[idx]).to(dev),
+                                cache,
+                                max_delta_len=max_d,
+                                active_tpl_idx=act_tpl_dev,
+                            )
+                        idx_t = torch.from_numpy(idx).to(device)
+                        logits[idx_t] = lg_p.to(device)
+                        val[idx_t] = v_p.to(device)
 
-                        pending_step[i_env] = sp
-                        step_ptr[i_env] += 1
-                        if step_ptr[i_env] == n_s:
-                            need_learner_act[i_env] = 0
+                h0_logits = logits[:, :NUM_UNIV_TEMPLATES].masked_fill(~mask_t, -1e8)
+                h1_logits = logits[:, NUM_UNIV_TEMPLATES:]
+                u = torch.multinomial(torch.softmax(h0_logits, dim=1), 1).squeeze(1)
+                s = torch.multinomial(torch.softmax(h1_logits, dim=1), 1).squeeze(1)
+                greedy_mask = pid_is_greedy[pol_ids]
+                if np.any(greedy_mask):
+                    greedy_t = torch.from_numpy(greedy_mask).to(device)
+                    u = torch.where(greedy_t, h0_logits.argmax(dim=1), u)
+                    s = torch.where(greedy_t, h1_logits.argmax(dim=1), s)
+
+                l_all = np.flatnonzero(is_l == 1)
+                if len(l_all) > 0:
+                    l_t = torch.from_numpy(l_all).to(device)
+                    lp0 = (
+                        torch.log_softmax(h0_logits[l_t], dim=1)
+                        .gather(1, u[l_t].unsqueeze(1))
+                        .squeeze(1)
+                    )
+                    lp1 = (
+                        torch.log_softmax(h1_logits[l_t], dim=1)
+                        .gather(1, s[l_t].unsqueeze(1))
+                        .squeeze(1)
+                    )
+                    if mask_inert_suit:
+                        sa = exact_universal_suit_active(ego_t[l_t], u[l_t])
+                        lp = lp0 + lp1 * sa
+                    else:
+                        lp = lp0 + lp1
+                    lv_t = torch.stack([lp.float(), val[l_t].view(-1).float()], dim=1)
+                    lv_np = lv_t.cpu().numpy()
+                else:
+                    lv_np = np.empty((0, 2), dtype=np.float32)
+
+                us_np = torch.stack([u, s], dim=1).to(torch.int32).cpu().numpy()
+
+            tpl_out = np.ascontiguousarray(us_np[:, 0])
+            suit_out = np.ascontiguousarray(us_np[:, 1])
+
+            if len(l_all) > 0:
+                for pos_j, g_k_raw in enumerate(l_all):
+                    g_k = int(g_k_raw)
+                    i_env = int(env_ids[g_k])
+                    ps = int(pending_step[i_env])
+                    if ps >= 0:
+                        st_rewards[ps, i_env] = 0.0
+                        prev_done[i_env] = 0.0
+
+                    sp = int(step_ptr[i_env])
+                    st_ego[sp, i_env] = self._g_ego[g_k]
+                    st_oppf[sp, i_env] = self._g_opp_f[g_k, :k_w]
+                    st_oppm[sp, i_env] = self._g_opp_m[g_k, :k_w].astype(bool)
+                    st_actions[sp, i_env, 0] = int(tpl_out[g_k])
+                    st_actions[sp, i_env, 1] = int(suit_out[g_k])
+                    st_logprobs[sp, i_env] = float(lv_np[pos_j, 0])
+                    st_values[sp, i_env] = float(lv_np[pos_j, 1])
+                    st_dones[sp, i_env] = float(prev_done[i_env])
+                    st_masks[sp, i_env] = self._g_mask[g_k] > 0.5
+                    st_cloc[sp, i_env] = self._card_loc[g_k]
+                    st_opts[sp, i_env] = self._opp_hidden_pts[g_k]
+                    st_spts[sp, i_env] = float(self._stock_pts[g_k])
+
+                    self._lib.nh_vec_get_env_full_events(
+                        self._handle,
+                        i_env,
+                        tmp_full_ev.ctypes.data_as(c_i64_p),
+                        ctypes.byref(tmp_full_len),
+                        self.ev_stride,
+                    )
+                    flen = int(tmp_full_len.value)
+                    st_ev_l[sp, i_env] = flen
+                    if flen > 0:
+                        st_ev_r[sp, i_env, :flen] = tmp_full_ev[:flen]
+                        if flen > max_t_rollout:
+                            max_t_rollout = flen
+
+                    pending_step[i_env] = sp
+                    step_ptr[i_env] += 1
+                    if step_ptr[i_env] == n_s:
+                        need_learner_act[i_env] = 0
 
             self._lib.nh_vec_apply_seat_actions(
                 self._handle,
@@ -826,6 +931,8 @@ class FastUniversalCVecEnv:
                 tpl_out.ctypes.data_as(c_i32_p),
                 suit_out.ctypes.data_as(c_i32_p),
             )
+
+        self._prev_max_t = max_t_rollout
 
         # All envs are now paused at live bootstrap learner states; get next_value
         boot = self._publish()
