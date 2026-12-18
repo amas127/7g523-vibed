@@ -528,9 +528,9 @@ def main(argv: list[str] | None = None) -> None:
 
     rules = Rules(num_players=args.num_players)
     if args.checkpoint:
-        from .networks import NeuralPolicy, load_agent  # lazy: torch is train-only
+        from .networks import NeuralPolicy, load_any_agent  # lazy: torch is train-only
 
-        agent, _ = load_agent(args.checkpoint, device=args.device)
+        agent, _ = load_any_agent(args.checkpoint, device=args.device)
         policy: Policy = NeuralPolicy(
             agent, rules, device=args.device, sample=args.sample
         )

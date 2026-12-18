@@ -209,6 +209,10 @@ def build_csearch_plugin(
             return ismcts_policy_from_ckpt(ckpt, rules=rules, config=cfg, seed=seed)
         if spec.startswith("ckpt:"):
             ckpt = spec[len("ckpt:") :].strip()
+            from .universal_net import is_universal_checkpoint
+
+            if is_universal_checkpoint(ckpt):
+                return policy_from_spec(spec, rules, seed=seed)
             cfg = _cfg_from({}, search)
             return ismcts_policy_from_ckpt(ckpt, rules=rules, config=cfg, seed=seed)
         return policy_from_spec(spec, rules, seed=seed)

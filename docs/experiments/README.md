@@ -351,6 +351,13 @@
 
 | 报告 | 主题 | 关键结论（一句话） |
 |---|---|---|
+| [`../paper/theory.md`](../paper/theory.md) | 论文数学证明（Theorems 1–4） | Quotient-MDP 惰性子动作屏蔽、Afterstate 充分性与全秩残差评分、DSIIG 阶段相变搜索与精确终局极小极大、CRLB 与 LOLO 风格泄漏的完整证明 |
+| [`paper-master-ladder.md`](./paper-master-ladder.md) | 84,400 局统一 Master Ladder（`Random = 0`） | `F1_full_20m`（μ=249.9）超旧平顶 `bres221_9M`（198.2）**+101.2 Elo**；`F1_40m` 达 **265.0**、`search_F1_40m` 达 **271.6** |
+| [`paper-e1-synthetic.md`](./paper-e1-synthetic.md) | E1 受控合成验证（10 seeds） | 浮点精度验证 Theorem 1.1 协方差恒等式（误差 `8.88e-16`）；消除 `+0.786` 组合偏置与 `8.6%` 虚假裁剪；`hybrid_actcond` 在重尾 Zipf 全面占优 |
+| [`paper-e2-ablations.md`](./paper-e2-ablations.md) | E2 多 seed 消融矩阵（24 runs × 20M） | `A1_no_actcond` **−53.9**、`A3_no_suitmask` **−44.3**（虚假裁剪 `23.03% → 0.0000`）、`B2_oracle_critic` **−26.3**、`A4_no_belief` **−10.3** Elo |
+| [`paper-e3-search.md`](./paper-e3-search.md) | E3 搜索缩放律与 500 局精确终局审计 | `lvl1` 塌缩 −256.1 后随基线严格收敛（`+182.3 → +21.0`）；CRN 降方差 `1.68×`；空牌堆极小极大 `500/500` 零悔恨（中位 `1.25 ms`） |
+| [`paper-e4-generalization.md`](./paper-e4-generalization.md) | E4 三人局边界条件泛化（3,600 局） | 三人局惰性率 `84.0%`，屏蔽消除 `0.0817 → 0.0000` 虚假裁剪；`actcond` 在 500k 小预算即领先等参 `deep_lnres` **+16.0** Elo（3/3 seed 点数领先） |
+| [`paper-e5-placement.md`](./paper-e5-placement.md) | E5 现行 `revision 3` 定级 CRLB 与 LOLO | S3 策略一致度在 LOLO 下 $m_{\text{eff}}$ 塌缩 `10.5×`（`74.2 → 7.1`）；LOLO-S1 混合先验全段突破结果 CRLB（`49.9` vs `56.0` @ 10 局） |
 | [`warmstart-adamw-1m.md`](./warmstart-adamw-1m.md) | 后 v5 优化波：warm-start 续训（t23wswd，探索性、未预注册） | k=7 合并 vs 起点 `l1_1M` **+8.20**（z/t CI 均排除 0）但低于 +10 行动门槛；对最强参照 `t18poolself_s2` +3.91 未确认；6 因素捆绑、单因子对照未跑 → 已确认的小正增益、归因不清，不宣称过门槛 |
 | [`human-transfer-gap.md`](./human-transfer-gap.md) | 真人转移缺口调查：搜索 +110 Elo 为何未在 web 28 局体现 | 搜索部署与实验配置逐 bit 可复现；「真人没打出相应水平」前提未被数据确立；+110 是 h2h 相对分、不能与 manifest probit μ 相加；评测/rollout 对手同源 frozen champion、真人 OOD |
 | [`human-transfer-gap-adversarial.md`](./human-transfer-gap-adversarial.md) | 上述调查的对抗审查（C1–C12） | C1/C3/C4/C6 confirmed、C2/C5/C7/C8/C9/C11 收窄、C10 被推翻、C12 应删除；正确读法是「无锚点不可识别」，不是「绝对零信息」 |

@@ -138,6 +138,9 @@ class View:
     #: Public action log, oldest-first; see :attr:`GameState.plays`.  Has a
     #: default so pre-existing keyword constructions stay valid.
     plays: tuple[Play, ...] = ()
+    #: Rules under which this view was produced (``None`` for legacy synthetic
+    #: callers that did not supply ``rules=``).
+    rules: Rules | None = None
 
 
 class Game:
@@ -199,6 +202,7 @@ class Game:
             last_player=state.last_player,
             done=state.done,
             plays=state.plays,
+            rules=self.rules,
         )
 
     # -- transitions ---------------------------------------------------------

@@ -1,19 +1,55 @@
-# 7鬼523
+# 7-Gui-5-2-3 (`7g523`): Quotient-MDP RL, Afterstate Scoring, and Phase-Transition Search
 
-This is a pure VIBE card game project. If you wanna try it you might follow the intrustion below,
-be no completeness will be guaranteed. This is a card game I play with my young brother.
+A clean-room research benchmark and full-stack RL + search system for the 54-card Chinese shedding/trick-taking game **7-Gui-5-2-3** (`RULES_REVISION = 3`, `rules_id = 2e36dbea44893696`, `OBS_VERSION = 5`), featuring C99 bitboard vector rollout (`_fastcore.c`) and phase-transition search (`_fastmcts.c`).
+
+> **Current Status & Master Ladder (`Random = 0.0`, 84,400 `revision 3` games, probit-MLE $\beta=100$)**
+> - **Flat ResNet Plateau (`bres221_9M`, 11M steps):** `μ = 198.2` (preceded by 30+ pre-registered negative ablations).
+> - **Breakthrough RL Recipe (`F1_full_20m` / `F1_actcond_h512_40m`):** `μ = 249.9` at 20M (`+101.2 Elo` vs. `bres221_9M`, 3 seeds) $\to$ **`μ = 265.0`** at 40M, driven by **Quotient-MDP inert sub-action masking** (`--mask-inert-suit`, eliminating `23.0%` spurious PPO clipping) and **Hybrid FiLM + Full-Rank Afterstate Scoring** (`--arch actcond`, `ActionConditionedHead`).
+> - **C99 Phase-Transition Search (`search_F1_actcond_h512_40m`):** **`μ = 271.6`** (`+21.0 [+12.7, +29.2]` Elo over raw `F1_40m`, `1,600` paired deals), combining strategy-fusion-free root-committed CRN rollouts (`1.68×` variance reduction) with exact empty-draw $\alpha$-$\beta$ minimax (`500/500` solved, `1.25 ms` median, `0.00` regret).
+> - **Manuscript & Theory:** [paper/main.tex](paper/main.tex) | [docs/paper/theory.md](docs/paper/theory.md) | [docs/experiments/paper-master-ladder.md](docs/experiments/paper-master-ladder.md).
+
+## Paper & One-Command Reproduction
+
+```bash
+# 1. Synthetic controlled verification (Theorem 1.1–1.3 & Proposition 2.2)
+CUDA_VISIBLE_DEVICES="" OMP_NUM_THREADS=1 .venv/bin/python -u tools/verify_theory_synthetic.py --out artifacts/paper/e1_synthetic
+
+# 2. Multi-seed E2 ablations (24 runs x 20M steps + 50,400 paired H2H games)
+.venv/bin/python -u tools/run_paper_ablations.py --arms all --seeds 1,2,3 --stage all
+
+# 3. E3 search scaling, CRN variance, and 500-state exact minimax audit
+.venv/bin/python -u tools/run_paper_search_study.py --part all --out-dir artifacts/paper/e3_search
+
+# 4. E4 (3-player boundary check) & E5 (CRLB + LOLO style-leakage placement)
+.venv/bin/python -u tools/run_paper_e4_3p.py --seeds 1,2,3 --total-timesteps 500000 --deals 200 --slots 2
+CUDA_VISIBLE_DEVICES="" OMP_NUM_THREADS=1 .venv/bin/python -u tools/run_paper_e5_placement.py --deals-per-level 120
+
+# 5. Unified 84,400-game Master Ladder + deterministic LaTeX figures + PDF build
+CUDA_VISIBLE_DEVICES="" OMP_NUM_THREADS=1 .venv/bin/python -u tools/run_paper_master_ladder.py --workers 3 --bootstrap 1000
+.venv/bin/python tools/make_paper_figures.py && (cd paper && pdflatex main.tex && bibtex main && pdflatex main.tex && pdflatex main.tex)
+```
+
+### Citation
+
+```bibtex
+@misc{seven523_2026,
+  title  = {Breaking Self-Play Plateaus in Depleting-Stock Card Games via Inert Sub-Action Masking, Afterstate Scoring, and Phase-Transition Search},
+  author = {7g523 Contributors},
+  year   = {2026},
+  note   = {RULES\_REVISION=3 (rules\_id=2e36dbea44893696), OBS\_VERSION=5}
+}
+```
 
 ---
 
 一个 54 张牌的中式跑牌游戏：打满一墩收分、底牌堆补牌、**出空即撬底**结束本局。
 本仓库 = 可独立使用的纯规则核心 + Gymnasium 形状的 RL 环境 + PPO 训练/评分/定级/人机对战全链路。
 
-> **当前口径（2026-09-29）**
+> **当前口径（2026-12 更新）**
 > - 规则 **revision 3「出空即撬底」**（`rules_id=2e36dbea44893696`，[ADR-0014](docs/adr/0014-on-empty-digs.md)）。
-> - 观测 **v5**（2 家 161 维，[ADR-0009](docs/adr/0009-single-observation-and-comparison.md)）；动作空间 `MultiDiscrete([134, 4])`（[ADR-0001](docs/adr/0001-template-action-space.md) / [ADR-0004](docs/adr/0004-suit-head.md)）。
+> - 观测 **v5**（2 家 161 维、3 家 182 维，[ADR-0009](docs/adr/0009-single-observation-and-comparison.md)）；动作空间 `MultiDiscrete([134, 4])`（[ADR-0001](docs/adr/0001-template-action-space.md) / [ADR-0004](docs/adr/0004-suit-head.md)）。
 > - 评分：RandomBot=0 单基准（[ADR-0012](docs/adr/0012-single-gauge-and-greedy-removal.md)）+ 在线 OpenSkill（[ADR-0011](docs/adr/0011-openskill-rating-core.md)）+ 发布绝对表走独立 probit-MLE（[ADR-0013](docs/adr/0013-drift-free-rating-channel.md)）。
-> - 测试：`uv run pytest -q -n 4` → **859 passed**。
-> - 当前最强是推理期搜索 `search_leafq`（μ≈260）；raw PPO 顶部平台簇 183–187（11 级池，见 [experiments/README.md](docs/experiments/README.md)）。
+> - **当前最强（84,400 局统一 Master Ladder）**：C99 阶段相变搜索 `search_F1_actcond_h512_40m`（**μ=271.6**）> raw PPO `F1_actcond_h512_40m`（**μ=265.0**）> `F1_full_20m`（**μ=249.9**）>> 旧平顶 ResNet `bres221_9M`（**μ=198.2**），见 [paper-master-ladder.md](docs/experiments/paper-master-ladder.md)。
 > 历史口径（旧 `tier`、revision-2）与当前数字**禁止混比**；完整边界见实验索引。
 
 ## 快速开始

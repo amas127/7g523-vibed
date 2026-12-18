@@ -19,10 +19,10 @@ import torch
 import torch.nn as nn
 from torch.distributions.categorical import Categorical
 
-from .actions import CATALOG, joint_mask_bits, top_rank
+from .actions import CATALOG, catalog_for, joint_mask_bits, top_rank
 from .cards import CARD_ORDER, NATURAL_INDEX, POINT_VALUE, Rank
 from .combos import ComboKind
-from .env import OBS_VERSION, encode_observation, encode_observation_into
+from .env import OBS_VERSION, encode_observation, encode_observation_into, observation_dim
 from .game import View
 from .history import (
     EVENT_DIM,
@@ -33,6 +33,23 @@ from .history import (
     encode_history,
 )
 from .rules import DEFAULT_RULES, Rules
+from .universal import (
+    NUM_UNIV_TEMPLATES,
+    encode_universal_views,
+    project_mask_to_univ,
+    univ_to_local,
+    validate_universal_view,
+)
+from .universal_net import (
+    UniversalActionConditionedHead,
+    UniversalAgent,
+    UniversalBeliefAuxHead,
+    exact_universal_suit_active,
+    is_universal_checkpoint,
+    load_any_agent,
+    load_universal_agent,
+    save_universal_agent,
+)
 
 __all__ = [
     "Agent",
@@ -43,13 +60,21 @@ __all__ = [
     "NeuralPolicy",
     "OracleCritic",
     "SequenceEncoder",
+    "UniversalActionConditionedHead",
+    "UniversalAgent",
+    "UniversalBeliefAuxHead",
+    "exact_universal_suit_active",
     "hl_gauss_loss",
     "WarmStart",
     "WarmStartLayoutError",
     "history_layout",
+    "is_universal_checkpoint",
     "layer_init",
     "load_agent",
+    "load_any_agent",
+    "load_universal_agent",
     "save_agent",
+    "save_universal_agent",
     "warm_start_from",
     "warm_start_into",
 ]
@@ -637,6 +662,7 @@ class ActionConditionedHead(nn.Module):
         out_std: float = 0.01,
         act_dim: int = 64,
         use_direct: bool = True,
+        use_residual: bool = True,
     ) -> None:
         super().__init__()
         tables = _build_card_action_tables()
@@ -655,7 +681,13 @@ class ActionConditionedHead(nn.Module):
 
         # Split static (134 x 24, computed once per batch) + dynamic (B x 134 x 23)
         self.static_proj = layer_init(nn.Linear(24, act_dim))
-        self.dyn_proj = layer_init(nn.Linear(23, act_dim, bias=False))
+        self.use_residual = bool(use_residual)
+        if self.use_residual:
+            self.dyn_proj: nn.Module | None = layer_init(
+                nn.Linear(23, act_dim, bias=False)
+            )
+        else:
+            self.dyn_proj = None
         self.act_out = layer_init(nn.Linear(act_dim, act_dim))
         self.state_film = layer_init(nn.Linear(hidden, act_dim * 2), std=0.5)
         self.score_out = layer_init(nn.Linear(act_dim, 1), std=out_std)
@@ -674,55 +706,56 @@ class ActionConditionedHead(nn.Module):
             self.extra_head = None
 
     def forward(self, hidden: torch.Tensor, obs: torch.Tensor) -> torch.Tensor:
-        hand54 = obs[:, :54]
-        hand_counts = hand54 @ self.card_to_rank  # (B, 15)
-        hand_size = hand54.sum(dim=1, keepdim=True)  # (B, 1)
-        draw_empty = (obs[:, 80:81] <= 1e-6).float()  # (B, 1)
+        static_h = self.static_proj(self.act_static).unsqueeze(0)
+        if self.dyn_proj is not None:
+            hand54 = obs[:, :54]
+            hand_counts = hand54 @ self.card_to_rank  # (B, 15)
+            hand_size = hand54.sum(dim=1, keepdim=True)  # (B, 1)
+            draw_empty = (obs[:, 80:81] <= 1e-6).float()  # (B, 1)
 
-        # Post-play residual hand across all 134 templates simultaneously
-        res_counts = (hand_counts.unsqueeze(1) - self.act_need.unsqueeze(0)).clamp(
-            min=0.0
-        )  # (B, 134, 15)
-        cards_left = (
-            hand_size.unsqueeze(1) - self.act_size.view(1, self.n_tpl, 1)
-        ).clamp(min=0.0)
-        empties_hand = (cards_left <= 0.5).float()
-        triggers_dig = empties_hand * draw_empty.unsqueeze(1)
-        pts_left = (res_counts @ self.rank_pts).unsqueeze(-1)
-        pairs_before = (hand_counts >= 1.5).float().sum(dim=-1, keepdim=True)
-        pairs_after = (res_counts >= 1.5).float().sum(dim=-1, keepdim=True)
-        bombs_before = (hand_counts >= 2.5).float().sum(dim=-1, keepdim=True)
-        bombs_after = (res_counts >= 2.5).float().sum(dim=-1, keepdim=True)
-        breaks_pair = (
-            ((pairs_before.unsqueeze(1) - pairs_after) > 0.5).float()
-            * self.act_is_single.view(1, self.n_tpl, 1)
-        )
-        breaks_bomb = (
-            ((bombs_before.unsqueeze(1) - bombs_after) > 0.5).float()
-            * self.act_is_non_bomb.view(1, self.n_tpl, 1)
-        )
-        singletons_after = (
-            (res_counts == 1.0).float().sum(dim=-1, keepdim=True) / 7.0
-        )
+            # Post-play residual hand across all 134 templates simultaneously
+            res_counts = (hand_counts.unsqueeze(1) - self.act_need.unsqueeze(0)).clamp(
+                min=0.0
+            )  # (B, 134, 15)
+            cards_left = (
+                hand_size.unsqueeze(1) - self.act_size.view(1, self.n_tpl, 1)
+            ).clamp(min=0.0)
+            empties_hand = (cards_left <= 0.5).float()
+            triggers_dig = empties_hand * draw_empty.unsqueeze(1)
+            pts_left = (res_counts @ self.rank_pts).unsqueeze(-1)
+            pairs_before = (hand_counts >= 1.5).float().sum(dim=-1, keepdim=True)
+            pairs_after = (res_counts >= 1.5).float().sum(dim=-1, keepdim=True)
+            bombs_before = (hand_counts >= 2.5).float().sum(dim=-1, keepdim=True)
+            bombs_after = (res_counts >= 2.5).float().sum(dim=-1, keepdim=True)
+            breaks_pair = (
+                ((pairs_before.unsqueeze(1) - pairs_after) > 0.5).float()
+                * self.act_is_single.view(1, self.n_tpl, 1)
+            )
+            breaks_bomb = (
+                ((bombs_before.unsqueeze(1) - bombs_after) > 0.5).float()
+                * self.act_is_non_bomb.view(1, self.n_tpl, 1)
+            )
+            singletons_after = (
+                (res_counts == 1.0).float().sum(dim=-1, keepdim=True) / 7.0
+            )
 
-        dyn_feat = torch.cat(
-            [
-                res_counts * 0.25,
-                cards_left * (1.0 / 7.0),
-                empties_hand,
-                triggers_dig,
-                pts_left,
-                pairs_after * (1.0 / 3.0),
-                breaks_pair,
-                breaks_bomb,
-                singletons_after,
-            ],
-            dim=-1,
-        )  # (B, 134, 23)
-
-        h_act = torch.nn.functional.silu(
-            self.static_proj(self.act_static).unsqueeze(0) + self.dyn_proj(dyn_feat)
-        )
+            dyn_feat = torch.cat(
+                [
+                    res_counts * 0.25,
+                    cards_left * (1.0 / 7.0),
+                    empties_hand,
+                    triggers_dig,
+                    pts_left,
+                    pairs_after * (1.0 / 3.0),
+                    breaks_pair,
+                    breaks_bomb,
+                    singletons_after,
+                ],
+                dim=-1,
+            )  # (B, 134, 23)
+            h_act = torch.nn.functional.silu(static_h + self.dyn_proj(dyn_feat))
+        else:
+            h_act = torch.nn.functional.silu(static_h)
         act_emb = self.act_out(h_act)  # (B, 134, act_dim)
         gate, bias = self.state_film(hidden).chunk(2, dim=-1)
         fused = torch.nn.functional.silu(
@@ -862,6 +895,7 @@ class Agent(nn.Module):
         vf_min: float = -2.2,
         vf_max: float = 2.2,
         actcond_no_direct: bool = False,
+        actcond_no_residual: bool = False,
     ) -> None:
         super().__init__()
         if activation not in _ACTIVATIONS:
@@ -912,6 +946,7 @@ class Agent(nn.Module):
         #: compression bottleneck (e.g. 0.25 at hidden 64 = (64, 16, 64)).
         self.res_expansion = float(res_expansion)
         self.actcond_no_direct = bool(actcond_no_direct)
+        self.actcond_no_residual = bool(actcond_no_residual)
         #: Amendment A2: heteroscedastic critic -> (mean, logvar) head trained
         #: with the Gaussian NLL (see docs/depth-normalization-plan.md §11).
         self.vf_nll = bool(vf_nll)
@@ -1121,6 +1156,7 @@ class Agent(nn.Module):
                 self._nvec_list,
                 out_std=actor_out_std,
                 use_direct=not self.actcond_no_direct,
+                use_residual=not self.actcond_no_residual,
             )
         else:
             self.actor = make_head(
@@ -1339,6 +1375,7 @@ class Agent(nn.Module):
         event_mask: torch.Tensor | None = None,
         *,
         mask_inert_suit: bool = False,
+        mask_inert_entropy: bool | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Return ``(action, logprob, entropy, value)``.
 
@@ -1384,25 +1421,33 @@ class Agent(nn.Module):
                 "suit_active": suit_active.detach(),
                 "lp0": lp0.detach(),
             }
-            if mask_inert_suit:
-                logprob = lp0 + lp1_raw * suit_active
-                entropy = ent0_raw + ent1_raw * suit_active
-            else:
-                logprob = lp0 + lp1_raw
-                entropy = ent0_raw + ent1_raw
-                if len(multi_categoricals) > 2:
-                    extra_lp = torch.stack(
-                        [
-                            cat.log_prob(ha)
-                            for ha, cat in zip(action[2:], multi_categoricals[2:])
-                        ]
-                    ).sum(0)
-                    extra_ent = torch.stack(
-                        [cat.entropy() for cat in multi_categoricals[2:]]
-                    ).sum(0)
-                    logprob = logprob + extra_lp
-                    entropy = entropy + extra_ent
-        elif mask_inert_suit and len(multi_categoricals) >= 2:
+            mask_ent = (
+                bool(mask_inert_suit)
+                if mask_inert_entropy is None
+                else bool(mask_inert_entropy)
+            )
+            logprob = lp0 + (lp1_raw * suit_active if mask_inert_suit else lp1_raw)
+            entropy = ent0_raw + (ent1_raw * suit_active if mask_ent else ent1_raw)
+            if not mask_inert_suit and not mask_ent and len(multi_categoricals) > 2:
+                extra_lp = torch.stack(
+                    [
+                        cat.log_prob(ha)
+                        for ha, cat in zip(action[2:], multi_categoricals[2:])
+                    ]
+                ).sum(0)
+                extra_ent = torch.stack(
+                    [cat.entropy() for cat in multi_categoricals[2:]]
+                ).sum(0)
+                logprob = logprob + extra_lp
+                entropy = entropy + extra_ent
+        elif (
+            mask_inert_suit or bool(mask_inert_entropy)
+        ) and len(multi_categoricals) >= 2:
+            mask_ent = (
+                bool(mask_inert_suit)
+                if mask_inert_entropy is None
+                else bool(mask_inert_entropy)
+            )
             c2r, act_tr, act_elig = _suit_mask_tables(x.device)
             tpl = action[0]
             hand_counts = x[:, :54] @ c2r
@@ -1412,11 +1457,11 @@ class Agent(nn.Module):
                 & (hand_counts.gather(1, top_r.unsqueeze(1)).squeeze(1) >= 1.5)
             ).to(logits.dtype)
             lp0 = multi_categoricals[0].log_prob(tpl)
-            lp1 = multi_categoricals[1].log_prob(action[1]) * suit_active
-            logprob = lp0 + lp1
+            lp1_raw = multi_categoricals[1].log_prob(action[1])
+            logprob = lp0 + (lp1_raw * suit_active if mask_inert_suit else lp1_raw)
             ent0 = multi_categoricals[0].entropy()
-            ent1 = multi_categoricals[1].entropy() * suit_active
-            entropy = ent0 + ent1
+            ent1_raw = multi_categoricals[1].entropy()
+            entropy = ent0 + (ent1_raw * suit_active if mask_ent else ent1_raw)
         else:
             logprob = torch.stack(
                 [
@@ -1515,6 +1560,7 @@ def save_agent(path: str | Path, agent: Agent, extra: dict[str, Any] | None = No
         "gn_groups": getattr(agent, "gn_groups", 8),
         "res_expansion": getattr(agent, "res_expansion", 3),
         "actcond_no_direct": getattr(agent, "actcond_no_direct", False),
+        "actcond_no_residual": getattr(agent, "actcond_no_residual", False),
         "history_layout": history_layout(agent),
     }
     if extra:
@@ -1576,6 +1622,7 @@ def load_agent(
         gn_groups=payload.get("gn_groups", 8),
         res_expansion=payload.get("res_expansion", 3),
         actcond_no_direct=payload.get("actcond_no_direct", False),
+        actcond_no_residual=payload.get("actcond_no_residual", False),
     )
     agent.load_state_dict(payload["model"])
     extra = payload.get("extra", {})
@@ -1825,6 +1872,8 @@ def warm_start_from(
         and not _res_expansion_mismatch(agent, loaded)
         and bool(getattr(loaded, "actcond_no_direct", False))
         == bool(getattr(agent, "actcond_no_direct", False))
+        and bool(getattr(loaded, "actcond_no_residual", False))
+        == bool(getattr(agent, "actcond_no_residual", False))
     ):
         agent.load_state_dict(loaded.state_dict())
         copied: list[str] = []
@@ -1860,15 +1909,79 @@ class NeuralPolicy:
         self.device = torch.device(device)
         self.sample = sample
         self.rng = random.Random(seed)
+        self._is_universal = bool(getattr(self.agent, "is_universal", False))
         self._nvec = [int(v) for v in self.agent.nvec.tolist()]
         self._n0 = self._nvec[0]
         self._n0_mask = (1 << self._n0) - 1
-        self._obs_buf = np.empty(self.agent.obs_dim, dtype=np.float32)
+        self._obs_buf = (
+            np.empty(0, dtype=np.float32)
+            if self._is_universal
+            else np.empty(self.agent.obs_dim, dtype=np.float32)
+        )
+
+    def _validate_legacy_rules(self, view: View) -> Rules:
+        r = view.rules if view.rules is not None else self.rules
+        exp_obs = observation_dim(r.num_players)
+        exp_n0 = len(catalog_for(r))
+        if exp_obs != self.agent.obs_dim or exp_n0 != self._n0:
+            raise ValueError(
+                f"legacy obs_v5 checkpoint (obs_dim={self.agent.obs_dim}, n0={self._n0}) "
+                f"cannot act under rules {r!r} (expected obs_dim={exp_obs}, n0={exp_n0})"
+            )
+        return r
+
+    def _act_universal_batch(self, views: Sequence[View]) -> list[tuple[int, int | None]]:
+        eff_rules: list[Rules] = []
+        masks_np = np.empty((len(views), NUM_UNIV_TEMPLATES), dtype=np.bool_)
+        for i, v in enumerate(views):
+            r = validate_universal_view(v, self.rules)
+            loc_len = len(catalog_for(r))
+            if (int(v.mask) & ((1 << loc_len) - 1)) == 0:
+                raise ValueError("NeuralPolicy was asked to act with no legal action")
+            eff_rules.append(r)
+            masks_np[i] = project_mask_to_univ(v.mask, r)[:NUM_UNIV_TEMPLATES]
+
+        enc = encode_universal_views(views, fallback_rules=self.rules)
+        ego = torch.from_numpy(enc["ego"]).to(self.device)
+        opp_feats = torch.from_numpy(enc["opp_feats"]).to(self.device)
+        opp_mask = torch.from_numpy(enc["opp_mask"]).to(self.device)
+        ev_rec = torch.from_numpy(enc["event_records"]).to(self.device)
+        ev_len = torch.from_numpy(enc["event_lengths"]).to(self.device)
+        head0_mask = torch.from_numpy(masks_np).to(self.device)
+
+        logits = self.agent.policy_logits(ego, opp_feats, opp_mask, ev_rec, ev_len)
+        n0 = NUM_UNIV_TEMPLATES
+        head0_logits = logits[:, :n0].masked_fill(~head0_mask, -1e8)
+        if self.sample:
+            u_list = (
+                torch.multinomial(torch.softmax(head0_logits, dim=1), 1)
+                .squeeze(1)
+                .tolist()
+            )
+            c1_list = (
+                torch.multinomial(torch.softmax(logits[:, n0 : n0 + 4], dim=1), 1)
+                .squeeze(1)
+                .tolist()
+            )
+        else:
+            u_list = head0_logits.argmax(dim=1).tolist()
+            c1_list = logits[:, n0 : n0 + 4].argmax(dim=1).tolist()
+
+        out: list[tuple[int, int | None]] = []
+        for r, u_id, s_id in zip(eff_rules, u_list, c1_list):
+            loc_id = univ_to_local(r)[u_id]
+            if loc_id < 0:
+                raise RuntimeError(f"universal template {u_id} is not representable in {r!r}")
+            out.append((loc_id, s_id))
+        return out
 
     @torch.inference_mode()
     def act(self, view: View) -> tuple[int, int | None]:
         """Pick ``(template_id, suit | None)``; ``suit`` is ``None`` on the old
         single-head checkpoints so they keep working."""
+        if self._is_universal:
+            return self._act_universal_batch((view,))[0]
+        self._validate_legacy_rules(view)
         nvec = self._nvec
         n0 = self._n0
         if (view.mask & self._n0_mask) == 0:
@@ -1906,6 +2019,8 @@ class NeuralPolicy:
         b = len(views)
         if b == 0:
             return []
+        if self._is_universal:
+            return self._act_universal_batch(views)
         if (
             b == 1
             or getattr(self.agent, "seq_len", 0) > 0
@@ -1917,8 +2032,8 @@ class NeuralPolicy:
         n0_mask = self._n0_mask
         obs_np = np.empty((b, self.agent.obs_dim), dtype=np.float32)
         mask_np = np.empty((b, n0), dtype=np.bool_)
-        rules = self.rules
         for i, view in enumerate(views):
+            rules = self._validate_legacy_rules(view)
             if (view.mask & n0_mask) == 0:
                 raise ValueError("NeuralPolicy was asked to act with no legal action")
             encode_observation_into(view, rules, obs_np[i])
@@ -2044,6 +2159,18 @@ class NeuralPolicy:
         checkpoint carries one, else ``None``.  This is the one-forward-pass
         readout (no search, no rollouts) the web table shows live.
         """
+        if self._is_universal:
+            validate_universal_view(view, self.rules)
+            enc = encode_universal_views((view,), fallback_rules=self.rules)
+            val = self.agent.get_value(
+                torch.from_numpy(enc["ego"]).to(self.device),
+                torch.from_numpy(enc["opp_feats"]).to(self.device),
+                torch.from_numpy(enc["opp_mask"]).to(self.device),
+                torch.from_numpy(enc["event_records"]).to(self.device),
+                torch.from_numpy(enc["event_lengths"]).to(self.device),
+            )
+            return float(val.reshape(-1)[0]), None
+        self._validate_legacy_rules(view)
         obs, seqs, events, event_seats, event_mask = self._observation_inputs(view)
         if getattr(self.agent, "vf_outcome", False):
             value, outcome = self.agent.get_value_and_outcome(

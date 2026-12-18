@@ -44,6 +44,7 @@ class PPOConfig:
     vf_outcome: bool = False
     outcome_coef: float = 1.0
     mask_inert_suit: bool = False
+    mask_inert_entropy: bool | None = None
     vf_hl_gauss: bool = False
     rnad_coef: float = 0.0
     belief_aux_coef: float = 0.0
@@ -65,6 +66,7 @@ class PPOConfig:
             vf_outcome=getattr(args, "vf_outcome", False),
             outcome_coef=getattr(args, "outcome_coef", 1.0),
             mask_inert_suit=getattr(args, "mask_inert_suit", False),
+            mask_inert_entropy=getattr(args, "mask_inert_entropy", None),
             vf_hl_gauss=getattr(args, "vf_hl_gauss", False),
             rnad_coef=getattr(args, "rnad_coef", 0.0),
             belief_aux_coef=getattr(args, "belief_aux_coef", 0.0),
@@ -339,6 +341,7 @@ def ppo_update(
                     None if batch.event_mask is None else batch.event_mask[mb_inds]
                 ),
                 mask_inert_suit=config.mask_inert_suit,
+                mask_inert_entropy=config.mask_inert_entropy,
             )
             logratio = newlogprob - batch.logprobs[mb_inds]
             ratio = logratio.exp()

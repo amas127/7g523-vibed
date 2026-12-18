@@ -625,10 +625,13 @@ class NumpyAgent:
             self._static_proj_cache = _linear(
                 tables["act_static"], self.weights, "actor.static_proj"
             )
-        h_act = _silu(
-            self._static_proj_cache[None, :, :]
-            + _linear(dyn_feat, self.weights, "actor.dyn_proj")
-        )
+        if "actor.dyn_proj.weight" in self.weights:
+            h_act = _silu(
+                self._static_proj_cache[None, :, :]
+                + _linear(dyn_feat, self.weights, "actor.dyn_proj")
+            )
+        else:
+            h_act = _silu(self._static_proj_cache[None, :, :])
         act_emb = _linear(h_act, self.weights, "actor.act_out")
         film = _linear(hidden, self.weights, "actor.state_film")
         gate, bias = np.split(film, 2, axis=-1)

@@ -85,7 +85,7 @@ def build_catalog(rules: Rules = DEFAULT_RULES) -> tuple[Action, ...]:
             ranks = tuple(NATURAL_ORDER[(start + k) % cycle] for k in range(length))
             catalog.append(Action(ComboKind.STRAIGHT, ranks))
 
-    max_pairs = min(rules.consecutive_pairs_max, cycle // 2)
+    max_pairs = min(rules.consecutive_pairs_max, cycle)
     for pairs in range(rules.consecutive_pairs_min, max_pairs + 1):
         for start in range(cycle):
             ranks = tuple(NATURAL_ORDER[(start + k) % cycle] for k in range(pairs))

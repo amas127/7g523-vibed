@@ -1,8 +1,9 @@
 # Adversarial Architecture Audit (Cycle 1): Universal Stateless `(N, H)`-Invariant Architecture
 
-> **Method:** `doubt-driven-development` (Steps 1–3 complete; Step 4 `RECONCILE` pending user response on cross-model second opinion).
-> **Reviewer:** Fresh-context Adversarial Architecture Auditor (`28940d21-9769-4b26-9070-a1c00f5f05a2`).
-> **Note:** `CLAIM` was withheld from the reviewer; only `ARTIFACT` + `CONTRACT` were passed.
+> **Method:** `doubt-driven-development` (Cycles 1–3 complete; **31 / 31 findings resolved** into [`docs/intent/universal-nh-spec.md`](./universal-nh-spec.md)).
+> **Cross-Model Escalation:** User skipped external cross-model review ("Then fix these issues."); proceeding with single-model findings only.
+> **Reviewers:** Fresh-context Adversarial Auditors (`28940d21-9769-4b26-9070-a1c00f5f05a2`, `13410d83-6d60-445e-ae9f-bfc1e187a64f`, `2d6585cd-be39-45af-9ac6-b10756e161f9`).
+> **Note:** `CLAIM` was withheld from every reviewer; only `ARTIFACT` + `CONTRACT` were passed.
 
 ---
 
@@ -97,3 +98,44 @@
 - **R6 (Zero-`NaN` Packed Recurrence & Explicit Ring Features):** Use learned `z_global_init` when `T = 0` (packing only `T >= 1` rows), learned `z_no_event` + `has_acted_k` when `count_k = 0`, safe zero-denominator tallies, explicit `N_max = 10` (covering all `H >= 5` tables since `10 * 5 = 50 <= 54`), and `pack_padded_sequence` (`lengths = N - 1 >= 1`) on `BiGRU_opp` so padded-batch and single-row outputs match bit-for-bit. Leave `history.py` untouched.
 - **R7 (Sparse `UniversalBeliefAuxHead` + Masked Softmax + `_FastVecEnv` Oracle):** Gather only active `(b_idx, c_idx) = nonzero(unseen_mask)` (returning `0.0 * logits.sum()` when `|U_t| == 0`), mask `~opp_mask`, `opp_count == 0`, and `Stock` (when `draw_count == 0`) to `-1e9` before `F.cross_entropy`, and emit compact `int8[54]` card-location + `float32[N_max-1]` hidden-point targets from `_FastVecEnv`.
 - **R8 (`N`-Symmetric Reward, `1/N` PFSP, Compact Int64 Events, Single-Pass PPO, `UniversalAgent` Schema):** Center `N`-player reward shaping so symmetric self-play expected return is `0` for all `N`; calibrate PFSP around `1/N` parity with winner-only credit; store compact `int64` `(seat, card_lo, card_hi, flags)` events (~`29×` less VRAM, expanded on-the-fly per minibatch); share one trunk/GRU pass between PPO and `UniversalBeliefAuxHead`; and persist `UniversalAgent` (`schema="universal_nh_v1"`, including `UniversalBeliefAuxHead`) cleanly alongside untouched `obs_version == 5` loading.
+
+---
+
+## Cycle 2 Adversarial Audit (`13410d83-6d60-445e-ae9f-bfc1e187a64f`, 17 Verified Findings)
+
+Audited the Cycle-1 reconciled spec (`239` templates, `View.rules = DEFAULT_RULES`, `load_agent` polymorphism) and caught 17 deeper GPU, seam, rule, and feature bugs:
+- **C2.1 (`word1` `N=0` `NaN` poisoning):** Zero-padded `word1 == 0` unpacked `N = 0` and divided by `0` before `pack_padded_sequence`, producing `0.0 * NaN = NaN` gradients on update 1; plus `classify` needed `None` guard and `v.plays[-540:]` truncation. **Resolved:** clamp `N_safe >= 2`, zero-mask before `event_mlp`, add `@lru_cache` `_card_tuple_info` + `[-540:]` truncation.
+- **C2.2 (`T_b == 0` empty pack & `h_0` discontinuity):** Single-view Turn-0 batches crashed `pack_padded_sequence` on `0` rows, and `T_b >= 1` started from `h_0 = 0` instead of `z_global_init`. **Resolved:** guard `if nz.numel() > 0:` and pass `h_0 = z_global_init`.
+- **C2.3 (`BiGRU_opp` missing `total_length=9`):** Unpacking defaulted to `max(N_b - 1)`, crashing `opp_mask` (`width 9`) and `UniversalBeliefAuxHead` (`10` destinations) whenever `N < 10`. **Resolved:** `pad_packed_sequence(..., total_length=9)`.
+- **C2.4 (CUDA `lengths` crash):** `pack_padded_sequence` requires 1D CPU `int64` `lengths`. **Resolved:** `.cpu()` on both `lengths` tensors.
+- **C2.5 (`_can_use_fast_c` routing):** `FastCVecEnv` did not exclude `UniversalAgent` under `DEFAULT_RULES`. **Resolved:** check `getattr(pol.agent, "is_universal", False)` in `fastenv.py:_can_use_fast_c`.
+- **C2.6 (`NeuralPolicy.__init__` & `value_and_outcome`):** Both assumed `agent.obs_dim` and `obs_v5`. **Resolved:** branch on `_is_universal` in `__init__` and `value_and_outcome`.
+- **C2.7 (`View.rules = DEFAULT_RULES` silent `(2, H != 7)` corruption):** Synthetic 2p views defaulted to `H=7` (`2 == 2` passed). **Resolved:** default `View.rules: Rules | None = None` and fall back to `self.rules`.
+- **C2.8 (Incomplete `View` validation & `mask == 0` `-1` crash):** Allowed `N=11`, `H=0`, and `v.mask == 0 -> univ_to_local = -1`. **Resolved:** strict `(N, H)` bounds + `mask != 0` guard raising `ValueError`.
+- **C2.9 (Polymorphic `load_agent` & `rules_for_table` float/bool):** Broke typed `Agent` callers (`warm_start_from`, `npnet`, `mcts`). **Resolved:** keep `load_agent`/`save_agent` legacy-only, add `save_universal_agent`/`load_universal_agent`/`load_any_agent`, and enforce strict `int` check in `rules_for_table`.
+- **C2.10 (`actions.py:88` 7..13 consecutive pairs):** `cycle // 2` banned 7..13 consecutive pairs on `H in 14..27`. **Resolved:** 1-line fix `min(rules.consecutive_pairs_max, cycle)` (`0` change for `consecutive_pairs_max <= 6`), yielding `318`-template `UNIVERSAL_CATALOG`.
+- **C2.11 (Algebraic `suit_active` bug for `top_need == 2`):** Pair beating only needs `1` card above `inc_top_suit`, so `>= 2` distinct beating realizations require `(hand_count > top_need + 0.5) & (avail_above_inc > 1.5)`. **Resolved.**
+- **C2.12 (`hidden = 128 < 318` rank deficiency & `mask_inert_suit=False` default):** **Resolved:** default `UniversalAgent(hidden=512 >= 318)` and `mask_inert_suit=True`.
+- **C2.13 (Afterstate features missing 王炸 / 4-bomb breaking):** **Resolved:** explicit `32`-d `dyn_feat` tracking `bombs3`, `bombs4`, and `joker_bomb`.
+- **C2.14 (`v.incumbent is None` trick-pass leak, undefined `active_ahead_k`, missing `ego_revealed`):** **Resolved:** force trick-pass flags to `0.0` when `v.incumbent is None`, define exact `active_ahead_k`, and append `ego_revealed` (`165`-d `ego`).
+- **C2.15 (`UniversalBeliefAuxHead` layers, `> 1e-6` validity, separate params):** **Resolved:** explicit 4 linear heads outside `UniversalAgent.parameters()`, `.transpose(1, 2)`, `> 1e-6` thresholds, live-state-only targets.
+- **C2.16 (`Phi_N` dense vs. terminal contradiction & `3x` `N`-skew):** **Resolved:** `terminal_win_nzs` (zero intermediate reward, rank-centered zero-sum terminal bonus).
+- **C2.17 (`SAME_STEP` `finished_id` staleness):** **Resolved:** pre-reset snapshot of `(N_done, scores_done, active_member_ids)` before resampling `(N_next, H_next)`.
+
+---
+
+## Cycle 3 Adversarial Audit (`2d6585cd-be39-45af-9ac6-b10756e161f9`, 6 Verified Findings)
+
+Audited the Cycle-2 reconciled spec and caught 6 remaining integration and training-loop bugs:
+- **C3.1 (`N * H == 54` 0-learner-turn deal crash):** Reproduced in `Seven523Env(Rules(num_players=9, hand_size=6))` at episode 658 (Turn-1 opponent instant 撬底 ends episode before learner acts, causing swept point cards to corrupt `card_loc` and `step()` to raise `RuntimeError("the game is over")`). **Resolved:** `while match.done:` loop in both `reset()` and `SAME_STEP` auto-reset, skipping 0-turn deals.
+- **C3.2 (Legacy `NeuralPolicy` `v.rules != self.rules` bypass):** `policy_from_spec(spec, rules)` sets `self.rules = rules` so `v.rules == self.rules` always passed, silently mis-indexing `(2, 10)` actions. **Resolved:** structural validation (`observation_dim(r.num_players) == self.agent.obs_dim` and `len(catalog_for(r)) == self._n0`) in `act`, `act_batch`, and `value_and_outcome`.
+- **C3.3 (`play` / `eval` / `desktop` & `test_arena.py` monkeypatch):** `play.py`, `eval.py`, and `desktop.py:ismcts_policy_from_ckpt` called `load_agent` directly; bypassing `networks.load_agent` in `load_any_agent` breaks `tests/test_arena.py`. **Resolved:** wire `load_any_agent` into `play`/`eval`, guard `desktop.py`, delegate legacy payloads via `seven523.networks.load_agent`, and validate `isinstance(payload, Mapping)` / unknown `"schema"`.
+- **C3.4 (`web/table.py` `"terminal_win_nzs"` scaling):** `free_play_estimate` would omit `2x` critic rescaling and `win_prob` unless `"terminal_win_nzs"` is added to `unified_jump`. **Resolved.**
+- **C3.5 (`PfspController.record` float weight & legacy pool mismatch):** `PfspController.records` is `dict[str, list[int]]`. **Resolved:** dedicated `UniversalPfspTracker` (`dict[str, list[float]]`) + startup rejection of legacy `ckpt:` pool members when `(N, H) != (2, 7)` is in the table set.
+- **C3.6 (`dyn_feat` `32`-d alignment, stratified `sqrt(N)` `(N, H)` sampling, `universal_ppo.py`, `@lru_cache` `classify`):** **Resolved:** aligned `dyn_feat` to `32` dims, weighted `N` by `sqrt(N)`, isolated `universal_ppo.py`, and cached `classify(cards, MASTER_RULES)` on card tuples.
+
+---
+
+## Reconciliation Status: `31 / 31` Findings Resolved
+
+All 31 findings across Cycles 1–3 are fully reconciled in [`docs/intent/universal-nh-spec.md`](./universal-nh-spec.md). Ready for incremental TDD implementation (Slices 1–3).

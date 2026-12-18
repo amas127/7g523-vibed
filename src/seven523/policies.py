@@ -309,11 +309,11 @@ def policy_from_spec(
             return NumpyNeuralPolicy(  # type: ignore[arg-type]
                 _AGENT_CACHE[key], rules, sample=sample, seed=seed
             )
-        from .networks import NeuralPolicy, load_agent  # lazy: torch is train-only
+        from .networks import NeuralPolicy, load_any_agent  # lazy: torch is train-only
 
         key = (path, device)
         if key not in _AGENT_CACHE:
-            agent, _ = load_agent(path, device=device)
+            agent, _ = load_any_agent(path, device=device)
             _AGENT_CACHE[key] = agent
         return NeuralPolicy(  # type: ignore[arg-type]
             _AGENT_CACHE[key], rules, device=device, seed=seed, sample=sample

@@ -1263,3 +1263,69 @@ def test_actcond_supports_three_player_observations():
     assert torch.isfinite(logprob).all() and torch.isfinite(entropy).all()
     assert torch.isfinite(value).all()
     assert agent._last_diag is not None
+
+
+def test_actcond_no_residual_roundtrip_and_np_parity(tmp_path):
+    from seven523.env import observation_dim
+    from seven523.npnet import export_checkpoint, load_np_agent
+
+    obs_dim = observation_dim(2)
+    full = Agent(obs_dim, NVEC, hidden=32, activation="silu", arch="actcond")
+    nores = Agent(
+        obs_dim,
+        NVEC,
+        hidden=32,
+        activation="silu",
+        arch="actcond",
+        actcond_no_residual=True,
+    )
+    assert nores.actor.dyn_proj is None
+    assert sum(p.numel() for p in full.parameters()) - sum(
+        p.numel() for p in nores.parameters()
+    ) == 23 * 64
+
+    obs = torch.zeros(3, obs_dim)
+    obs[:, 0] = 1.0
+    logits = nores.policy_logits(obs)
+    assert logits.shape == (3, sum(NVEC))
+    assert torch.isfinite(logits).all()
+
+    pt_path = tmp_path / "actcond_nores.pt"
+    save_agent(pt_path, nores)
+    loaded, _ = load_agent(pt_path)
+    assert loaded.actcond_no_residual is True
+    assert loaded.actor.dyn_proj is None
+    assert torch.allclose(loaded.policy_logits(obs), logits, atol=1e-6)
+
+    npz_path = tmp_path / "actcond_nores.npz"
+    export_checkpoint(pt_path, npz_path)
+    np_agent, _ = load_np_agent(npz_path)
+    np_logits = np_agent.policy_logits(obs.numpy())
+    assert torch.allclose(torch.from_numpy(np_logits), logits, atol=1e-5)
+
+
+def test_mask_inert_entropy_decouples_ratio_from_entropy():
+    from seven523.env import observation_dim
+
+    torch.manual_seed(0)
+    obs_dim = observation_dim(2)
+    agent = Agent(obs_dim, NVEC, hidden=32, activation="silu", arch="actcond")
+    obs = torch.zeros(2, obs_dim)
+    obs[:, 0] = 1.0  # single 3, no pairs -> suit_active == 0 for single or PASS
+    mask = torch.zeros(2, sum(NVEC), dtype=torch.bool)
+    mask[:, 0] = True  # single 3
+    mask[:, NVEC[0] : NVEC[0] + 2] = True  # two suits legal on suit head so ent1 > 0
+    action = torch.tensor([[0, 0], [0, 1]])  # (2 heads, batch=2)
+
+    _, lp_both, ent_both, _ = agent.get_action_and_value(
+        obs, mask, action, mask_inert_suit=True, mask_inert_entropy=None
+    )
+    _, lp_ratio_only, ent_ratio_only, _ = agent.get_action_and_value(
+        obs, mask, action, mask_inert_suit=True, mask_inert_entropy=False
+    )
+    _, lp_none, ent_none, _ = agent.get_action_and_value(
+        obs, mask, action, mask_inert_suit=False, mask_inert_entropy=False
+    )
+    assert torch.allclose(lp_ratio_only, lp_both, atol=1e-6)
+    assert torch.allclose(ent_ratio_only, ent_none, atol=1e-6)
+    assert (ent_ratio_only > ent_both + 1e-3).all()

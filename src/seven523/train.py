@@ -437,6 +437,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--actcond-no-residual",
+        type=_bool,
+        default=False,
+        nargs="?",
+        const=True,
+        help=(
+            "actcond ablation (Theorem 2.2): disable ActionConditionedHead's "
+            "dynamic post-play residual hand projection (dyn_proj) so action "
+            "embeddings depend only on static combo features"
+        ),
+    )
+    parser.add_argument(
         "--actor-out-std",
         type=float,
         default=0.01,
@@ -601,6 +613,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help=(
             "zero out suit-head logprob and entropy whenever the chosen "
             "template has <2 held suits (or is a bomb/PASS/joker)"
+        ),
+    )
+    parser.add_argument(
+        "--mask-inert-entropy",
+        type=_bool,
+        default=None,
+        nargs="?",
+        const=True,
+        help=(
+            "override whether inert suit-head entropy is zeroed (defaults to "
+            "--mask-inert-suit when unset; set false with --mask-inert-suit true "
+            "to isolate PPO ratio masking from entropy masking)"
         ),
     )
     parser.add_argument(
@@ -1286,6 +1310,8 @@ def train(args: argparse.Namespace) -> Path:
         raise SystemExit("--vf-decoupled requires --vf-nll true")
     if args.actcond_no_direct and args.arch != "actcond":
         raise SystemExit("--actcond-no-direct requires --arch actcond")
+    if args.actcond_no_residual and args.arch != "actcond":
+        raise SystemExit("--actcond-no-residual requires --arch actcond")
     rules = Rules(num_players=args.num_players)
     learner = 0
     obs_dim = observation_dim(rules.num_players)
@@ -1306,6 +1332,7 @@ def train(args: argparse.Namespace) -> Path:
         vf_hl_gauss=args.vf_hl_gauss,
         vf_bins=args.vf_bins,
         actcond_no_direct=args.actcond_no_direct,
+        actcond_no_residual=args.actcond_no_residual,
         seq_len=args.seq_len,
         seq_emb=args.seq_emb,
         seq_hidden=args.seq_hidden,
@@ -1823,6 +1850,7 @@ def train(args: argparse.Namespace) -> Path:
                         event_seats=seat_tensors,
                         event_mask=mask_tensors,
                         mask_inert_suit=config.mask_inert_suit,
+                        mask_inert_entropy=config.mask_inert_entropy,
                     )
                     if oracle_critic is not None and oracle_values is not None and oracle_obs is not None:
                         oracle_values[step] = oracle_critic(

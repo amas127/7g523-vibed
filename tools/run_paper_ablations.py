@@ -49,12 +49,15 @@ class ArmSpec:
     hidden_size: int
     activation: str = "silu"
     actcond_no_direct: bool = False
+    actcond_no_residual: bool = False
     mask_inert_suit: bool = True
+    mask_inert_entropy: bool | None = None
     belief_aux_coef: float = 0.15
     opponent: str = "league"
     league_pfsp: bool = True
     rnad_coef: float = 0.0
     oracle_critic: bool = False
+    gae_lambda: float | None = None
     hypothesis: str = ""
 
 
@@ -127,6 +130,52 @@ E2_ARMS: dict[str, ArmSpec] = {
     ),
 }
 
+TIER2_ARMS: dict[str, ArmSpec] = {
+    "C1_flat_no_suitmask": ArmSpec(
+        arm_id="C1_flat_no_suitmask",
+        description="A1_no_actcond (deep_lnres h=883) without suit-head masking (--mask-inert-suit false)",
+        arch="deep_lnres",
+        hidden_size=883,
+        mask_inert_suit=False,
+        hypothesis="Completes 2x2 factorial {flat, actcond} x {no_mask, mask} to separate main effects and interaction",
+    ),
+    "C2_ratio_mask_only": ArmSpec(
+        arm_id="C2_ratio_mask_only",
+        description="Zero inert suit-head PPO logprob ratio only (--mask-inert-suit true --mask-inert-entropy false)",
+        arch="actcond",
+        hidden_size=512,
+        mask_inert_suit=True,
+        mask_inert_entropy=False,
+        hypothesis="Isolates PPO ratio variance reduction from inert entropy bonus masking (A3 -> C2 -> F1)",
+    ),
+    "C3_combo_only_no_res": ArmSpec(
+        arm_id="C3_combo_only_no_res",
+        description="ActionConditionedHead without post-play dynamic residual features (--actcond-no-residual true)",
+        arch="actcond",
+        hidden_size=512,
+        actcond_no_residual=True,
+        hypothesis="Separates static combo embeddings from post-play residual lookahead (A1 -> C3 -> F1)",
+    ),
+    "C4_legal_lambda1": ArmSpec(
+        arm_id="C4_legal_lambda1",
+        description="A4_no_belief with gae_lambda=1.0 (--gae-lambda 1.0) without oracle critic",
+        arch="actcond",
+        hidden_size=512,
+        belief_aux_coef=0.0,
+        gae_lambda=1.0,
+        hypothesis="Separates gae_lambda=1.0 from privileged critic in B2_oracle_critic (A4 -> C4 -> B2)",
+    ),
+}
+
+ALL_ARMS: dict[str, ArmSpec] = {**E2_ARMS, **TIER2_ARMS}
+
+TIER2_ARM_ORDER: tuple[str, ...] = (
+    "C1_flat_no_suitmask",
+    "C2_ratio_mask_only",
+    "C3_combo_only_no_res",
+    "C4_legal_lambda1",
+)
+
 CORE_ARM_ORDER: tuple[str, ...] = (
     "F1_full",
     "A1_no_actcond",
@@ -172,6 +221,7 @@ def arm_param_count(arm: ArmSpec) -> int:
         activation=arm.activation,
         arch=arm.arch,
         actcond_no_direct=arm.actcond_no_direct,
+        actcond_no_residual=arm.actcond_no_residual,
     )
     return int(sum(p.numel() for p in agent.parameters()))
 
@@ -187,7 +237,7 @@ def build_train_command(
 ) -> list[str]:
     """Build exact `seven523.train` CLI command matching F1_actcond_h512_40m recipe."""
     exp_name = f"{arm.arm_id}_{total_timesteps // 1_000_000}m"
-    return [
+    cmd = [
         python_exe,
         "-u",
         "-m",
@@ -265,6 +315,15 @@ def build_train_command(
         "--cuda",
         "true" if cuda else "false",
     ]
+    if arm.actcond_no_residual:
+        cmd.extend(["--actcond-no-residual", "true"])
+    if arm.mask_inert_entropy is not None:
+        cmd.extend(
+            ["--mask-inert-entropy", "true" if arm.mask_inert_entropy else "false"]
+        )
+    if arm.gae_lambda is not None:
+        cmd.extend(["--gae-lambda", str(arm.gae_lambda)])
+    return cmd
 
 
 def find_run_checkpoint(
@@ -766,7 +825,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=",".join(CORE_ARM_ORDER),
         help=(
             "comma-separated arm IDs from "
-            f"{list(E2_ARMS.keys())} (or 'all' for all 8 arms)"
+            f"{list(ALL_ARMS.keys())} (or 'all' for E2 8 arms, 'tier2' for 4 Tier-2 arms, 'all12' for all 12)"
         ),
     )
     p.add_argument("--seeds", type=str, default="1,2,3")
@@ -800,14 +859,19 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    if args.arms.strip().lower() == "all":
+    arms_arg = args.arms.strip().lower()
+    if arms_arg == "all":
         arm_ids = list(E2_ARMS.keys())
+    elif arms_arg == "tier2":
+        arm_ids = list(TIER2_ARMS.keys())
+    elif arms_arg == "all12":
+        arm_ids = list(ALL_ARMS.keys())
     else:
         arm_ids = [x.strip() for x in args.arms.split(",") if x.strip()]
-    unknown = [a for a in arm_ids if a not in E2_ARMS]
+    unknown = [a for a in arm_ids if a not in ALL_ARMS]
     if unknown:
-        raise SystemExit(f"Unknown arm IDs: {unknown}; valid: {list(E2_ARMS.keys())}")
-    arms = [E2_ARMS[a] for a in arm_ids]
+        raise SystemExit(f"Unknown arm IDs: {unknown}; valid: {list(ALL_ARMS.keys())}")
+    arms = [ALL_ARMS[a] for a in arm_ids]
     seeds = [int(x) for x in args.seeds.split(",") if x.strip()]
     gpus = [x.strip() for x in args.gpus.split(",") if x.strip()] or ["0"]
 

@@ -93,10 +93,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
-    from .networks import NeuralPolicy, load_agent  # lazy: torch is a train-only dep
+    from .networks import NeuralPolicy, load_any_agent  # lazy: torch is a train-only dep
 
     rules = Rules(num_players=args.num_players)
-    agent, _ = load_agent(args.checkpoint, device=args.device)
+    agent, _ = load_any_agent(args.checkpoint, device=args.device)
     policy = NeuralPolicy(agent, rules, device=args.device, sample=args.sample)
     metrics = evaluate(
         policy,

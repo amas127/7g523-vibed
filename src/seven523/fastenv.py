@@ -221,6 +221,7 @@ def _can_use_fast_c(rules: Rules, opponents: list[list[Policy]]) -> bool:
                 if (
                     getattr(pol.agent, "seq_len", 0) > 0
                     or getattr(pol.agent, "event_len", 0) > 0
+                    or getattr(pol.agent, "is_universal", False)
                 ):
                     return False
                 continue
@@ -231,6 +232,7 @@ def _can_use_fast_c(rules: Rules, opponents: list[list[Policy]]) -> bool:
                     if isinstance(member, NeuralPolicy) and (
                         getattr(member.agent, "seq_len", 0) > 0
                         or getattr(member.agent, "event_len", 0) > 0
+                        or getattr(member.agent, "is_universal", False)
                     ):
                         return False
                 continue
@@ -241,6 +243,7 @@ def _can_use_fast_c(rules: Rules, opponents: list[list[Policy]]) -> bool:
                     if isinstance(member, NeuralPolicy) and (
                         getattr(member.agent, "seq_len", 0) > 0
                         or getattr(member.agent, "event_len", 0) > 0
+                        or getattr(member.agent, "is_universal", False)
                     ):
                         return False
                 continue
