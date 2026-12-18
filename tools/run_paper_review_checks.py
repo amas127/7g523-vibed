@@ -30,6 +30,7 @@ for _p in (str(_REPO_ROOT), str(_REPO_ROOT / "src")):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+import numpy as np
 import torch
 
 from seven523.actions import action_mask, beats, legal_ids, resolve_catalog_action
@@ -581,48 +582,155 @@ def _benchmark_policy_ms(
         pol.close()
 
 
+def run_crn_audit(
+    *,
+    ckpt_path: Path,
+    out_dir: Path,
+    num_states: int = 80,
+    num_worlds_per_state: int = 64,
+) -> dict[str, Any]:
+    """Audit exact per-world CRN correlation rho_{a,a'} including negative-rho rate."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    agent, _ = load_agent(str(ckpt_path), device="cpu")
+    agent.eval()
+
+    views = _sample_decision_views(num_views=num_states, seed=9200)
+    cfg = ISMCTSConfig(
+        search_mode="rollout",
+        num_worlds=1,
+        max_candidates=2,
+        trunc_ply=3,
+        max_rollout_ply=24,
+        shared_root=True,
+        opp_branch_mode=0,
+        use_endgame=False,
+        terminal_mode="arcsin",
+        value_scale=2.0,
+        leaf_bias=0.09,
+    )
+    pol = ISMCTSPolicy(agent, config=cfg, device=torch.device("cpu"), seed=1)
+
+    rho_list: list[float] = []
+    var_crn_list: list[float] = []
+    var_indep_list: list[float] = []
+    ratio_list: list[float] = []
+    try:
+        for view, pr in views:
+            ya = np.empty(num_worlds_per_state, dtype=np.float64)
+            yb = np.empty(num_worlds_per_state, dtype=np.float64)
+            for k in range(num_worlds_per_state):
+                pol._act_rollout(view, pr, time.perf_counter())
+                ya[k] = float(pol._roll_q[0])
+                yb[k] = float(pol._roll_q[1])
+            va = float(np.var(ya, ddof=1))
+            vb = float(np.var(yb, ddof=1))
+            if va <= 1e-12 or vb <= 1e-12:
+                continue
+            cov_ab = float(np.cov(ya, yb, ddof=1)[0, 1])
+            rho = max(-0.99, min(0.99, cov_ab / math.sqrt(va * vb)))
+            var_indep = va + vb
+            var_crn = float(np.var(ya - yb, ddof=1))
+            rho_list.append(rho)
+            var_indep_list.append(var_indep)
+            var_crn_list.append(var_crn)
+            ratio_list.append(var_indep / max(var_crn, 1e-12))
+    finally:
+        pol.close()
+
+    arr_rho = np.asarray(rho_list, dtype=np.float64)
+    arr_ratio = np.asarray(ratio_list, dtype=np.float64)
+    mean_rho = float(arr_rho.mean()) if len(arr_rho) else 0.0
+    sum_indep = float(sum(var_indep_list))
+    sum_crn = float(sum(var_crn_list))
+    result = {
+        "ckpt_path": str(ckpt_path),
+        "n_states_valid": len(rho_list),
+        "worlds_per_state": num_worlds_per_state,
+        "mean_rho": mean_rho,
+        "median_rho": float(np.median(arr_rho)) if len(arr_rho) else 0.0,
+        "min_rho": float(np.min(arr_rho)) if len(arr_rho) else 0.0,
+        "p10_rho": float(np.percentile(arr_rho, 10)) if len(arr_rho) else 0.0,
+        "p90_rho": float(np.percentile(arr_rho, 90)) if len(arr_rho) else 0.0,
+        "frac_positive_rho": float((arr_rho > 0.0).mean()) if len(arr_rho) else 0.0,
+        "frac_negative_rho": float((arr_rho < 0.0).mean()) if len(arr_rho) else 0.0,
+        "frac_var_inflated": float((np.asarray(var_crn_list) > np.asarray(var_indep_list)).mean()) if len(arr_rho) else 0.0,
+        "pooled_exact_ratio": sum_indep / max(sum_crn, 1e-12),
+        "median_ratio": float(np.median(arr_ratio)) if len(arr_ratio) else 1.0,
+        "equal_var_approx_ratio": 1.0 / max(1.0 - mean_rho, 1e-6),
+    }
+    (out_dir / "crn_audit.json").write_text(
+        json.dumps(result, indent=2) + "\n", encoding="utf-8"
+    )
+    md = "\n".join([
+        "# CRN Single-World Correlation Audit",
+        "",
+        f"- Valid mid-game states: **{result['n_states_valid']}** ({num_worlds_per_state} worlds/state)",
+        f"- Cross-action correlation $\\rho_{{a,a'}}$: mean **{result['mean_rho']:+.3f}**, median **{result['median_rho']:+.3f}**, p10 **{result['p10_rho']:+.3f}**, p90 **{result['p90_rho']:+.3f}**, min **{result['min_rho']:+.3f}**",
+        f"- Positive $\\rho > 0$: **{100.0 * result['frac_positive_rho']:.1f}%** | Negative $\\rho < 0$: **{100.0 * result['frac_negative_rho']:.1f}%** | Variance-inflated: **{100.0 * result['frac_var_inflated']:.1f}%**",
+        f"- Pooled exact variance ratio $\\sum(\\sigma_a^2+\\sigma_{{a'}}^2)/\\sum\\mathrm{{Var}}(Y_a-Y_{{a'}})$: **{result['pooled_exact_ratio']:.2f}x** (equal-variance $1/(1-\\bar\\rho)$ = {result['equal_var_approx_ratio']:.2f}x)",
+        "",
+    ])
+    (out_dir / "crn_audit.md").write_text(md, encoding="utf-8")
+    return result
+
+
 def run_equal_compute_search(
     *,
     ckpt_path: Path,
     out_dir: Path,
     deal_seeds: list[int] | None = None,
-    pairs: int = 100,
+    pairs: int = 60,
+    rollout_worlds: int = 16,
 ) -> dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
-    deal_seeds = deal_seeds or [100, 200, 300]
-    agent, _ = load_agent(str(ckpt_path), map_location="cpu")
+    deal_seeds = deal_seeds or [0, 1, 2]
+    agent, _ = load_agent(str(ckpt_path), device="cpu")
     agent.eval()
 
     views = _sample_decision_views(num_views=30)
     rollout_cfg = ISMCTSConfig(
         search_mode="rollout",
-        num_worlds=32,
+        num_worlds=rollout_worlds,
         max_candidates=6,
         trunc_ply=3,
         max_rollout_ply=24,
         shared_root=True,
+        opp_branch_mode=0,
+        prior_weight=0.03,
+        terminal_mode="arcsin",
+        value_scale=2.0,
+        leaf_bias=0.09,
         use_endgame=False,
     )
     rollout_indep_cfg = ISMCTSConfig(
         search_mode="rollout",
-        num_worlds=32,
+        num_worlds=rollout_worlds,
         max_candidates=6,
         trunc_ply=3,
         max_rollout_ply=24,
         shared_root=False,
+        opp_branch_mode=0,
+        prior_weight=0.03,
+        terminal_mode="arcsin",
+        value_scale=2.0,
+        leaf_bias=0.09,
         use_endgame=False,
     )
     rollout_ms = _benchmark_policy_ms(agent, rollout_cfg, views)
+    rollout_indep_ms = _benchmark_policy_ms(agent, rollout_indep_cfg, views)
 
     mcts_sweep: list[dict[str, Any]] = []
-    for sims in (4, 8, 12, 16, 20, 25, 32, 48):
+    for sims in (2, 4, 6, 8, 12, 16, 20, 25):
         mcfg = ISMCTSConfig(
             search_mode="mcts",
-            num_worlds=32,
+            num_worlds=rollout_worlds,
             sims_per_world=sims,
-            shared_root=False,
+            shared_root=True,
             selection="q_prior",
             prior_weight=0.04,
+            terminal_mode="arcsin",
+            value_scale=2.0,
+            leaf_bias=0.09,
             use_endgame=False,
         )
         ms = _benchmark_policy_ms(agent, mcfg, views)
@@ -631,11 +739,14 @@ def run_equal_compute_search(
     best_entry = min(mcts_sweep, key=lambda x: abs(x["ms_per_move"] - rollout_ms))
     equal_mcts_cfg = ISMCTSConfig(
         search_mode="mcts",
-        num_worlds=32,
+        num_worlds=rollout_worlds,
         sims_per_world=int(best_entry["sims_per_world"]),
-        shared_root=False,
+        shared_root=True,
         selection="q_prior",
         prior_weight=0.04,
+        terminal_mode="arcsin",
+        value_scale=2.0,
+        leaf_bias=0.09,
         use_endgame=False,
     )
 
@@ -668,7 +779,9 @@ def run_equal_compute_search(
 
     result = {
         "ckpt_path": str(ckpt_path),
+        "rollout_worlds": rollout_worlds,
         "rollout_ms_per_move": rollout_ms,
+        "rollout_indep_ms_per_move": rollout_indep_ms,
         "mcts_latency_sweep": mcts_sweep,
         "matched_mcts_sims_per_world": best_entry["sims_per_world"],
         "matched_mcts_ms_per_move": best_entry["ms_per_move"],
@@ -686,7 +799,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument(
         "--checks",
         default="learning_curves,solver_parity",
-        help="Comma-separated checks from {learning_curves,solver_parity,equal_compute_search,all}",
+        help="Comma-separated checks from {learning_curves,solver_parity,crn_audit,equal_compute_search,all}",
     )
     p.add_argument("--run-dir", type=Path, default=Path("runs/paper_e2"))
     p.add_argument("--out-dir", type=Path, default=Path("artifacts/paper/review_checks"))
@@ -695,15 +808,28 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--parity-states", type=int, default=200)
     p.add_argument("--parity-max-cards", type=int, default=12)
     p.add_argument("--ckpt", type=Path, default=None)
-    p.add_argument("--deal-seeds", default="100,200,300")
-    p.add_argument("--pairs", type=int, default=100)
+    p.add_argument("--deal-seeds", default="0,1,2")
+    p.add_argument("--pairs", type=int, default=60)
+    p.add_argument("--rollout-worlds", type=int, default=16)
     return p.parse_args(argv)
+
+
+def _resolve_search_ckpt(args: argparse.Namespace) -> Path:
+    if args.ckpt is not None:
+        return args.ckpt
+    f1_40m = Path("runs/innov_exp/F1_actcond_h512_40m__1__1797328958/agent.pt")
+    if f1_40m.is_file():
+        return f1_40m
+    ckpt = find_run_checkpoint(args.run_dir, "F1_full", args.steps, 1)
+    if ckpt is None:
+        raise SystemExit("No checkpoint found for search checks; pass --ckpt")
+    return ckpt
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     if args.checks.strip().lower() == "all":
-        checks = ["learning_curves", "solver_parity", "equal_compute_search"]
+        checks = ["learning_curves", "solver_parity", "crn_audit", "equal_compute_search"]
     else:
         checks = [x.strip() for x in args.checks.split(",") if x.strip()]
 
@@ -724,20 +850,29 @@ def main(argv: list[str] | None = None) -> int:
             f"({sp['parity_rate'] * 100:.2f}%)"
         )
 
+    if "crn_audit" in checks:
+        ckpt = _resolve_search_ckpt(args)
+        ca = run_crn_audit(ckpt_path=ckpt, out_dir=args.out_dir)
+        print(
+            f"[crn_audit] states={ca['n_states_valid']}, mean_rho={ca['mean_rho']:+.3f}, "
+            f"neg_frac={100.0 * ca['frac_negative_rho']:.1f}%, pooled_ratio={ca['pooled_exact_ratio']:.2f}x"
+        )
+
     if "equal_compute_search" in checks:
-        ckpt = args.ckpt or find_run_checkpoint(args.run_dir, "F1_full", args.steps, 1)
-        if ckpt is None:
-            raise SystemExit("No checkpoint found for equal_compute_search; pass --ckpt")
+        ckpt = _resolve_search_ckpt(args)
         deal_seeds = [int(x) for x in args.deal_seeds.split(",") if x.strip()]
         ec = run_equal_compute_search(
             ckpt_path=ckpt,
             out_dir=args.out_dir,
             deal_seeds=deal_seeds,
             pairs=args.pairs,
+            rollout_worlds=args.rollout_worlds,
         )
         print(
             f"[equal_compute_search] rollout={ec['rollout_ms_per_move']:.2f}ms vs "
-            f"mcts(sims={ec['matched_mcts_sims_per_world']})={ec['matched_mcts_ms_per_move']:.2f}ms"
+            f"mcts(sims={ec['matched_mcts_sims_per_world']})={ec['matched_mcts_ms_per_move']:.2f}ms | "
+            f"rollout_vs_mcts={ec['rollout_vs_equal_ms_mcts']['combined']['elo_diff']['mean']:+.1f} Elo | "
+            f"crn_vs_indep={ec['rollout_crn_vs_indep']['combined']['elo_diff']['mean']:+.1f} Elo"
         )
     return 0
 

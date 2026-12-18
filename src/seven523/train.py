@@ -628,6 +628,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--oracle-gae-lambda",
+        type=float,
+        default=1.0,
+        help=(
+            "GAE lambda used by --oracle-critic (default 1.0; set 0.95 to test "
+            "bootstrapped asymmetric critic)"
+        ),
+    )
+    parser.add_argument(
         "--oracle-critic",
         type=_bool,
         default=False,
@@ -2120,7 +2129,7 @@ def train(args: argparse.Namespace) -> Path:
                         next_oracle_val,
                         next_done,
                         gamma=args.gamma,
-                        gae_lambda=1.0,
+                        gae_lambda=float(args.oracle_gae_lambda),
                         use_gae=True,
                     )
 

@@ -58,6 +58,7 @@ class ArmSpec:
     rnad_coef: float = 0.0
     oracle_critic: bool = False
     gae_lambda: float | None = None
+    oracle_gae_lambda: float | None = None
     hypothesis: str = ""
 
 
@@ -165,6 +166,16 @@ TIER2_ARMS: dict[str, ArmSpec] = {
         gae_lambda=1.0,
         hypothesis="Separates gae_lambda=1.0 from privileged critic in B2_oracle_critic (A4 -> C4 -> B2)",
     ),
+    "C5_oracle_lambda095": ArmSpec(
+        arm_id="C5_oracle_lambda095",
+        description="Asymmetric CTDE oracle critic at gae_lambda=0.95 (--oracle-critic true --oracle-gae-lambda 0.95)",
+        arch="actcond",
+        hidden_size=512,
+        belief_aux_coef=0.0,
+        oracle_critic=True,
+        oracle_gae_lambda=0.95,
+        hypothesis="Completes 2x2 CTDE {obs, oracle} x {lambda=0.95, lambda=1.0} factorial (A4, C4, C5, B2)",
+    ),
 }
 
 ALL_ARMS: dict[str, ArmSpec] = {**E2_ARMS, **TIER2_ARMS}
@@ -174,6 +185,7 @@ TIER2_ARM_ORDER: tuple[str, ...] = (
     "C2_ratio_mask_only",
     "C3_combo_only_no_res",
     "C4_legal_lambda1",
+    "C5_oracle_lambda095",
 )
 
 CORE_ARM_ORDER: tuple[str, ...] = (
@@ -323,6 +335,8 @@ def build_train_command(
         )
     if arm.gae_lambda is not None:
         cmd.extend(["--gae-lambda", str(arm.gae_lambda)])
+    if arm.oracle_gae_lambda is not None:
+        cmd.extend(["--oracle-gae-lambda", str(arm.oracle_gae_lambda)])
     return cmd
 
 

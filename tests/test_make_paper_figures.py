@@ -24,10 +24,12 @@ def test_make_paper_figures_generates_and_passes_check(tmp_path: Path) -> None:
         "fig_architecture.tex",
         "fig_master_ladder.tex",
         "fig_e1_synthetic.tex",
+        "fig_e2_curves.tex",
         "fig_e3_search.tex",
         "tab_e2_ablations.tex",
         "tab_e3c_endgame.tex",
         "tab_e4_3p.tex",
+        "tab_review_checks.tex",
         "fig_e5_placement.tex",
         "tab_e5_placement.tex",
     }

@@ -64,6 +64,8 @@ TIER2_BRIDGE_DUELS: tuple[tuple[str, str, str], ...] = (
     ("C3_combo_only_no_res", "A1_no_actcond", "Static combo embedding vs flat (C3 - A1)"),
     ("C4_legal_lambda1", "A4_no_belief", "GAE lambda=1.0 without oracle (C4 - A4)"),
     ("B2_oracle_critic", "C4_legal_lambda1", "Pure privileged critic at lambda=1 (B2 - C4)"),
+    ("C5_oracle_lambda095", "A4_no_belief", "Pure privileged critic at lambda=0.95 (C5 - A4)"),
+    ("B2_oracle_critic", "C5_oracle_lambda095", "GAE lambda=1.0 vs 0.95 on oracle critic (B2 - C5)"),
 )
 
 

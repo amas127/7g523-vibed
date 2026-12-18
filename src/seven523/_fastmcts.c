@@ -1308,6 +1308,7 @@ typedef struct {
     double leaf_bias;
     double value_scale;
     int8_t root_seat;
+    int32_t indep_worlds;      /* 0=shared CRN root worlds, 1=independent per candidate */
 } RolloutBatch;
 
 static int ensure_roll_cap(RolloutBatch *rb, int32_t need) {
@@ -1346,6 +1347,12 @@ SEVEN523_API RolloutBatch *rollout_create(void) {
 
 SEVEN523_API void rollout_free(RolloutBatch *rb) {
     rollout_batch_free(rb);
+}
+
+SEVEN523_API void rollout_set_shared_root(RolloutBatch *rb, int shared_root) {
+    if (rb) {
+        rb->indep_worlds = (shared_root ? 0 : 1);
+    }
 }
 
 /* Sample K determinized worlds (using sess->rng) and expand C root candidates
@@ -1434,24 +1441,47 @@ SEVEN523_API int rollout_start(
     rb->value_scale = (value_scale > 1e-6) ? value_scale : 1.0;
     rb->root_seat = (int8_t)root_seat;
 
-    for (int k = 0; k < num_worlds; ++k) {
-        EnvState w;
-        if (sample_determinization(&pr, &sess->rng, &w) != 0) {
-            return -1;
+    if (!rb->indep_worlds) {
+        for (int k = 0; k < num_worlds; ++k) {
+            EnvState w;
+            if (sample_determinization(&pr, &sess->rng, &w) != 0) {
+                return -1;
+            }
+            for (int c = 0; c < num_cands; ++c) {
+                int32_t idx = c * num_worlds + k;
+                RollSlot *rs = &rb->slots[idx];
+                rs->state = w;
+                env_apply_action(&rs->state, (int)cand_ids[c], (int)cand_suits[c]);
+                rs->cand_idx = c;
+                rs->world_idx = k;
+                rs->pair_slot = -1;
+                rs->ply = 1;
+                rs->branch_prob = 1.0;
+                rs->leaf_val = 0.0;
+                rs->done = rs->state.done;
+                rs->is_secondary = 0;
+            }
         }
+    } else {
         for (int c = 0; c < num_cands; ++c) {
-            int32_t idx = c * num_worlds + k;
-            RollSlot *rs = &rb->slots[idx];
-            rs->state = w;
-            env_apply_action(&rs->state, (int)cand_ids[c], (int)cand_suits[c]);
-            rs->cand_idx = c;
-            rs->world_idx = k;
-            rs->pair_slot = -1;
-            rs->ply = 1;
-            rs->branch_prob = 1.0;
-            rs->leaf_val = 0.0;
-            rs->done = rs->state.done;
-            rs->is_secondary = 0;
+            for (int k = 0; k < num_worlds; ++k) {
+                EnvState w;
+                if (sample_determinization(&pr, &sess->rng, &w) != 0) {
+                    return -1;
+                }
+                int32_t idx = c * num_worlds + k;
+                RollSlot *rs = &rb->slots[idx];
+                rs->state = w;
+                env_apply_action(&rs->state, (int)cand_ids[c], (int)cand_suits[c]);
+                rs->cand_idx = c;
+                rs->world_idx = k;
+                rs->pair_slot = -1;
+                rs->ply = 1;
+                rs->branch_prob = 1.0;
+                rs->leaf_val = 0.0;
+                rs->done = rs->state.done;
+                rs->is_secondary = 0;
+            }
         }
     }
     return base_n;

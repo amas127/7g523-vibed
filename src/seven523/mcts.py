@@ -188,6 +188,9 @@ def load_mcts_lib() -> ctypes.CDLL | None:
     lib.rollout_free.argtypes = [c_vp]
     lib.rollout_free.restype = None
 
+    lib.rollout_set_shared_root.argtypes = [c_vp, ctypes.c_int]
+    lib.rollout_set_shared_root.restype = None
+
     lib.rollout_start.argtypes = [
         c_vp, c_vp,
         ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
@@ -752,6 +755,7 @@ class ISMCTSPolicy:
         cfg = self.config
         if self._rb is None:
             self._rb = self._lib.rollout_create()
+        self._lib.rollout_set_shared_root(self._rb, 1 if cfg.shared_root else 0)
 
         # Encode root obs & legal mask directly (torch-free)
         encode_observation_into(view, self.rules, self._root_obs)

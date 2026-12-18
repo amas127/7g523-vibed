@@ -29,7 +29,7 @@ from tools.run_paper_tier2 import (
 
 def test_tier2_arm_registry_and_param_counts() -> None:
     assert len(E2_ARMS) == 8
-    assert len(TIER2_ARMS) == 4
+    assert len(TIER2_ARMS) == 5
     f1_params = arm_param_count(E2_ARMS["F1_full"])
     a1_params = arm_param_count(E2_ARMS["A1_no_actcond"])
     c1_params = arm_param_count(TIER2_ARMS["C1_flat_no_suitmask"])
