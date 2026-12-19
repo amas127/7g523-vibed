@@ -36,6 +36,7 @@ def test_make_paper_figures_generates_and_passes_check(tmp_path: Path) -> None:
         "tab_path1_multidomain.tex",
         "tab_path1_v2_controls.tex",
         "fig_control_curves.tex",
+        "tab_universal_diag.tex",
     }
     assert {p.name for p in tmp_path.glob("*.tex")} == expected
     assert mod.main(["--out-dir", str(tmp_path), "--check"]) == 0

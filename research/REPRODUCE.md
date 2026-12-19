@@ -38,6 +38,10 @@ CUDA_VISIBLE_DEVICES="" OMP_NUM_THREADS=1 .venv/bin/python -u research/run_paper
 CUDA_VISIBLE_DEVICES="" OMP_NUM_THREADS=1 .venv/bin/python -u research/run_paper_review_checks.py \
   --checks path1_curves --device cpu
 
+# 6. Zero-training diagnostic on production 150M universal (N, H) model
+CUDA_VISIBLE_DEVICES="" OMP_NUM_THREADS=1 .venv/bin/python -u research/run_paper_review_checks.py \
+  --checks universal_diagnostic --device cpu
+
 # 6. Regenerate & verify all LaTeX tables and pgfplots figures
 CUDA_VISIBLE_DEVICES="" OMP_NUM_THREADS=1 .venv/bin/python research/make_paper_figures.py
 CUDA_VISIBLE_DEVICES="" OMP_NUM_THREADS=1 .venv/bin/python research/make_paper_figures.py --check
@@ -113,6 +117,7 @@ Every figure and table in `paper/main.pdf` is generated deterministically by `re
 | `artifacts/paper/e4_3p/summary.json` | `render_tab_e4_3p` | `paper/generated/tab_e4_3p.tex` | Appendix D |
 | `artifacts/paper/e5_placement/summary.json` | `render_e5_placement` | `paper/generated/fig_e5_placement.tex`, `tab_e5_placement.tex` | Appendix E |
 | `artifacts/paper/review_checks/path1_curves.json` | `render_fig_control_curves` | `paper/generated/fig_control_curves.tex` | Appendix G |
+| `artifacts/paper/review_checks/universal_diagnostic.json` | `render_tab_universal_diag` | `paper/generated/tab_universal_diag.tex` | Appendix F |
 
 Always verify zero drift before compiling:
 

@@ -24,10 +24,12 @@ human is the only driver.
 """
 from __future__ import annotations
 
+import atexit
 import json
 import math
 import random
 import threading
+import weakref
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
@@ -243,7 +245,23 @@ class TableSession:
         self._universal_spec_cache: dict[str, bool] = {}
         self.lock = threading.RLock()
         self.manifest_warnings: list[str] = []
+        # Crash recovery: settle any ranked game left in-flight by a hard exit.
+        self.profile_store.resolve_pending_ranked_game(reason="crash_recovery")
         self.reset()
+        self._register_exit_hook()
+
+    def _register_exit_hook(self) -> None:
+        ref = weakref.ref(self)
+
+        def _on_exit() -> None:
+            tbl = ref()
+            if tbl is not None:
+                try:
+                    tbl.close(reason="program_exit")
+                except Exception:
+                    pass
+
+        atexit.register(_on_exit)
 
     @property
     def profile_store(self) -> ProfileStore:
@@ -531,6 +549,15 @@ class TableSession:
     def start(self, request: Mapping[str, Any]) -> None:
         """Start a free game or fast ranking session."""
         with self.lock:
+            # Never allow starting a new game to dodge an in-flight ranked loss.
+            if (
+                self.mode == "ranking"
+                and self.ranking_driver is not None
+                and self.ranking_driver.current is not None
+            ):
+                self.ranking_driver.forfeit_current(reason="abandoned_restart")
+                if not self.ranking_driver.finished:
+                    self.ranking_driver.finish("abandoned_restart")
             mode = str(request.get("mode") or "")
             if mode == "free":
                 self._start_free(request)
@@ -1163,13 +1190,13 @@ class TableSession:
             if self.phase == "idle":
                 self.phase = "session_over"
 
-    def quit_session(self) -> None:
-        """Abandon the live game (and close a ranking session, if any)."""
+    def quit_session(self, reason: str = "quit") -> None:
+        """Abandon the live game (forfeiting a live ranked game) and close the session."""
         with self.lock:
             if self.mode == "ranking" and self.ranking_driver is not None:
-                self.ranking_driver.abandon_current()
+                self.ranking_driver.forfeit_current(reason=reason)
                 if not self.ranking_driver.finished:
-                    self.ranking_driver.finish("quit")
+                    self.ranking_driver.finish(reason)
                 elif self.phase != "session_over":
                     self.phase = "session_over"
             else:
@@ -1178,6 +1205,20 @@ class TableSession:
                     "aborted": True,
                     "scores": list(self.state.scores) if self.state else [],
                 }
+
+    def close(self, reason: str = "program_exit") -> bool:
+        """Exit hook: forfeit and save any in-flight ranked game idempotently."""
+        with self.lock:
+            if (
+                self.mode == "ranking"
+                and self.ranking_driver is not None
+                and self.ranking_driver.current is not None
+            ):
+                self.ranking_driver.forfeit_current(reason=reason)
+                if not self.ranking_driver.finished:
+                    self.ranking_driver.finish(reason)
+                return True
+            return False
 
     # -- finishing -----------------------------------------------------------
 
@@ -1419,6 +1460,7 @@ class TableSession:
                 )
             except ValueError as exc:
                 raise WebError(str(exc), status=400) from exc
+            store.resolve_pending_ranked_game(reason="crash_recovery")
             return {"account_state": state, "profile": store.to_dict()}
 
     def account_login(self, request: Mapping[str, Any]) -> dict[str, Any]:
@@ -1430,12 +1472,14 @@ class TableSession:
                 state, store = self.account_manager.login(username, password)
             except ValueError as exc:
                 raise WebError(str(exc), status=400) from exc
+            store.resolve_pending_ranked_game(reason="crash_recovery")
             return {"account_state": state, "profile": store.to_dict()}
 
     def account_logout(self) -> dict[str, Any]:
         with self.lock:
             self._guard_account_switch()
             state, store = self.account_manager.logout()
+            store.resolve_pending_ranked_game(reason="crash_recovery")
             return {"account_state": state, "profile": store.to_dict()}
 
     def account_password(self, request: Mapping[str, Any]) -> dict[str, Any]:
@@ -1682,6 +1726,29 @@ class _FastRankDriver:
                 table.opponent_label(scheduled.opponent.id),
             )
             table.begin_match(match, self.current.record)
+            # Persist in-flight ranked game journal for hard-crash recovery.
+            table.profile_store.set_pending_ranked_game(
+                {
+                    "session_id": session.session_id,
+                    "game_index": scheduled.index,
+                    "opponent_id": scheduled.opponent.id,
+                    "opponent_label": table.opponent_label(scheduled.opponent.id),
+                    "opponent_mu": float(scheduled.opponent.mu),
+                    "opponent_is_universal": table._is_universal_spec(scheduled.opponent.spec),
+                    "seat": int(scheduled.seat),
+                    "seed": int(scheduled.seed),
+                    "num_players": int(session.rules.num_players),
+                    "hand_size": int(session.rules.hand_size),
+                    "total_points": int(session.rules.total_points),
+                    "preset": str(session.config.preset),
+                    "prior_mu": float(session.mu),
+                    "prior_sigma": float(session.sigma),
+                    "prior_games": int(session.config.prior_games + len(session.records)),
+                    "scale": float(session.config.scale),
+                    "z": float(session.config.z),
+                    "started_at": datetime.now().isoformat(timespec="seconds"),
+                }
+            )
             table.advance()
 
     def finish_game(self) -> None:
@@ -1752,15 +1819,94 @@ class _FastRankDriver:
                 newly.append(a)
                 seen_ids.add(a["id"])
         self._persisted_games = len(session.records)
+        table.profile_store.clear_pending_ranked_game()
         table.newly_unlocked = newly
         if session.stopped_reason is not None:
             self.finish(session.stopped_reason)
         else:
             table.phase = "round_over"
 
-    def abandon_current(self) -> None:
+    def forfeit_current(self, reason: str = "quit") -> Any:
+        """Commit any in-flight ranked game as a forfeit loss and persist immediately."""
         with self.table.lock:
+            current = self.current
+            if current is None:
+                self.table.profile_store.clear_pending_ranked_game()
+                return None
+            session = self.session
+            table = self.table
+            scheduled = current.scheduled
+            total_pts = int(session.rules.total_points)
+            forfeit_scores = [0, total_pts] if scheduled.seat == 0 else [total_pts, 0]
+            current.record["final_scores"] = forfeit_scores
+            trace = build_trace(
+                session.rules,
+                seed=scheduled.seed,
+                human_seat=scheduled.seat,
+                players=session.player_labels(scheduled),
+                created_at=session.created_at,
+                **current.record,
+            )
+            trace["forfeited"] = True
+            trace["forfeit_reason"] = reason
+            if table.account_manager.active_username:
+                trace["account"] = table.account_manager.active_username
+            path = save_trace(
+                session.directory
+                / trace_filename(
+                    scheduled.index, scheduled.seed, scheduled.seat, scheduled.opponent.id
+                ),
+                trace,
+            )
+            rec = session.commit_game(
+                scheduled,
+                scores=forfeit_scores,
+                trace=trace,
+                trace_path=path,
+                forfeited=True,
+                forfeit_reason=reason,
+            )
             self.current = None
+            table.trace_path = str(path)
+            table.profile_store.clear_pending_ranked_game()
+            newly = table.profile_store.record_game_outcome(
+                won=False,
+                draw=False,
+                human_score=0,
+                num_players=session.rules.num_players,
+                hand_size=session.rules.hand_size,
+                opponent_id=scheduled.opponent.id,
+                opponent_label=table.opponent_label(scheduled.opponent.id),
+                opponent_mu=scheduled.opponent.mu,
+                opponent_is_universal=table._is_universal_spec(scheduled.opponent.spec),
+                is_ranked=True,
+                mode="ranking",
+                scores=list(rec.scores),
+                human_seat=rec.seat,
+                steps=len(current.record["steps"]),
+                seed=scheduled.seed,
+                trace_path=str(path),
+            )
+            rank_newly = table.profile_store.update_career_rank(
+                mu=float(rec.mu_after),
+                sigma=float(rec.sigma_after),
+                ci_half_width=float(session.ci_half_width),
+                games_played=int(session.config.prior_games + len(session.records)),
+                preset=str(session.config.preset),
+                last_opponent_id=rec.opponent_id,
+                last_soft_score=rec.soft_score,
+            )
+            seen_ids = {a["id"] for a in newly}
+            for a in rank_newly:
+                if a["id"] not in seen_ids:
+                    newly.append(a)
+                    seen_ids.add(a["id"])
+            self._persisted_games = len(session.records)
+            table.newly_unlocked = newly
+            return rec
+
+    def abandon_current(self, reason: str = "quit") -> None:
+        self.forfeit_current(reason=reason)
 
     def finish(self, reason: str) -> None:
         with self.table.lock:

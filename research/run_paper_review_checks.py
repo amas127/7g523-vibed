@@ -2293,6 +2293,14 @@ def main(argv: list[str] | None = None) -> int:
     if "path1_curves" in checks:
         run_path1_curves(out_dir=args.out_dir)
         print(f"[path1_curves] done -> {args.out_dir / 'path1_curves.json'}")
+
+    if "universal_diagnostic" in checks:
+        ud = run_universal_diagnostic(out_dir=args.out_dir)
+        inv = ud["pipeline_invariance"]["pooled"]
+        print(
+            f"[universal_diagnostic] inv={inv['exact_episodes']}/{inv['total_episodes']} "
+            f"| done -> {args.out_dir / 'universal_diagnostic.md'}"
+        )
     return 0
 
 
@@ -5441,6 +5449,396 @@ def run_path1_curves(*, out_dir: Path) -> dict[str, Any]:
         },
     }
     (out_dir / "path1_curves.json").write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+    return doc
+
+
+# ==============================================================================
+# Zero-Training Universal (N, H) Model Diagnostic (Appendix F / Supplementary)
+# ==============================================================================
+
+
+def _audit_universal_pipeline_invariance(
+    agent: Any, episodes_per_regime: int = 64
+) -> dict[str, Any]:
+    """Verify bit-exact equality across FastUniversalCVecEnv tensors, value, reward, done, and GAE."""
+    from seven523.fastenv_nh import FastUniversalCVecEnv
+    from seven523.policies import RandomBot
+    from seven523.universal import K_MAX, NUM_UNIV_TEMPLATES, all_valid_nh_tables
+    from seven523.universal_net import exact_universal_suit_active
+
+    regimes: list[tuple[str, tuple[tuple[int, int], ...]]] = [
+        ("(2, 7)", ((2, 7),)),
+        ("(3, 7)", ((3, 7),)),
+        ("(4, 7)", ((4, 7),)),
+        ("(6, 7)", ((6, 7),)),
+        ("all_65", all_valid_nh_tables()),
+    ]
+    obs_keys = (
+        "ego",
+        "opp_feats",
+        "opp_mask",
+        "event_records",
+        "event_lengths",
+        "action_mask",
+        "card_loc",
+        "opp_hidden_pts",
+        "stock_pts",
+    )
+    per_regime: dict[str, dict[str, Any]] = {}
+    tot_eps = 0
+    tot_exact = 0
+    tot_steps = 0
+    tot_inert = 0
+
+    for r_idx, (r_name, tables) in enumerate(regimes):
+        exact_eps = 0
+        r_steps = 0
+        r_inert = 0
+        rng = random.Random(20261221 + r_idx)
+        for ep in range(episodes_per_regime):
+            seed = 80000 + r_idx * 1000 + ep
+            opp_a = [[RandomBot(random.Random(seed * 17 + k)) for k in range(K_MAX)]]
+            opp_b = [[RandomBot(random.Random(seed * 17 + k)) for k in range(K_MAX)]]
+            ea = FastUniversalCVecEnv(1, tables=tables, learner=0, seed=seed, opponent_slots=opp_a)
+            eb = FastUniversalCVecEnv(1, tables=tables, learner=0, seed=seed, opponent_slots=opp_b)
+            try:
+                oa = ea.reset()
+                ob = eb.reset()
+                ep_ok = True
+                va_l, vb_l, ra_l, rb_l, da_l, db_l = [], [], [], [], [], []
+                for _t in range(250):
+                    if not all(np.array_equal(oa[k], ob[k]) for k in obs_keys):
+                        ep_ok = False
+                        break
+                    ego_t = torch.from_numpy(oa["ego"])
+                    with torch.no_grad():
+                        _, va, _, _ = agent.forward_with_context(
+                            ego_t,
+                            torch.from_numpy(oa["opp_feats"]),
+                            torch.from_numpy(oa["opp_mask"]),
+                            torch.from_numpy(oa["event_records"]),
+                            torch.from_numpy(oa["event_lengths"]),
+                        )
+                        _, vb, _, _ = agent.forward_with_context(
+                            torch.from_numpy(ob["ego"]),
+                            torch.from_numpy(ob["opp_feats"]),
+                            torch.from_numpy(ob["opp_mask"]),
+                            torch.from_numpy(ob["event_records"]),
+                            torch.from_numpy(ob["event_lengths"]),
+                        )
+                    v_af, v_bf = float(va.item()), float(vb.item())
+                    if v_af != v_bf:
+                        ep_ok = False
+                        break
+                    va_l.append(v_af)
+                    vb_l.append(v_bf)
+                    lids = np.flatnonzero(oa["action_mask"][0, :NUM_UNIV_TEMPLATES] > 0.5)
+                    tpl = int(rng.choice(lids.tolist()))
+                    is_active = float(exact_universal_suit_active(ego_t, torch.tensor([tpl])).item()) > 0.5
+                    r_steps += 1
+                    if is_active:
+                        sa = sb = rng.randrange(4)
+                    else:
+                        r_inert += 1
+                        sa, sb = 0, 3
+                    oa, ra, da, _ = ea.step(np.array([[tpl, sa]], dtype=np.int64))
+                    ob, rb, db, _ = eb.step(np.array([[tpl, sb]], dtype=np.int64))
+                    raf, rbf = float(ra[0]), float(rb[0])
+                    daf, dbf = (1.0 if bool(da[0]) else 0.0), (1.0 if bool(db[0]) else 0.0)
+                    if raf != rbf or daf != dbf:
+                        ep_ok = False
+                        break
+                    ra_l.append(raf)
+                    rb_l.append(rbf)
+                    da_l.append(daf)
+                    db_l.append(dbf)
+                    if daf > 0.5:
+                        break
+                if ep_ok:
+                    gamma, lam = 0.99, 0.95
+                    ga, gb = 0.0, 0.0
+                    for t in reversed(range(len(va_l))):
+                        nva = 0.0 if da_l[t] > 0.5 else (va_l[t + 1] if t + 1 < len(va_l) else 0.0)
+                        nvb = 0.0 if db_l[t] > 0.5 else (vb_l[t + 1] if t + 1 < len(vb_l) else 0.0)
+                        ga = (ra_l[t] + gamma * nva - va_l[t]) + gamma * lam * (1.0 - da_l[t]) * ga
+                        gb = (rb_l[t] + gamma * nvb - vb_l[t]) + gamma * lam * (1.0 - db_l[t]) * gb
+                        if ga != gb:
+                            ep_ok = False
+                            break
+                if ep_ok:
+                    exact_eps += 1
+            finally:
+                ea.close()
+                eb.close()
+        per_regime[r_name] = {
+            "total_episodes": episodes_per_regime,
+            "exact_episodes": exact_eps,
+            "parity_rate": exact_eps / max(1, episodes_per_regime),
+            "total_steps": r_steps,
+            "inert_steps": r_inert,
+            "inert_frac": r_inert / max(1, r_steps),
+        }
+        tot_eps += episodes_per_regime
+        tot_exact += exact_eps
+        tot_steps += r_steps
+        tot_inert += r_inert
+        print(f"[univ-diag] inv {r_name}: {exact_eps}/{episodes_per_regime} ({100.0 * r_inert / max(1, r_steps):.1f}% inert, {r_steps} steps)", flush=True)
+
+    return {
+        "per_regime": per_regime,
+        "pooled": {
+            "total_episodes": tot_eps,
+            "exact_episodes": tot_exact,
+            "parity_rate": tot_exact / max(1, tot_eps),
+            "total_steps": tot_steps,
+            "inert_steps": tot_inert,
+            "inert_frac": tot_inert / max(1, tot_steps),
+        },
+    }
+
+
+def _collect_universal_batch(
+    agent: Any, tables: tuple[tuple[int, int], ...], seed: int, n_steps: int = 256
+) -> dict[str, torch.Tensor]:
+    from seven523.fastenv_nh import FastUniversalCVecEnv
+    from seven523.policies import RandomBot
+    from seven523.universal import K_MAX, NUM_UNIV_TEMPLATES
+    from seven523.universal_net import exact_universal_suit_active
+
+    n_envs = 8
+    opps = [[RandomBot(random.Random(seed * 100 + i * 17 + k)) for k in range(K_MAX)] for i in range(n_envs)]
+    env = FastUniversalCVecEnv(n_envs, tables=tables, learner=0, seed=seed, opponent_slots=opps)
+    ego_l, oppf_l, oppm_l, evr_l, evl_l, mask_l = [], [], [], [], [], []
+    a0_l, a1_l, lp0_l, lp1_l, old_p1_l, old_lp1_l, adv_l, act_l = [], [], [], [], [], [], [], []
+    max_t = 1
+    try:
+        obs = env.reset()
+        collected = 0
+        while collected < n_steps:
+            ego_t = torch.from_numpy(obs["ego"])
+            oppf_t = torch.from_numpy(obs["opp_feats"])
+            oppm_t = torch.from_numpy(obs["opp_mask"])
+            evr_t = torch.from_numpy(obs["event_records"])
+            evl_t = torch.from_numpy(obs["event_lengths"])
+            mask_t = torch.from_numpy(obs["action_mask"]).bool()
+            with torch.no_grad():
+                logits, val, _, _ = agent.forward_with_context(ego_t, oppf_t, oppm_t, evr_t, evl_t)
+                l0 = logits[:, :NUM_UNIV_TEMPLATES].masked_fill(~mask_t[:, :NUM_UNIV_TEMPLATES], -1e9)
+                l1 = logits[:, NUM_UNIV_TEMPLATES:].masked_fill(~mask_t[:, NUM_UNIV_TEMPLATES:], -1e9)
+                d0 = torch.distributions.Categorical(logits=l0)
+                d1 = torch.distributions.Categorical(logits=l1)
+                a0 = d0.sample()
+                a1 = d1.sample()
+                lp0 = d0.log_prob(a0)
+                lp1 = d1.log_prob(a1)
+                p1 = torch.softmax(l1, dim=-1)
+                lp1_all = torch.log_softmax(l1, dim=-1)
+                sa = exact_universal_suit_active(ego_t, a0)
+            nxt_obs, rew_np, done_np, _ = env.step(np.stack([a0.numpy(), a1.numpy()], axis=1))
+            with torch.no_grad():
+                _, nxt_val, _, _ = agent.forward_with_context(
+                    torch.from_numpy(nxt_obs["ego"]),
+                    torch.from_numpy(nxt_obs["opp_feats"]),
+                    torch.from_numpy(nxt_obs["opp_mask"]),
+                    torch.from_numpy(nxt_obs["event_records"]),
+                    torch.from_numpy(nxt_obs["event_lengths"]),
+                )
+            nnt = torch.from_numpy((~done_np).astype(np.float32))
+            adv = torch.from_numpy(rew_np.astype(np.float32)) + 0.99 * nnt * nxt_val.squeeze(-1) - val.squeeze(-1)
+            max_t = max(max_t, int(evr_t.shape[1]))
+            ego_l.append(ego_t)
+            oppf_l.append(oppf_t)
+            oppm_l.append(oppm_t)
+            evr_l.append(evr_t)
+            evl_l.append(evl_t)
+            mask_l.append(mask_t)
+            a0_l.append(a0)
+            a1_l.append(a1)
+            lp0_l.append(lp0)
+            lp1_l.append(lp1)
+            old_p1_l.append(p1)
+            old_lp1_l.append(lp1_all)
+            adv_l.append(adv)
+            act_l.append(sa)
+            collected += n_envs
+            obs = nxt_obs
+    finally:
+        env.close()
+
+    padded_evr = []
+    for ev in evr_l:
+        if ev.shape[1] < max_t:
+            pad = torch.zeros(ev.shape[0], max_t - ev.shape[1], ev.shape[2], dtype=ev.dtype)
+            padded_evr.append(torch.cat([ev, pad], dim=1))
+        else:
+            padded_evr.append(ev)
+    b_adv = torch.cat(adv_l)[:n_steps]
+    b_adv = (b_adv - b_adv.mean()) / (b_adv.std() + 1e-8)
+    return {
+        "ego": torch.cat(ego_l)[:n_steps],
+        "opp_feats": torch.cat(oppf_l)[:n_steps],
+        "opp_mask": torch.cat(oppm_l)[:n_steps],
+        "event_records": torch.cat(padded_evr)[:n_steps],
+        "event_lengths": torch.cat(evl_l)[:n_steps],
+        "action_mask": torch.cat(mask_l)[:n_steps],
+        "a0": torch.cat(a0_l)[:n_steps],
+        "a1": torch.cat(a1_l)[:n_steps],
+        "lp0": torch.cat(lp0_l)[:n_steps],
+        "lp1": torch.cat(lp1_l)[:n_steps],
+        "old_p1": torch.cat(old_p1_l)[:n_steps],
+        "old_lp1_all": torch.cat(old_lp1_l)[:n_steps],
+        "adv": b_adv,
+        "act": torch.cat(act_l)[:n_steps],
+    }
+
+
+def _universal_frozen_batch_enum(
+    ckpt_path: Path, *, batch_steps: int = 256, n_resamples: int = 16
+) -> dict[str, Any]:
+    """Held-out counterfactual enumeration on univ_core_final_150m across (2,7), (4,7), and all 65 tables."""
+    from seven523.universal import NUM_UNIV_TEMPLATES, all_valid_nh_tables
+    from seven523.universal_net import load_universal_agent
+
+    regimes: list[tuple[str, tuple[tuple[int, int], ...]]] = [
+        ("(2, 7)", ((2, 7),)),
+        ("(4, 7)", ((4, 7),)),
+        ("all_65", all_valid_nh_tables()),
+    ]
+    clip_eps = 0.1
+    out: dict[str, dict[str, float]] = {}
+
+    for r_idx, (r_name, tables) in enumerate(regimes):
+        agent, _ = load_universal_agent(ckpt_path, device="cpu")
+        agent.train()
+        sb = _collect_universal_batch(agent, tables, seed=91000 + r_idx * 10, n_steps=batch_steps)
+        eb = _collect_universal_batch(agent, tables, seed=92000 + r_idx * 10, n_steps=batch_steps)
+
+        # Take 1 unmasked Adam step (lr=3e-4) on step batch sb
+        opt = torch.optim.Adam(agent.parameters(), lr=3e-4, eps=1e-5)
+        opt.zero_grad()
+        ls, _, _, _ = agent.forward_with_context(
+            sb["ego"], sb["opp_feats"], sb["opp_mask"], sb["event_records"], sb["event_lengths"]
+        )
+        l0s = ls[:, :NUM_UNIV_TEMPLATES].masked_fill(~sb["action_mask"][:, :NUM_UNIV_TEMPLATES], -1e9)
+        l1s = ls[:, NUM_UNIV_TEMPLATES:].masked_fill(~sb["action_mask"][:, NUM_UNIV_TEMPLATES:], -1e9)
+        lr0s = torch.log_softmax(l0s, dim=-1).gather(1, sb["a0"][:, None]).squeeze(1) - sb["lp0"]
+        lr1s = torch.log_softmax(l1s, dim=-1).gather(1, sb["a1"][:, None]).squeeze(1) - sb["lp1"]
+        rs = torch.exp(lr0s + lr1s)
+        torch.max(-sb["adv"] * rs, -sb["adv"] * torch.clamp(rs, 1.0 - clip_eps, 1.0 + clip_eps)).mean().backward()
+        opt.step()
+
+        # Evaluate on held-out fresh batch eb (actor/trunk params excluding critic)
+        eval_params = [p for n, p in agent.named_parameters() if p.requires_grad and "critic" not in n and "value" not in n]
+        lc, _, _, _ = agent.forward_with_context(
+            eb["ego"], eb["opp_feats"], eb["opp_mask"], eb["event_records"], eb["event_lengths"]
+        )
+        l0c = lc[:, :NUM_UNIV_TEMPLATES].masked_fill(~eb["action_mask"][:, :NUM_UNIV_TEMPLATES], -1e9)
+        l1c = lc[:, NUM_UNIV_TEMPLATES:].masked_fill(~eb["action_mask"][:, NUM_UNIV_TEMPLATES:], -1e9)
+        lr0 = torch.log_softmax(l0c, dim=-1).gather(1, eb["a0"][:, None]).squeeze(1) - eb["lp0"]
+        lr1_all = torch.log_softmax(l1c, dim=-1) - eb["old_lp1_all"]
+        b_adv = eb["adv"]
+        b_act = eb["act"]
+        im = b_act < 0.5
+        r0 = torch.exp(lr0)
+        r_exec = torch.exp(lr0 + b_act * lr1_all.gather(1, eb["a1"][:, None]).squeeze(1))
+        r_prop = torch.exp(lr0 + lr1_all.gather(1, eb["a1"][:, None]).squeeze(1))
+        with torch.no_grad():
+            pos_sp = (b_adv > 0) & (r0 <= 1.0 + clip_eps) & (r_prop > 1.0 + clip_eps)
+            neg_sp = (b_adv < 0) & (r0 >= 1.0 - clip_eps) & (r_prop < 1.0 - clip_eps)
+            spur_clip = float((im & (pos_sp | neg_sp)).float().sum().item() / max(1.0, float(im.float().sum().item())))
+
+        l_exec_v = torch.max(-b_adv * r_exec, -b_adv * torch.clamp(r_exec, 1.0 - clip_eps, 1.0 + clip_eps))
+        r_all = torch.exp(lr0[:, None] + lr1_all)
+        l_all = torch.max(-b_adv[:, None] * r_all, -b_adv[:, None] * torch.clamp(r_all, 1.0 - clip_eps, 1.0 + clip_eps))
+        l_marg_v = torch.where(im, (eb["old_p1"] * l_all).sum(dim=-1), l_exec_v)
+        jg = float((l_marg_v[im] - l_exec_v[im]).mean().item()) if bool(im.any()) else 0.0
+
+        g_exec = _flat_grad(eval_params, l_exec_v.mean())
+        g_marg = _flat_grad(eval_params, l_marg_v.mean())
+        ne = max(float(g_exec.norm().item()), 1e-12)
+        cos_me = float(torch.dot(g_exec, g_marg).item() / max(ne * float(g_marg.norm().item()), 1e-12))
+        rl2_me = float((g_marg - g_exec).norm().item() / ne)
+
+        g_ue = _flat_grad(eval_params, (-b_adv * r_exec).mean())
+        nue = max(float(g_ue.norm().item()), 1e-12)
+
+        gen = torch.Generator().manual_seed(93000 + r_idx)
+        sqc, squ = [], []
+        for _m in range(n_resamples):
+            a1r = torch.multinomial(eb["old_p1"], 1, generator=gen).squeeze(1)
+            a1f = torch.where(im, a1r, eb["a1"])
+            rm = torch.exp(lr0 + lr1_all.gather(1, a1f[:, None]).squeeze(1))
+            lm = torch.max(-b_adv * rm, -b_adv * torch.clamp(rm, 1.0 - clip_eps, 1.0 + clip_eps))
+            gm_s = _flat_grad(eval_params, lm.mean())
+            sqc.append(float(((gm_s - g_marg).norm().item() / ne) ** 2))
+            gum = _flat_grad(eval_params, (-b_adv * rm).mean())
+            squ.append(float(((gum - g_ue).norm().item() / nue) ** 2))
+
+        out[r_name] = {
+            "inert_frac": float(im.float().mean().item()),
+            "spurious_inert_clipfrac": spur_clip,
+            "jensen_gap": jg,
+            "cos_marg_vs_exec": cos_me,
+            "rel_l2_marg_vs_exec": rl2_me,
+            "rms_samp_vs_marg_over_exec": math.sqrt(statistics.mean(sqc)),
+            "rms_unclip_samp_vs_exec": math.sqrt(statistics.mean(squ)),
+        }
+        print(
+            f"[univ-diag] enum {r_name}: inert={100*out[r_name]['inert_frac']:.1f}% "
+            f"spur={100*spur_clip:.2f}% jg={jg:+.5f} rl2(m,e)={rl2_me:.3f} "
+            f"rms={out[r_name]['rms_samp_vs_marg_over_exec']:.3f} unclip={out[r_name]['rms_unclip_samp_vs_exec']:.3f}",
+            flush=True,
+        )
+    return {"batch_steps": batch_steps, "n_resamples": n_resamples, "clip_eps": clip_eps, "regimes": out}
+
+
+def run_universal_diagnostic(*, out_dir: Path) -> dict[str, Any]:
+    from seven523.universal_net import load_universal_agent, set_universal_compile
+
+    set_universal_compile(False)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    ckpt = Path("runs/univ_core_final_150m__1__1797639640/agent.pt")
+    if not ckpt.is_file():
+        raise FileNotFoundError(f"Missing universal checkpoint: {ckpt}")
+    agent, _ = load_universal_agent(ckpt, device="cpu")
+    agent.eval()
+
+    inv = _audit_universal_pipeline_invariance(agent, episodes_per_regime=64)
+    enum_doc = _universal_frozen_batch_enum(ckpt, batch_steps=256, n_resamples=16)
+
+    doc = {
+        "checkpoint": str(ckpt),
+        "pipeline_invariance": inv,
+        "frozen_batch_enum": enum_doc,
+    }
+    (out_dir / "universal_diagnostic.json").write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+
+    lines = [
+        "# Universal (N, H) Zero-Training Diagnostic Summary",
+        "",
+        f"Checkpoint: `{ckpt}` (production 150M model; zero-training diagnostic)",
+        "",
+        "## 1. Multi-Table End-to-End Pipeline Invariance Audit",
+        "| Regime | Exact / Total | Steps | Inert % |",
+        "| --- | ---: | ---: | ---: |",
+    ]
+    for r_name, d in inv["per_regime"].items():
+        lines.append(f"| `{r_name}` | {d['exact_episodes']}/{d['total_episodes']} | {d['total_steps']:,} | {100*d['inert_frac']:.1f}% |")
+    p = inv["pooled"]
+    lines.append(f"| **Pooled** | **{p['exact_episodes']}/{p['total_episodes']}** | **{p['total_steps']:,}** | **{100*p['inert_frac']:.1f}%** |")
+    lines.extend([
+        "",
+        "## 2. Held-Out Counterfactual Enumeration (eps=0.1, M=16 resamples, shared ||g_exec||_2)",
+        "| Regime | Inert % | Spurious Clip % | Jensen Gap | cos(g_m, g_e) | relL2(g_m, g_e) | Clip RMS | Unclip RMS |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ])
+    for r_name, d in enum_doc["regimes"].items():
+        lines.append(
+            f"| `{r_name}` | {100*d['inert_frac']:.1f}% | {100*d['spurious_inert_clipfrac']:.2f}% | "
+            f"{d['jensen_gap']:+.5f} | {d['cos_marg_vs_exec']:.3f} | {d['rel_l2_marg_vs_exec']:.3f} | "
+            f"{d['rms_samp_vs_marg_over_exec']:.3f} | {d['rms_unclip_samp_vs_exec']:.3f} |"
+        )
+    (out_dir / "universal_diagnostic.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
     return doc
 
 

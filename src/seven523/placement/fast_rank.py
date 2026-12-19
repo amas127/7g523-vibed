@@ -342,6 +342,8 @@ class FastRankRecord:
     tier_after: dict[str, Any]
     trace: str
     prior_off_reason: str | None = None
+    forfeited: bool = False
+    forfeit_reason: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -361,6 +363,8 @@ class FastRankRecord:
             "tier_after": dict(self.tier_after),
             "trace": self.trace,
             "prior_off_reason": self.prior_off_reason,
+            "forfeited": bool(self.forfeited),
+            "forfeit_reason": self.forfeit_reason,
         }
 
 
@@ -534,6 +538,8 @@ class FastRankSession:
         scores: Sequence[int],
         trace: Mapping[str, Any],
         trace_path: Path,
+        forfeited: bool = False,
+        forfeit_reason: str | None = None,
     ) -> FastRankRecord:
         if scheduled.index != len(self._records):
             raise ValueError(
@@ -547,7 +553,12 @@ class FastRankSession:
         mu_before = self._mu_hat
 
         prior_off_reason: str | None = None
-        if self.trace_prior is not None and self._is_search_rung(scheduled.opponent):
+        if forfeited:
+            if self.trace_prior is not None:
+                prior_off_reason = "中途退出/断线判负，不计入轨迹先验，按负局计入排位分。"
+                if self.prior_off_reason is None:
+                    self.prior_off_reason = prior_off_reason
+        elif self.trace_prior is not None and self._is_search_rung(scheduled.opponent):
             prior_off_reason = (
                 f"第 {scheduled.index + 1} 局对手 {scheduled.opponent.id!r} 为搜索档位，"
                 "该局不计入轨迹先验通道，仍完整计入得分与胜负估计。"
@@ -600,6 +611,8 @@ class FastRankSession:
             tier_after=tier,
             trace=trace_path.name,
             prior_off_reason=prior_off_reason,
+            forfeited=bool(forfeited),
+            forfeit_reason=forfeit_reason,
         )
         self._records.append(rec)
         self._stopped_reason = self._stop_check()

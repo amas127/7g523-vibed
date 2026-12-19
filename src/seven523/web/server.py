@@ -20,6 +20,7 @@ kills the server: :class:`WebError` becomes its HTTP status, anything else a
 from __future__ import annotations
 
 import json
+import signal
 import sys
 import threading
 import traceback
@@ -158,7 +159,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(table.account_delete(body))
                 return
             elif route == "/api/quit":
-                table.quit_session()
+                table.quit_session(reason=str(body.get("reason") or "quit"))
             else:
                 raise WebError(f"not found: {route}", status=404)
             self.send_json(table.snapshot())
@@ -242,7 +243,21 @@ def serve(
     print(f"[7g523-web] 牌桌: {url}  (Ctrl-C 停止, api v{PROTO_VERSION})")
     if open_browser:
         threading.Timer(0.4, lambda: webbrowser.open(url)).start()
+    prev_sigterm = None
+    is_main_thread = threading.current_thread() is threading.main_thread()
+    if is_main_thread and hasattr(signal, "SIGTERM"):
+        prev_sigterm = signal.getsignal(signal.SIGTERM)
+
+        def _handle_sigterm(_signum: int, _frame: Any) -> None:
+            table.close(reason="server_exit")
+            raise KeyboardInterrupt
+
+        signal.signal(signal.SIGTERM, _handle_sigterm)
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
         print("\n[7g523-web] bye")
+    finally:
+        table.close(reason="server_exit")
+        if prev_sigterm is not None:
+            signal.signal(signal.SIGTERM, prev_sigterm)

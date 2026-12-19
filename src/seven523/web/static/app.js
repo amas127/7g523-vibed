@@ -49,6 +49,7 @@ const S = {
   showRules: false,
   rulesTab: "basics", // basics | combos | flow | controls
   careerTab: "achievements", // achievements | ranks | stats
+  statsExpanded: {}, // { "2": true, "3": false, ... }
   editingName: false,
   advOpen: {
     free: false,
@@ -1567,6 +1568,66 @@ function renderAccountScreen() {
   );
 }
 
+function parsePlayersKey(tableKey) {
+  const head = String(tableKey || "").trim().toLowerCase().split("x")[0];
+  return /^\d+$/.test(head) && Number(head) > 0 ? String(Number(head)) : null;
+}
+
+function buildStatsByPlayers(stats, recentTraces) {
+  const existing = stats && stats.by_players;
+  if (existing && typeof existing === "object" && Object.keys(existing).length > 0) {
+    return existing;
+  }
+  const byTable = (stats && stats.by_table) || {};
+  const out = {};
+  Object.keys(byTable).forEach((tk) => {
+    const nk = parsePlayersKey(tk);
+    if (!nk) return;
+    const row = byTable[tk] || {};
+    if (!out[nk]) {
+      out[nk] = { games: 0, wins: 0, losses: 0, draws: 0, total_score: 0, by_opponent: {} };
+    }
+    out[nk].games += Number(row.games || 0);
+    out[nk].wins += Number(row.wins || 0);
+    out[nk].losses += Number(row.losses || 0);
+    out[nk].draws += Number(row.draws || 0);
+    out[nk].total_score += Number(row.total_score || 0);
+  });
+  (recentTraces || []).forEach((tr) => {
+    if (!tr) return;
+    const nk = parsePlayersKey(tr.table);
+    const oid = String(tr.opponent_id || "").trim();
+    if (!nk || !oid || !out[nk]) return;
+    const sub = out[nk].by_opponent;
+    if (!sub[oid]) {
+      sub[oid] = {
+        label: tr.opponent_label || oppLabel(oid),
+        games: 0,
+        wins: 0,
+        losses: 0,
+        draws: 0,
+        total_score: 0,
+      };
+    }
+    if (tr.opponent_label) sub[oid].label = tr.opponent_label;
+    sub[oid].games += 1;
+    sub[oid].total_score += Number(tr.human_score || 0);
+    if (tr.result === "win") sub[oid].wins += 1;
+    else if (tr.result === "draw") sub[oid].draws += 1;
+    else sub[oid].losses += 1;
+  });
+  return out;
+}
+
+function opponentSortRank(oppId, label) {
+  const opps = (S.cfg && S.cfg.opponents) || [];
+  const idx = opps.findIndex((o) => o && o.id === oppId);
+  if (idx >= 0) return idx;
+  const m = String(oppId || "").match(/lv\.?\s*(\d+)/i) || String(label || "").match(/lv\.?\s*(\d+)/i);
+  if (m) return 100 + Number(m[1]);
+  return 1000;
+}
+
 function renderCareer() {
   const prof = S.profile || {};
   const stats = prof.stats || {};
@@ -1576,8 +1637,7 @@ function renderCareer() {
   const unlockedMap = prof.achievements || {};
   const savedScores = prof.saved_scores || [];
   const recentTraces = prof.recent_traces || [];
-  const byTable = stats.by_table || {};
-  const byOpp = stats.by_opponent || {};
+  const byPlayers = buildStatsByPlayers(stats, recentTraces);
   const activeUser = S.accountState && S.accountState.active_account;
   const winRate = stats.games_played ? Math.round((100 * (stats.wins || 0)) / stats.games_played) : 0;
   const tab = S.careerTab || "achievements";
@@ -1608,30 +1668,88 @@ function renderCareer() {
         .join("")
     : `<tr><td colspan="5" class="muted-cell">尚未保存排位成绩；完成排位后点击「保存本次成绩」即可记录。</td></tr>`;
 
-  const tableKeys = Object.keys(byTable).sort();
-  const tableRows = tableKeys.length
-    ? tableKeys
-        .map((tk) => {
-          const r = byTable[tk] || {};
-          const g = Number(r.games || 0);
-          const wr = g ? Math.round((100 * Number(r.wins || 0)) / g) : 0;
-          const avg = g ? (Number(r.total_score || 0) / g).toFixed(1) : "—";
-          return `<tr><td><b>${esc(tk)}</b></td><td>${g}</td><td>${r.wins || 0}/${r.losses || 0}/${r.draws || 0}</td><td>${wr}%</td><td>${avg}</td></tr>`;
+  const playerKeys = Object.keys(byPlayers).sort((a, b) => Number(a) - Number(b));
+  const playerStatRows = playerKeys.length
+    ? playerKeys
+        .map((nk) => {
+          const p = byPlayers[nk] || {};
+          const g = Number(p.games || 0);
+          const w = Number(p.wins || 0);
+          const l = Number(p.losses || 0);
+          const d = Number(p.draws || 0);
+          const ts = Number(p.total_score || 0);
+          const wr = g ? Math.round((100 * w) / g) : 0;
+          const avg = g ? (ts / g).toFixed(1) : "—";
+          const subMap = p.by_opponent || {};
+          const oppKeys = Object.keys(subMap).sort((a, b) => {
+            const ra = opponentSortRank(a, (subMap[a] || {}).label);
+            const rb = opponentSortRank(b, (subMap[b] || {}).label);
+            if (ra !== rb) return ra - rb;
+            const gd = Number((subMap[b] || {}).games || 0) - Number((subMap[a] || {}).games || 0);
+            if (gd !== 0) return gd;
+            return String((subMap[a] || {}).label || a).localeCompare(String((subMap[b] || {}).label || b));
+          });
+          const isOpen = Boolean(S.statsExpanded && S.statsExpanded[nk]);
+          const oppHint = oppKeys.length ? `<span class="stats-sub-count">${oppKeys.length} 档对手</span>` : "";
+          let html =
+            `<tr class="stats-group-row ${isOpen ? "open" : ""}" data-toggle-stats-n="${esc(nk)}" role="button" tabindex="0" aria-expanded="${isOpen}">` +
+            `<td><span class="stats-caret">${isOpen ? "▾" : "▸"}</span><b>${esc(nk)}人局</b>${oppHint}</td>` +
+            `<td class="num"><b>${g}</b></td>` +
+            `<td class="num">${w}/${l}/${d}</td>` +
+            `<td class="num"><b>${wr}%</b></td>` +
+            `<td class="num">${avg}</td></tr>`;
+          if (isOpen) {
+            let trackedG = 0;
+            let trackedW = 0;
+            let trackedL = 0;
+            let trackedD = 0;
+            let trackedScore = 0;
+            oppKeys.forEach((ok) => {
+              const r = subMap[ok] || {};
+              const og = Number(r.games || 0);
+              const ow = Number(r.wins || 0);
+              const ol = Number(r.losses || 0);
+              const od = Number(r.draws || 0);
+              const ots = Number(r.total_score || 0);
+              trackedG += og;
+              trackedW += ow;
+              trackedL += ol;
+              trackedD += od;
+              trackedScore += ots;
+              const owr = og ? Math.round((100 * ow) / og) : 0;
+              const oavg = og ? (ots / og).toFixed(1) : "—";
+              html +=
+                `<tr class="stats-sub-row">` +
+                `<td><span class="stats-sub-indent"></span>${esc(r.label || oppLabel(ok))}</td>` +
+                `<td class="num">${og}</td>` +
+                `<td class="num">${ow}/${ol}/${od}</td>` +
+                `<td class="num">${owr}%</td>` +
+                `<td class="num">${oavg}</td></tr>`;
+            });
+            const remG = g - trackedG;
+            if (remG > 0 && oppKeys.length > 0) {
+              const remW = Math.max(0, w - trackedW);
+              const remL = Math.max(0, l - trackedL);
+              const remD = Math.max(0, d - trackedD);
+              const remScore = ts - trackedScore;
+              const remWr = Math.round((100 * remW) / remG);
+              const remAvg = (remScore / remG).toFixed(1);
+              html +=
+                `<tr class="stats-sub-row muted">` +
+                `<td><span class="stats-sub-indent"></span>历史未分组</td>` +
+                `<td class="num">${remG}</td>` +
+                `<td class="num">${remW}/${remL}/${remD}</td>` +
+                `<td class="num">${remWr}%</td>` +
+                `<td class="num">${remAvg}</td></tr>`;
+            } else if (oppKeys.length === 0) {
+              html +=
+                `<tr class="stats-sub-row muted"><td colspan="5"><span class="stats-sub-indent"></span>暂无按对手细分记录（后续对局将自动记录）</td></tr>`;
+            }
+          }
+          return html;
         })
         .join("")
-    : `<tr><td colspan="5" class="muted-cell">暂无牌桌统计</td></tr>`;
-
-  const oppKeys = Object.keys(byOpp).sort((a, b) => Number((byOpp[b] || {}).games || 0) - Number((byOpp[a] || {}).games || 0));
-  const oppRows = oppKeys.length
-    ? oppKeys
-        .map((ok) => {
-          const r = byOpp[ok] || {};
-          const g = Number(r.games || 0);
-          const wr = g ? Math.round((100 * Number(r.wins || 0)) / g) : 0;
-          return `<tr><td><b>${esc(r.label || oppLabel(ok))}</b></td><td>${g}</td><td>${r.wins || 0}/${r.losses || 0}/${r.draws || 0}</td><td>${wr}%</td></tr>`;
-        })
-        .join("")
-    : `<tr><td colspan="4" class="muted-cell">暂无对手统计</td></tr>`;
+    : `<tr><td colspan="5" class="muted-cell">暂无对局统计</td></tr>`;
 
   const traceRows = recentTraces.length
     ? recentTraces
@@ -1668,10 +1786,7 @@ function renderCareer() {
   } else if (tab === "stats") {
     tabBody =
       `<div class="setup-card">` +
-      `<div class="stats-split">` +
-      `<div><table class="games"><thead><tr><th>牌桌</th><th>局数</th><th>胜/负/平</th><th>胜率</th><th>均分</th></tr></thead><tbody>${tableRows}</tbody></table></div>` +
-      `<div><table class="games"><thead><tr><th>对手</th><th>局数</th><th>胜/负/平</th><th>胜率</th></tr></thead><tbody>${oppRows}</tbody></table></div>` +
-      `</div>` +
+      `<div class="table-scroll"><table class="games stats-table"><thead><tr><th>牌桌人数 / 对手</th><th class="num">局数</th><th class="num">胜/负/平</th><th class="num">胜率</th><th class="num">均分</th></tr></thead><tbody>${playerStatRows}</tbody></table></div>` +
       `<div class="table-scroll" style="margin-top:14px"><table class="games"><thead><tr><th>时间</th><th>模式</th><th>牌桌</th><th>对手</th><th>比分</th><th>结果</th></tr></thead><tbody>${traceRows}</tbody></table></div>` +
       `</div>`;
   } else {
@@ -1844,6 +1959,7 @@ async function startRanking(overrideContinue) {
   const s = S.setup;
   S.busy = true;
   S.rankSavedId = null;
+  _exitBeaconSent = false;
   render();
   try {
     const seed = s.seed === "" ? null : s.seed;
@@ -2040,17 +2156,39 @@ async function quickPlay() {
   render();
 }
 
-async function postControl(path) {
+async function postControl(path, body) {
   S.busy = true;
   render();
   try {
-    apply(await api(path, {}));
+    apply(await api(path, body || {}));
   } catch (error) {
     toast(error.message);
   }
   S.busy = false;
   render();
 }
+
+let _exitBeaconSent = false;
+
+function _sendRankedExitBeacon() {
+  if (_exitBeaconSent) return;
+  if (!S.snap || S.snap.mode !== "ranking" || S.snap.phase !== "human") return;
+  _exitBeaconSent = true;
+  const payload = JSON.stringify({ reason: "page_exit" });
+  try {
+    if (navigator.sendBeacon) {
+      navigator.sendBeacon(
+        "/api/quit",
+        new Blob([payload], { type: "application/json" })
+      );
+    }
+  } catch (_err) {
+    /* ignore unload errors */
+  }
+}
+
+window.addEventListener("pagehide", _sendRankedExitBeacon);
+window.addEventListener("beforeunload", _sendRankedExitBeacon);
 
 /* -- events ------------------------------------------------------------------ */
 
@@ -2190,6 +2328,14 @@ function bindEvents() {
       render();
       return;
     }
+    const statsToggleEl = event.target.closest("[data-toggle-stats-n]");
+    if (statsToggleEl) {
+      const nk = statsToggleEl.dataset.toggleStatsN;
+      S.statsExpanded = S.statsExpanded || {};
+      S.statsExpanded[nk] = !S.statsExpanded[nk];
+      render();
+      return;
+    }
     const advEl = event.target.closest("[data-toggle-adv]");
     if (advEl) {
       const k = advEl.dataset.toggleAdv;
@@ -2235,6 +2381,17 @@ function bindEvents() {
     const tag = (event.target.tagName || "").toLowerCase();
     const typing = tag === "input" || tag === "textarea" || event.target.isContentEditable;
     if (typing) return;
+    if (event.key === "Enter" || event.key === " ") {
+      const statsToggleEl = event.target.closest && event.target.closest("[data-toggle-stats-n]");
+      if (statsToggleEl) {
+        event.preventDefault();
+        const nk = statsToggleEl.dataset.toggleStatsN;
+        S.statsExpanded = S.statsExpanded || {};
+        S.statsExpanded[nk] = !S.statsExpanded[nk];
+        render();
+        return;
+      }
+    }
     if (event.key === "Escape") {
       if (S.showRules) { S.showRules = false; render(); return; }
       if (S.pendingSuit) { S.pendingSuit = null; render(); return; }
@@ -2378,7 +2535,13 @@ function onNav(nav) {
       postControl("/api/continue");
       break;
     case "quit":
-      postControl("/api/quit");
+      if (S.snap && S.snap.mode === "ranking" && S.snap.phase === "human") {
+        if (!window.confirm("排位对局进行中，直接退出将按负局结算并计入排位分。确定退出吗？")) {
+          break;
+        }
+        _exitBeaconSent = true;
+      }
+      postControl("/api/quit", { reason: "quit" });
       break;
     case "clear-selection":
       S.selected = [];

@@ -1543,3 +1543,251 @@ def test_web_single_game_ranking_persists_per_game_and_resumes(tmp_path: Path) -
     assert table.profile_store.to_dict()["current_rank"]["games_played"] == 3
 
 
+def test_profile_by_players_merges_hand_sizes_and_separates_opponents(tmp_path: Path) -> None:
+    from seven523.web.profile import PROFILE_SCHEMA, ProfileStore
+
+    path = tmp_path / "profile.json"
+    store = ProfileStore(path)
+    # 2P games across different hand sizes (H=5 and H=7) and opponents
+    store.record_game_outcome(
+        won=True,
+        draw=False,
+        human_score=65,
+        num_players=2,
+        hand_size=7,
+        opponent_id="lv6",
+        opponent_label="Lv.6 万象宗师",
+        opponent_mu=274.6,
+    )
+    store.record_game_outcome(
+        won=False,
+        draw=False,
+        human_score=35,
+        num_players=2,
+        hand_size=5,
+        opponent_id="lv6",
+        opponent_label="Lv.6 万象宗师",
+        opponent_mu=274.6,
+    )
+    store.record_game_outcome(
+        won=True,
+        draw=False,
+        human_score=80,
+        num_players=2,
+        hand_size=9,
+        opponent_id="lv1",
+        opponent_label="Lv.1 入门新手",
+        opponent_mu=100.0,
+    )
+    # 4P game vs same Lv.6 opponent must stay strictly separate from 2P
+    store.record_game_outcome(
+        won=False,
+        draw=True,
+        human_score=25,
+        num_players=4,
+        hand_size=9,
+        opponent_id="lv6",
+        opponent_label="Lv.6 万象宗师",
+        opponent_mu=274.6,
+    )
+
+    reloaded = ProfileStore(path).to_dict()
+    bp = reloaded["stats"]["by_players"]
+    assert set(bp.keys()) == {"2", "4"}
+    assert bp["2"]["games"] == 3
+    assert bp["2"]["wins"] == 2
+    assert bp["2"]["losses"] == 1
+    assert bp["2"]["draws"] == 0
+    assert bp["2"]["total_score"] == 180
+    assert bp["2"]["by_opponent"]["lv6"] == {
+        "label": "Lv.6 万象宗师",
+        "games": 2,
+        "wins": 1,
+        "losses": 1,
+        "draws": 0,
+        "total_score": 100,
+    }
+    assert bp["2"]["by_opponent"]["lv1"] == {
+        "label": "Lv.1 入门新手",
+        "games": 1,
+        "wins": 1,
+        "losses": 0,
+        "draws": 0,
+        "total_score": 80,
+    }
+    assert bp["4"]["games"] == 1
+    assert bp["4"]["draws"] == 1
+    assert bp["4"]["total_score"] == 25
+    assert bp["4"]["by_opponent"]["lv6"]["games"] == 1
+    assert bp["4"]["by_opponent"]["lv6"]["draws"] == 1
+    assert bp["4"]["by_opponent"]["lv6"]["total_score"] == 25
+
+    # Legacy profile without by_players should backfill totals from by_table and details from recent_traces
+    legacy_path = tmp_path / "legacy_profile.json"
+    legacy_doc = {
+        "schema": PROFILE_SCHEMA,
+        "player_name": "老玩家",
+        "updated_at": "2026-01-01T00:00:00",
+        "stats": {
+            "games_played": 3,
+            "wins": 2,
+            "losses": 1,
+            "draws": 0,
+            "total_score": 150,
+            "by_table": {
+                "3x7": {"games": 1, "wins": 1, "losses": 0, "draws": 0, "total_score": 60},
+                "3x9": {"games": 2, "wins": 1, "losses": 1, "draws": 0, "total_score": 90},
+            },
+            "by_opponent": {
+                "lv6": {"label": "Lv.6 万象宗师", "games": 3, "wins": 2, "losses": 1, "draws": 0},
+            },
+        },
+        "recent_traces": [
+            {
+                "table": "3x9",
+                "opponent_id": "lv6",
+                "opponent_label": "Lv.6 万象宗师",
+                "human_score": 55,
+                "result": "win",
+            }
+        ],
+    }
+    legacy_path.write_text(json.dumps(legacy_doc, ensure_ascii=False), encoding="utf-8")
+    migrated = ProfileStore(legacy_path).to_dict()["stats"]["by_players"]
+    assert migrated["3"]["games"] == 3
+    assert migrated["3"]["wins"] == 2
+    assert migrated["3"]["losses"] == 1
+    assert migrated["3"]["total_score"] == 150
+    assert migrated["3"]["by_opponent"]["lv6"]["games"] == 1
+    assert migrated["3"]["by_opponent"]["lv6"]["total_score"] == 55
+
+
+
+
+def test_ranked_quit_mid_game_records_forfeit_loss(tmp_path: Path) -> None:
+    table = _table(tmp_path)
+    table.start(
+        {"mode": "ranking", "preset": "single", "games": 1, "use_prior": False, "seed": 31}
+    )
+    assert table.phase == "human"
+    assert table.profile_store.to_dict()["pending_ranked_game"] is not None
+    mu_before = table.ranking_session.mu
+
+    table.quit_session(reason="quit")
+    prof = table.profile_store.to_dict()
+    assert prof["pending_ranked_game"] is None
+    assert prof["stats"]["ranked_games"] == 1
+    assert prof["stats"]["losses"] == 1
+    assert prof["stats"]["wins"] == 0
+    assert prof["current_rank"]["games_played"] == 1
+    assert prof["current_rank"]["mu"] < mu_before
+    rec = table.ranking_session.records[0]
+    assert rec.result == "loss"
+    assert rec.forfeited is True
+    assert rec.forfeit_reason == "quit"
+    assert rec.scores[rec.seat] == 0
+    assert rec.scores[1 - rec.seat] == 100
+
+
+def test_ranked_quit_between_rounds_does_not_forfeit(tmp_path: Path) -> None:
+    table = _table(tmp_path)
+    table.start(
+        {"mode": "ranking", "preset": "quick", "games": 2, "use_prior": False, "seed": 32}
+    )
+    while table.phase == "human":
+        _first_legal(table)
+    assert table.phase == "round_over"
+    games_before = table.profile_store.to_dict()["stats"]["ranked_games"]
+    losses_before = table.profile_store.to_dict()["stats"]["losses"]
+    table.quit_session(reason="quit")
+    prof = table.profile_store.to_dict()
+    assert prof["stats"]["ranked_games"] == games_before
+    assert prof["stats"]["losses"] == losses_before
+    assert prof["pending_ranked_game"] is None
+
+
+def test_ranked_start_new_game_forfeits_live_game(tmp_path: Path) -> None:
+    table = _table(tmp_path)
+    table.start(
+        {"mode": "ranking", "preset": "single", "games": 1, "use_prior": False, "seed": 33}
+    )
+    assert table.phase == "human"
+    table.start({"mode": "free", "opponent_id": "random", "seat": 0, "seed": 34})
+    prof = table.profile_store.to_dict()
+    assert prof["stats"]["ranked_games"] == 1
+    assert prof["stats"]["losses"] == 1
+    assert prof["current_rank"]["games_played"] == 1
+    assert prof["pending_ranked_game"] is None
+    assert table.mode == "free"
+
+
+def test_ranked_close_exit_hook_is_idempotent(tmp_path: Path) -> None:
+    table = _table(tmp_path)
+    table.start(
+        {"mode": "ranking", "preset": "single", "games": 1, "use_prior": False, "seed": 35}
+    )
+    assert table.close(reason="program_exit") is True
+    assert table.close(reason="program_exit") is False
+    prof = table.profile_store.to_dict()
+    assert prof["stats"]["ranked_games"] == 1
+    assert prof["stats"]["losses"] == 1
+    assert prof["pending_ranked_game"] is None
+
+
+def test_ranked_hard_crash_recovery_from_pending_journal(tmp_path: Path) -> None:
+    table1 = _table(tmp_path)
+    table1.start(
+        {"mode": "ranking", "preset": "single", "games": 1, "use_prior": False, "seed": 36}
+    )
+    assert table1.phase == "human"
+    # Simulate hard crash: profile.json has pending_ranked_game, never called quit/close.
+    raw = json.loads(table1.web_config.profile_path.read_text(encoding="utf-8"))
+    assert raw["pending_ranked_game"] is not None
+
+    # Fresh TableSession on the same profile.json automatically settles the forfeit loss.
+    table2 = _table(tmp_path)
+    prof = table2.profile_store.to_dict()
+    assert prof["pending_ranked_game"] is None
+    assert prof["stats"]["ranked_games"] == 1
+    assert prof["stats"]["losses"] == 1
+    assert prof["current_rank"]["games_played"] == 1
+    assert prof["current_rank"]["last_soft_score"] == 0.0
+    # Prevent table1's atexit hook from running anything unexpected later.
+    table1.ranking_driver.current = None
+
+
+def test_http_quit_beacon_forfeits_live_ranked_game(tmp_path: Path) -> None:
+    from http.server import ThreadingHTTPServer
+    import threading
+    import urllib.request
+    from seven523.web.server import make_handler
+
+    table = _table(tmp_path)
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(table))
+    port = httpd.server_address[1]
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    try:
+        req_start = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/start",
+            data=json.dumps({"mode": "ranking", "preset": "single", "games": 1, "use_prior": False, "seed": 37}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req_start, timeout=5) as resp:
+            assert json.loads(resp.read().decode("utf-8"))["phase"] == "human"
+        req_quit = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/quit",
+            data=json.dumps({"reason": "page_exit"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req_quit, timeout=5) as resp:
+            snap = json.loads(resp.read().decode("utf-8"))
+        assert snap["phase"] == "session_over"
+        assert snap["profile"]["stats"]["ranked_games"] == 1
+        assert snap["profile"]["stats"]["losses"] == 1
+        assert snap["profile"]["pending_ranked_game"] is None
+    finally:
+        httpd.shutdown()
+        httpd.server_close()

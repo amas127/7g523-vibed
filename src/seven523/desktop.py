@@ -440,7 +440,13 @@ def _show_error_box(title: str, message: str) -> None:
 
 
 def _open_native_window(
-    url: str, *, width: int, height: int, debug: bool, data_dir: Path | None = None
+    url: str,
+    *,
+    width: int,
+    height: int,
+    debug: bool,
+    data_dir: Path | None = None,
+    on_closing: Callable[[], Any] | None = None,
 ) -> None:
     import webview  # lazy so --browser / --smoke-test work without pywebview
 
@@ -449,7 +455,7 @@ def _open_native_window(
         wv_dir.mkdir(parents=True, exist_ok=True)
         os.environ.setdefault("WEBVIEW2_USER_DATA_FOLDER", str(wv_dir))
 
-    webview.create_window(
+    window = webview.create_window(
         APP_TITLE,
         url,
         width=width,
@@ -458,6 +464,8 @@ def _open_native_window(
         background_color="#0a241a",
         text_select=False,
     )
+    if on_closing is not None:
+        window.events.closing += on_closing
     if sys.platform == "win32":
         webview.start(gui="edgechromium", debug=debug)
     else:
@@ -610,6 +618,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         height=args.height,
                         debug=args.debug,
                         data_dir=data_dir,
+                        on_closing=lambda: table.close(reason="window_close"),
                     )
                 except Exception as exc:  # noqa: BLE001 - fall back to browser
                     print(
@@ -624,6 +633,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     except KeyboardInterrupt:
                         return 0
             finally:
+                table.close(reason="program_exit")
                 httpd.shutdown()
                 httpd.server_close()
         return 0
