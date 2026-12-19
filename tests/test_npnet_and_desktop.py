@@ -519,3 +519,40 @@ def test_bundle_lv6_universal_multitable_torch_free(
             aid = table.snapshot()["legal"][0]["action_id"]
             table.apply_action({"action_id": aid, "suit": None})
         table.quit_session()
+
+
+def test_open_native_window_closing_never_vetoes_close(monkeypatch: pytest.MonkeyPatch) -> None:
+    import types
+
+    from seven523.desktop import _open_native_window
+
+    calls: list[str] = []
+
+    class _FakeClosing:
+        def __init__(self) -> None:
+            self.handlers: list = []
+
+        def __iadd__(self, fn):
+            self.handlers.append(fn)
+            return self
+
+    class _FakeWindow:
+        def __init__(self) -> None:
+            self.events = types.SimpleNamespace(closing=_FakeClosing())
+
+    fake_win = _FakeWindow()
+    fake_webview = types.SimpleNamespace(
+        create_window=lambda *a, **kw: fake_win,
+        start=lambda **kw: None,
+    )
+    monkeypatch.setitem(__import__("sys").modules, "webview", fake_webview)
+
+    def _returns_false() -> bool:
+        calls.append("closed")
+        return False
+
+    _open_native_window("http://127.0.0.1:1/", width=800, height=600, debug=False, on_closing=_returns_false)
+    assert len(fake_win.events.closing.handlers) == 1
+    assert fake_win.events.closing.handlers[0]() is True
+    assert calls == ["closed"]
+

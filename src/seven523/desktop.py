@@ -465,7 +465,17 @@ def _open_native_window(
         text_select=False,
     )
     if on_closing is not None:
-        window.events.closing += on_closing
+        def _handle_closing() -> bool:
+            try:
+                on_closing()
+            except Exception:
+                import traceback
+
+                traceback.print_exc()
+            # pywebview cancels closing if a handler returns False.
+            return True
+
+        window.events.closing += _handle_closing
     if sys.platform == "win32":
         webview.start(gui="edgechromium", debug=debug)
     else:
