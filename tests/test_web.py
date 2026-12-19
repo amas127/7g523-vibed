@@ -933,7 +933,7 @@ def test_config_document_exposes_plugin_capabilities(tmp_path):
         can_build_spec=lambda spec: True,
     )
     config = table.config_document()
-    assert config["proto_version"] == PROTO_VERSION == 8
+    assert config["proto_version"] == PROTO_VERSION == 9
     assert config["plugin"] == {
         "source": "runs/o4lite-search/web_plugin.py",
         "error": None,
@@ -1283,7 +1283,7 @@ def test_http_placement_merged_pool_smoke(tmp_path, monkeypatch):
     try:
         status, config = _get(base, "/api/config")
         assert status == 200
-        assert config["proto_version"] == PROTO_VERSION == 8
+        assert config["proto_version"] == PROTO_VERSION == 9
         assert "rated_rungs" not in config and "unrated" not in config
         assert [entry["id"] for entry in config["opponents"]] == [
             "random",
@@ -1424,3 +1424,89 @@ def test_free_play_use_search_false_bypasses_search_factory(tmp_path, monkeypatc
                 "search": {"trunc_ply": 5, "rollout_k": 16},
             }
         )
+
+
+def test_web_universal_config_and_multitable_free_play(tmp_path: Path) -> None:
+    table = _table(
+        tmp_path,
+        opponents=(
+            Opponent("random", 0.0, spec="random", anchor=True),
+            Opponent("classic_only", 200.0, spec="ckpt:runs/does_not_exist.pt"),
+        ),
+    )
+    cfg = table.config_document()
+    assert cfg["universal_domain"]["n_max"] == 10
+    assert cfg["universal_domain"]["h_max"] == 27
+    assert len(cfg["universal_domain"]["presets"]) == 7
+    assert len(cfg["rank_tiers"]) == 7
+    assert len(cfg["ranking_presets"]) == 3
+    assert cfg["profile"]["schema"] == "seven523.profile.v1"
+
+    # Reject classic-only opponent on non-2x7 table
+    with pytest.raises(Exception):
+        table.start({"mode": "free", "opponent_id": "classic_only", "num_players": 3, "hand_size": 7})
+
+    # Play full 3x7, 4x6, and 2x12 games with RandomBot (universal)
+    for n, h in ((3, 7), (4, 6), (2, 12)):
+        table.start(
+            {
+                "mode": "free",
+                "opponent_id": "random",
+                "num_players": n,
+                "hand_size": h,
+                "seat": -1,
+                "seed": 100 + n * 10 + h,
+            }
+        )
+        snap = table.snapshot()
+        assert snap["num_players"] == n
+        assert snap["hand_size"] == h
+        assert snap["rules"]["num_players"] == n
+        assert snap["rules"]["hand_size"] == h
+        while table.phase == "human":
+            aid = table.snapshot()["legal"][0]["action_id"]
+            table.apply_action({"action_id": aid, "suit": None})
+        assert table.phase == "game_over"
+        assert sum(table.snapshot()["scores"]) == 100
+
+
+def test_web_fast_ranking_extend_and_save_profile(tmp_path: Path) -> None:
+    table = _table(
+        tmp_path,
+        opponents=(
+            Opponent("lv0", 0.0, spec="random", anchor=True),
+            Opponent("lv3", 122.0, spec="random"),
+            Opponent("lv6", 265.0, spec="random"),
+        ),
+    )
+    table.start({"mode": "ranking", "preset": "quick", "games": 2, "use_prior": False, "seed": 5})
+    assert table.mode == "ranking"
+    for g in range(2):
+        while table.phase == "human":
+            aid = table.snapshot()["legal"][0]["action_id"]
+            table.apply_action({"action_id": aid, "suit": None})
+        if g == 0:
+            assert table.phase == "round_over"
+            table.continue_round()
+    assert table.phase == "session_over"
+    assert table.snapshot()["ranking"]["report"] is not None
+
+    # Extend by +2 games
+    table.extend_ranking({"extra_games": 2})
+    assert table.games_total == 4
+    for g in range(2):
+        while table.phase == "human":
+            aid = table.snapshot()["legal"][0]["action_id"]
+            table.apply_action({"action_id": aid, "suit": None})
+        if g == 0:
+            assert table.phase == "round_over"
+            table.continue_round()
+    assert table.phase == "session_over"
+    assert table.snapshot()["ranking"]["games_played"] == 4
+
+    # Save rank snapshot and nickname to profile.json
+    prof = table.save_profile_action({"action": "save_rank", "label": "首战定级"})
+    assert len(prof["saved_scores"]) == 1
+    assert prof["saved_scores"][0]["label"] == "首战定级"
+    prof2 = table.save_profile_action({"action": "set_name", "player_name": "测试牌手"})
+    assert prof2["player_name"] == "测试牌手"

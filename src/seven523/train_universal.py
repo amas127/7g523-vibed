@@ -62,7 +62,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="'core' (N=2..4,H=5..9), 'all', or e.g. '3x7' / '2..4x5..9'",
     )
     p.add_argument("--seed", type=int, default=1)
-    p.add_argument("--total-timesteps", type=int, default=1_000_000)
+    p.add_argument("--total-timesteps", type=int, default=150_000_000)
     p.add_argument("--num-envs", type=int, default=256)
     p.add_argument("--num-steps", type=int, default=64)
     p.add_argument("--num-minibatches", type=int, default=8)
@@ -79,6 +79,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--target-kl", type=float, default=None)
     p.add_argument("--hidden-size", type=int, default=512)
     p.add_argument("--blocks", type=int, default=3)
+    p.add_argument("--event-dim", type=int, default=64)
+    p.add_argument("--opp-dim", type=int, default=128)
+    p.add_argument("--act-dim", type=int, default=64)
+    p.add_argument(
+        "--nh-table-weights",
+        type=str,
+        default="sqrt_n",
+        choices=("sqrt_n", "linear_n", "uniform"),
+        help="Sampling weight distribution across (N, H) tables",
+    )
     p.add_argument("--use-direct", type=_str2bool, default=True)
     p.add_argument("--allow-low-rank-direct", type=_str2bool, default=False)
     p.add_argument("--mask-inert-suit", type=_str2bool, default=True)
@@ -114,8 +124,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     p.add_argument("--league-latest-frac", type=float, default=0.5)
     p.add_argument("--league-random-frac", type=float, default=0.05)
-    p.add_argument("--snapshot-interval", type=int, default=50)
-    p.add_argument("--log-interval", type=int, default=10)
+    p.add_argument("--snapshot-interval", type=int, default=200)
+    p.add_argument("--log-interval", type=int, default=50)
     p.add_argument("--cuda", type=_str2bool, default=True)
     p.add_argument("--amp", type=_str2bool, default=True)
     p.add_argument(
@@ -235,6 +245,9 @@ def train_universal(args: argparse.Namespace) -> Path:
     agent = UniversalAgent(
         hidden=args.hidden_size,
         blocks=args.blocks,
+        event_dim=args.event_dim,
+        opp_dim=args.opp_dim,
+        act_dim=args.act_dim,
         use_direct=args.use_direct,
         allow_low_rank_direct=args.allow_low_rank_direct,
     ).to(device)
@@ -303,6 +316,7 @@ def train_universal(args: argparse.Namespace) -> Path:
         arcsin_mix=eff_arcsin_mix,
         opponent_slots=opp_slots,
         pfsp=pfsp,
+        table_weight_mode=args.nh_table_weights,
     )
     if latest_pol is not None:
         vec.set_latest_policy(latest_pol)
@@ -419,6 +433,24 @@ def train_universal(args: argparse.Namespace) -> Path:
                         k: v.detach().cpu().clone() for k, v in agent.state_dict().items()
                     }
                     league_reservoir.append((snap_id, cpu_sd))
+                    # Bound reservoir CPU RAM (~550 MB max) on 150M+ runs while preserving
+                    # both early/mid historical milestones and the recent 24-snapshot frontier.
+                    if len(league_reservoir) > 64:
+                        active_set = set(slot_snap_ids)
+                        older_limit = len(league_reservoir) - 24
+                        thin_candidates = [
+                            idx
+                            for idx in range(1, older_limit, 2)
+                            if league_reservoir[idx][0] not in active_set
+                        ]
+                        if not thin_candidates:
+                            thin_candidates = [
+                                idx
+                                for idx in range(0, older_limit)
+                                if league_reservoir[idx][0] not in active_set
+                            ]
+                        if thin_candidates:
+                            del league_reservoir[league_rng.choice(thin_candidates)]
                     modified_slots: list[int] = []
                     if filled_slots < n_hist:
                         s = filled_slots
@@ -544,11 +576,18 @@ def train_universal(args: argparse.Namespace) -> Path:
                 )
 
             if args.snapshot_interval > 0 and update % args.snapshot_interval == 0:
+                snap_extra: dict[str, Any] = {"args": args_doc, "step": global_step}
                 save_universal_agent(
                     snap_dir / f"checkpoint_step{global_step}.pt",
                     agent,
-                    extra={"args": args_doc, "step": global_step},
+                    extra=snap_extra,
                 )
+                rolling_extra = dict(snap_extra)
+                if belief_head is not None:
+                    rolling_extra["belief_state_dict"] = belief_head.state_dict()
+                tmp_ckpt = run_folder / "agent.pt.tmp"
+                save_universal_agent(tmp_ckpt, agent, extra=rolling_extra)
+                tmp_ckpt.replace(run_folder / "agent.pt")
 
         extra_out: dict[str, Any] = {"args": args_doc, "step": global_step}
         if belief_head is not None:

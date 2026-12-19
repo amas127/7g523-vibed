@@ -325,3 +325,54 @@ def test_collect_rollout_step_boundary_prev_done_cleared() -> None:
             prev_ro = ro
     finally:
         env.close()
+
+
+def test_policy_bank_syncs_after_fused_adam_step() -> None:
+    import copy
+    import torch
+    from seven523.networks import NeuralPolicy
+    from seven523.policies import EpisodeMixturePolicy
+    from seven523.universal import rules_for_table
+    from seven523.universal_net import UniversalAgent, UniversalEventCache, set_universal_compile
+
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    set_universal_compile(False)
+    torch.manual_seed(11)
+    agent = UniversalAgent(hidden=64, blocks=2, use_direct=True, allow_low_rank_direct=True).to(dev)
+    opp_pol = NeuralPolicy(copy.deepcopy(agent).eval(), rules_for_table(2, 7), device=dev, sample=True)
+    slots = [
+        [EpisodeMixturePolicy([(1.0, opp_pol, "opp")], rng=random.Random(i * 13 + k)) for k in range(9)]
+        for i in range(8)
+    ]
+    for row in slots:
+        for p in row:
+            p.start_episode()
+    env = FastUniversalCVecEnv(8, tables=[(2, 7), (3, 7)], opponent_slots=slots, seed=11)
+    cache = UniversalEventCache(8, event_dim=agent.event_dim, device=dev)
+    opt = torch.optim.Adam(agent.parameters(), lr=5e-2, fused=(dev.type == "cuda"))
+    try:
+        env.reset()
+        nd = torch.zeros(8, dtype=torch.float32, device=dev)
+        ro0 = env.collect_rollout(agent, 8, dev, cache=cache, next_done=nd, amp=False)
+        nd = ro0["next_done"]
+        # Large fused Adam step (note: fused Adam leaves param._version == 0!)
+        loss = sum(p.pow(2).sum() for p in agent.parameters())
+        opt.zero_grad(set_to_none=True)
+        loss.backward()
+        opt.step()
+        ro1 = env.collect_rollout(agent, 8, dev, cache=cache, next_done=nd, amp=False)
+        with torch.no_grad():
+            n_tot = 64
+            _, new_lp, _, new_v, _, _ = agent.get_action_and_value_universal(
+                ro1["ego"].reshape(n_tot, -1),
+                ro1["opp_feats"].reshape(n_tot, env.max_opps, -1),
+                ro1["opp_mask"].reshape(n_tot, env.max_opps),
+                ro1["event_records"].reshape(n_tot, -1, 2),
+                ro1["event_lengths"].reshape(n_tot),
+                ro1["action_masks"].reshape(n_tot, -1),
+                ro1["actions"].reshape(n_tot, 2).T,
+            )
+            assert float((new_lp - ro1["logprobs"].reshape(n_tot)).abs().max()) < 1e-3
+            assert float((new_v.view(-1) - ro1["values"].reshape(n_tot)).abs().max()) < 1e-3
+    finally:
+        env.close()

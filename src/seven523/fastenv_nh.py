@@ -262,6 +262,7 @@ class FastUniversalCVecEnv:
         opponent_slots: Sequence[Sequence[Policy]] | None = None,
         pfsp: UniversalPfspTracker | None = None,
         ev_stride: int | None = None,
+        table_weight_mode: str = "sqrt_n",
     ) -> None:
         lib = _load_nh_lib()
         if lib is None:
@@ -290,7 +291,7 @@ class FastUniversalCVecEnv:
         for r in self.table_rules.values():
             reachable.update(local_to_univ(r))
         self.active_tpl_idx_np = np.array(sorted(reachable), dtype=np.int64)
-        self._table_weights = stratified_nh_weights(self.tables)
+        self._table_weights = stratified_nh_weights(self.tables, mode=table_weight_mode)
         self._rng = np.random.default_rng(seed)
         self.pfsp = pfsp
         self._latest_policy: NeuralPolicy | None = None

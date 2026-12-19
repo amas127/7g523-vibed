@@ -192,17 +192,31 @@ def _parse_int_span(part: str) -> range:
     return range(lo, hi + 1)
 
 
-def stratified_nh_weights(tables: Sequence[tuple[int, int]]) -> np.ndarray:
-    """Turn-balanced sampling weights: ``P(N) ~ sqrt(N)``, uniform over ``H | N``."""
+def stratified_nh_weights(
+    tables: Sequence[tuple[int, int]], mode: str = "sqrt_n"
+) -> np.ndarray:
+    """Table sampling weights over ``tables``: ``'sqrt_n'``, ``'linear_n'``, or ``'uniform'``."""
     if not tables:
         raise ValueError("tables must be non-empty")
+    if mode == "uniform":
+        weights = np.ones(len(tables), dtype=np.float64)
+        weights /= weights.sum()
+        return weights
     counts_by_n: dict[int, int] = defaultdict(int)
     for n, _h in tables:
         counts_by_n[int(n)] += 1
-    weights = np.array(
-        [math.sqrt(float(n)) / float(counts_by_n[int(n)]) for n, _h in tables],
-        dtype=np.float64,
-    )
+    if mode == "sqrt_n":
+        weights = np.array(
+            [math.sqrt(float(n)) / float(counts_by_n[int(n)]) for n, _h in tables],
+            dtype=np.float64,
+        )
+    elif mode == "linear_n":
+        weights = np.array(
+            [float(n) / float(counts_by_n[int(n)]) for n, _h in tables],
+            dtype=np.float64,
+        )
+    else:
+        raise ValueError(f"unsupported table weight mode {mode!r}")
     weights /= weights.sum()
     return weights
 

@@ -109,6 +109,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(self.table.config_document())
             elif route == "/api/checkpoints":
                 self.send_json({"checkpoints": self.table.local_checkpoints()})
+            elif route == "/api/profile":
+                self.send_json(self.table.profile_document())
             elif route == "/api/state":
                 self.send_json(self.table.snapshot())
             else:
@@ -130,6 +132,14 @@ class Handler(BaseHTTPRequestHandler):
                 table.apply_action(body)
             elif route == "/api/continue":
                 table.continue_round()
+            elif route == "/api/ranking/extend":
+                table.extend_ranking(body)
+            elif route == "/api/profile/save":
+                self.send_json(table.save_profile_action(body))
+                return
+            elif route == "/api/profile/reset":
+                self.send_json(table.reset_profile())
+                return
             elif route == "/api/quit":
                 table.quit_session()
             else:

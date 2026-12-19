@@ -58,6 +58,11 @@ def build_parser() -> argparse.ArgumentParser:
         default="traces/web",
         help="自由对战 trace 的父目录（默认 traces/web）",
     )
+    parser.add_argument(
+        "--profile",
+        default="traces/profile.json",
+        help="玩家排位档案与成就存档路径（默认 traces/profile.json）",
+    )
     parser.add_argument("--host", default="127.0.0.1", help="监听地址（默认本机）")
     parser.add_argument("--port", type=int, default=8765, help="端口（默认 8765）")
     parser.add_argument("--device", default="cpu", help="ckpt 对手的设备（默认 cpu）")
@@ -161,6 +166,7 @@ def main(
         sessions_dir=Path(args.sessions_dir),
         twins_dir=Path(args.twins_dir),
         free_traces_dir=Path(args.trace_dir),
+        profile_path=Path(args.profile),
         seed=args.seed,
         policy_factory=policy_factory,
         search=search,

@@ -26,10 +26,13 @@ datas: list[tuple[str, str]] = [
 binaries: list[tuple[str, str]] = []
 hiddenimports: list[str] = [
     "seven523.npnet",
+    "seven523.universal",
     "seven523.mcts",
     "seven523.desktop",
     "seven523.web",
+    "seven523.web.profile",
     "seven523.placement",
+    "seven523.placement.fast_rank",
     "openskill.models.weng_lin.plackett_luce",
 ]
 
@@ -83,6 +86,10 @@ excludes = [
     "pandas",
     "cv2",
     "seven523.networks",
+    "seven523.universal_net",
+    "seven523.universal_ppo",
+    "seven523.train_universal",
+    "seven523.fastenv_nh",
     "seven523.ppo",
     "seven523.train",
     "seven523.fastenv",

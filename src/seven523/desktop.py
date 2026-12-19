@@ -34,10 +34,10 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from .policies import Policy, buildable_by_grammar, policy_from_spec
-from .rules import Rules
+from .rules import DEFAULT_RULES, Rules
 from .study import load_manifest
 from .web.server import make_handler
-from .web.table import TableSession, WebConfig
+from .web.table import TableSession, WebConfig, torch_available
 
 __all__ = [
     "APP_NAME",
@@ -209,10 +209,18 @@ def build_csearch_plugin(
             return ismcts_policy_from_ckpt(ckpt, rules=rules, config=cfg, seed=seed)
         if spec.startswith("ckpt:"):
             ckpt = spec[len("ckpt:") :].strip()
-            from .universal_net import is_universal_checkpoint
-
-            if is_universal_checkpoint(ckpt):
+            if rules != DEFAULT_RULES:
                 return policy_from_spec(spec, rules, seed=seed)
+            if ckpt.lower().endswith(".npz"):
+                from .npnet import is_universal_npz
+
+                if is_universal_npz(ckpt):
+                    return policy_from_spec(spec, rules, seed=seed)
+            elif torch_available():
+                from .universal_net import is_universal_checkpoint
+
+                if is_universal_checkpoint(ckpt):
+                    return policy_from_spec(spec, rules, seed=seed)
             cfg = _cfg_from({}, search)
             return ismcts_policy_from_ckpt(ckpt, rules=rules, config=cfg, seed=seed)
         return policy_from_spec(spec, rules, seed=seed)
@@ -494,6 +502,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 sessions_dir=traces_root / "sessions",
                 twins_dir=traces_root / "twins",
                 free_traces_dir=traces_root / "web",
+                profile_path=data_dir / "profile.json",
                 policy_factory=policy_factory,
                 search=search_meta,
                 can_build_spec=can_build_spec,

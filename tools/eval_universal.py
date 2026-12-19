@@ -496,8 +496,11 @@ def _summarize_metrics_csv(metrics_path: Path) -> dict[str, Any]:
 
 
 def format_report_e6(doc: dict[str, Any]) -> str:
+    run_name = Path(doc["meta"]["run_dir"]).name.split("__")[0] or "univ_core"
+    steps_m = doc["meta"].get("total_steps", 0) / 1_000_000.0
+    short_tag = f"univ_{steps_m:.0f}m" if steps_m >= 1.0 else run_name
     lines = [
-        "# Experiment E6: Universal `(N, H)`-Invariant Agent Evaluation (`univ_core_40m`)",
+        f"# Experiment E6: Universal `(N, H)`-Invariant Agent Evaluation (`{run_name}`)",
         "",
         f"- Checkpoint: `{doc['meta']['run_dir']}/agent.pt` (`{doc['meta']['total_steps']:,}` steps, `core` 15-table grid `N in 2..4, H in 5..9`)",
         f"- Total evaluated games: `{doc['audit']['total_games']:,}` | Legal moves verified: `{doc['audit']['total_moves']:,}` | Illegal moves: **`{doc['audit']['illegal_moves']}`**",
@@ -511,7 +514,7 @@ def format_report_e6(doc: dict[str, Any]) -> str:
             "## 1. Suite 1: `2x7` Active `revision 3` Ladder & Specialist Head-to-Head",
             "",
             f"- Joint `2x7` probit-MLE rating (anchored to published ladder): **`mu = {s1['mle_mu']:.1f} ± {s1['mle_sigma']:.1f}`** (converged={s1['mle_converged']})",
-            "*(Note: `univ_core_40m` allocated ~1/15 of its 40M steps, ~2.1M steps, to `2x7`.)*",
+            f"*(Note: `{run_name}` trained jointly across all 15 `core` tables over `{steps_m:.1f}M` total learner steps under `sqrt_n` table weighting.)*",
             "",
             "| Opponent (`2x7`) | Anchor `\\mu` | Deals | $\\Delta$ Elo (95% CI) | Win Rate | Mean Score Diff |",
             "|---|---:|---:|---:|---:|---:|",
@@ -530,7 +533,7 @@ def format_report_e6(doc: dict[str, Any]) -> str:
         lines.extend([
             "## 2. Suite 2: `3x7` Seat-Rotated CRN vs. E4 3-Player Specialists (3 Seeds)",
             "",
-            f"- 3-way round-robin (`{s2['round_robin']['games_total']:,}` games): `univ_core_40m` mean score **`{s2['round_robin']['mean_score']['univ_core_40m']:.2f}`** (`{100*s2['round_robin']['first_place_rate']['univ_core_40m']:.1f}%` 1st) vs `ours_3p` `{s2['round_robin']['mean_score']['ours_3p']:.2f}` (`{100*s2['round_robin']['first_place_rate']['ours_3p']:.1f}%` 1st) vs `no_actcond_3p` `{s2['round_robin']['mean_score']['no_actcond_3p']:.2f}` (`{100*s2['round_robin']['first_place_rate']['no_actcond_3p']:.1f}%` 1st)",
+            f"- 3-way round-robin (`{s2['round_robin']['games_total']:,}` games): `{run_name}` mean score **`{s2['round_robin']['mean_score']['univ_core_40m']:.2f}`** (`{100*s2['round_robin']['first_place_rate']['univ_core_40m']:.1f}%` 1st) vs `ours_3p` `{s2['round_robin']['mean_score']['ours_3p']:.2f}` (`{100*s2['round_robin']['first_place_rate']['ours_3p']:.1f}%` 1st) vs `no_actcond_3p` `{s2['round_robin']['mean_score']['no_actcond_3p']:.2f}` (`{100*s2['round_robin']['first_place_rate']['no_actcond_3p']:.1f}%` 1st)",
             f"- Joint 3p probit `\\Delta\\mu` vs `ours_3p`: **`{s2['round_robin']['mle_mu_vs_ours3p_mean']['univ_core_40m']:+.1f}`**",
             f"- Pairwise in 3-way vs `ours_3p`: **`{s2['round_robin']['pairwise_pooled']['univ_core_40m_vs_ours_3p']['elo_diff']['mean']:+.1f} [{s2['round_robin']['pairwise_pooled']['univ_core_40m_vs_ours_3p']['elo_diff']['ci_lo']:+.1f}, {s2['round_robin']['pairwise_pooled']['univ_core_40m_vs_ours_3p']['elo_diff']['ci_hi']:+.1f}]` Elo**",
             f"- Symmetric `1v2 + 2v1` vs `ours_3p` (`{s2['symmetric_1v2']['games_total']:,}` games): **`{s2['symmetric_1v2']['pooled']['elo_diff']['mean']:+.1f} [{s2['symmetric_1v2']['pooled']['elo_diff']['ci_lo']:+.1f}, {s2['symmetric_1v2']['pooled']['elo_diff']['ci_hi']:+.1f}]` Elo** (`{100*s2['symmetric_1v2']['pooled']['winrate']['mean']:.1f}%` WR, `{s2['symmetric_1v2']['pooled']['mean_score_diff']['mean']:+.2f}` pts)",
@@ -542,7 +545,7 @@ def format_report_e6(doc: dict[str, Any]) -> str:
         lines.extend([
             "## 3. Suite 3: All 15 In-Distribution `core` Tables & Snapshot Scaling",
             "",
-            "| Table `(N, H)` | Mean Score vs Random | 1st-Place % (Lift) | `univ_40m` vs `univ_3.3m` $\\Delta$ Elo (95% CI) |",
+            f"| Table `(N, H)` | Mean Score vs Random | 1st-Place % (Lift) | `{short_tag}` vs `univ_3.3m` $\\Delta$ Elo (95% CI) |",
             "|---|---:|---:|---:|",
         ])
         sp_map = {(r["n"], r["h"]): r for r in s3["selfplay_vs_3_3m"]}
@@ -558,7 +561,7 @@ def format_report_e6(doc: dict[str, Any]) -> str:
                 f"{100*r['first_place_rate']:.1f}% (`{r['win_rate_lift']:.2f}x`) | {sp_s} |"
             )
         if s3.get("scaling_mid"):
-            lines.extend(["", "### Snapshot Progression (`univ_40m` vs Intermediate Checkpoints)", ""])
+            lines.extend(["", f"### Snapshot Progression (`{short_tag}` vs Intermediate Checkpoints)", ""])
             for row in s3["scaling_mid"]:
                 ci = row["elo_diff_ci"]
                 lines.append(
@@ -571,7 +574,7 @@ def format_report_e6(doc: dict[str, Any]) -> str:
         lines.extend([
             "## 4. Suite 4: Zero-Shot Out-of-Distribution `(N, H)` Generalization (`N > 4` / `H > 9`)",
             "",
-            "| OOD Table `(N, H)` | Mean Score vs Random | 1st-Place % (Lift) | `univ_40m` vs `univ_3.3m` $\\Delta$ Elo (95% CI) |",
+            f"| OOD Table `(N, H)` | Mean Score vs Random | 1st-Place % (Lift) | `{short_tag}` vs `univ_3.3m` $\\Delta$ Elo (95% CI) |",
             "|---|---:|---:|---:|",
         ])
         sp_ood = {(r["n"], r["h"]): r for r in s4["selfplay_vs_3_3m"]}
@@ -844,13 +847,21 @@ def main(argv: list[str] | None = None) -> int:
         # --- Suite 3: All 15 core tables + snapshot scaling ---
         print("[Suite 3] 15 core tables vs RandomBot & snapshot scaling...", flush=True)
         snap_dir = args.run_dir / "snapshots"
-        for s_id, s_file in [
-            ("univ_3.3m", "checkpoint_step3276800.pt"),
-            ("univ_13.1m", "checkpoint_step13107200.pt"),
-            ("univ_26.2m", "checkpoint_step26214400.pt"),
+        mid_refs: list[str] = []
+        for s_id, s_file, required in [
+            ("univ_3.3m", "checkpoint_step3276800.pt", True),
+            ("univ_13.1m", "checkpoint_step13107200.pt", True),
+            ("univ_26.2m", "checkpoint_step26214400.pt", True),
+            ("univ_39.3m", "checkpoint_step39321600.pt", False),
+            ("univ_78.6m", "checkpoint_step78643200.pt", False),
+            ("univ_118.0m", "checkpoint_step117964800.pt", False),
         ]:
-            s_ag, _ = load_any_agent(snap_dir / s_file, device=args.device)
-            policies[s_id] = NeuralPolicy(s_ag, DEFAULT_RULES, device=args.device, sample=False)
+            s_path = snap_dir / s_file
+            if required or s_path.is_file():
+                s_ag, _ = load_any_agent(s_path, device=args.device)
+                policies[s_id] = NeuralPolicy(s_ag, DEFAULT_RULES, device=args.device, sample=False)
+                if s_id != "univ_3.3m":
+                    mid_refs.append(s_id)
 
         core_vs_rand: list[dict[str, Any]] = []
         for idx, (n, h) in enumerate(CORE_TABLES):
@@ -887,7 +898,7 @@ def main(argv: list[str] | None = None) -> int:
 
         scaling_mid: list[dict[str, Any]] = []
         for idx, (n, h) in enumerate([(2, 7), (3, 7), (4, 7)]):
-            for r_idx, ref_id in enumerate(("univ_13.1m", "univ_26.2m")):
+            for r_idx, ref_id in enumerate(mid_refs):
                 res, _, mv = eval_symmetric_2pol_table(
                     rules_for_table(n, h),
                     "univ_core_40m",

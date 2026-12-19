@@ -41,6 +41,19 @@ from .estimator import (
     fit_session,
     nearest_level,
 )
+from .fast_rank import (
+    FAST_RANK_PRESETS,
+    FAST_RANK_REPORT_SCHEMA,
+    FAST_RANK_SCHEMA,
+    RANK_TIERS,
+    FastRankConfig,
+    FastRankRecord,
+    FastRankSession,
+    fit_fast_rank,
+    select_fast_opponent,
+    soft_outcome,
+    tier_for_mu,
+)
 from .opponents import (
     MissingCheckpointWarning,
     Opponent,
@@ -63,10 +76,17 @@ from .session import (
 
 __all__ = [
     "COLD_START_PRIOR",
+    "FAST_RANK_PRESETS",
+    "FAST_RANK_REPORT_SCHEMA",
+    "FAST_RANK_SCHEMA",
+    "RANK_TIERS",
     "REPORT_SCHEMA",
     "RUNG_PRIOR_SD",
     "SESSION_SCHEMA",
     "TRACE_PRIOR_SCHEMA",
+    "FastRankConfig",
+    "FastRankRecord",
+    "FastRankSession",
     "GameRecord",
     "MissingCheckpointWarning",
     "Opponent",
@@ -76,6 +96,7 @@ __all__ = [
     "TracePrior",
     "build_parser",
     "channel_weights",
+    "fit_fast_rank",
     "fit_session",
     "load_opponents",
     "main",
@@ -83,7 +104,10 @@ __all__ = [
     "new_session_id",
     "plan_deals",
     "plan_seats",
+    "select_fast_opponent",
     "select_opponent",
     "session_player_labels",
+    "soft_outcome",
     "stop_reason",
+    "tier_for_mu",
 ]

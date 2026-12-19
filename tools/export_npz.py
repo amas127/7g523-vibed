@@ -40,6 +40,52 @@ def verify_parity(
     import torch
 
     from seven523.env import encode_observation
+    from seven523.networks import load_any_agent
+    from seven523.universal import rules_for_table
+    from seven523.universal_net import is_universal_checkpoint
+
+    if is_universal_checkpoint(pt_path):
+        pt_agent, _ = load_any_agent(pt_path, device="cpu")
+        pt_agent.eval()
+        np_agent, _ = load_np_agent(npz_path)
+
+        rng = random.Random(523)
+        max_logit_diff = 0.0
+        max_value_diff = 0.0
+        mismatches = 0
+        seen = 0
+        tables = [(2, 7), (3, 7), (4, 7), (5, 7), (2, 12)]
+        per_table = max(2, (num_states + len(tables) - 1) // len(tables))
+
+        for n, h in tables:
+            rules = rules_for_table(n, h)
+            pt_policy = NeuralPolicy(pt_agent, rules, device="cpu")
+            np_policy = NumpyNeuralPolicy(np_agent, rules)
+            game = Game(rules)
+            table_seen = 0
+            while table_seen < per_table:
+                state = game.new(random.Random(rng.randrange(1 << 32)))
+                steps = 0
+                while not state.done and table_seen < per_table and steps < 25:
+                    view = game.view(state, state.current)
+                    pt_val, _ = pt_policy.value_and_outcome(view)
+                    np_val, _ = np_policy.value_and_outcome(view)
+                    max_value_diff = max(max_value_diff, abs(pt_val - np_val))
+                    pt_act = pt_policy.act(view)
+                    np_act = np_policy.act(view)
+                    if pt_act != np_act:
+                        mismatches += 1
+                    seen += 1
+                    table_seen += 1
+                    state, _ = game.step(state, pt_act[0], suit=pt_act[1])
+                    steps += 1
+
+        tol = 5e-2 if fp16 else 1e-4
+        if max_value_diff > tol:
+            raise RuntimeError(
+                f"universal parity check failed: max_value_diff={max_value_diff:.3e} (tol={tol:.1e})"
+            )
+        return max_logit_diff, max_value_diff, mismatches
 
     pt_agent, _ = load_agent(pt_path, device="cpu")
     pt_agent.eval()

@@ -398,3 +398,102 @@ def test_desktop_path_resolvers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
     monkeypatch.setenv("SEVEN523_DATA_DIR", str(explicit_data))
     assert resolve_bundle_dir() == explicit_bundle.resolve()
     assert resolve_data_dir() == explicit_data.resolve()
+
+
+@pytest.mark.parametrize("fp16", [False, True])
+def test_universal_npz_export_and_parity_across_nh(tmp_path: Path, fp16: bool) -> None:
+    torch = pytest.importorskip("torch")
+    from seven523.networks import NeuralPolicy
+    from seven523.npnet import NumpyUniversalAgent, is_universal_npz
+    from seven523.universal import rules_for_table
+    from seven523.universal_net import UniversalAgent, save_universal_agent
+
+    torch.manual_seed(17)
+    u_agent = UniversalAgent(
+        hidden=64,
+        blocks=2,
+        event_dim=32,
+        opp_dim=64,
+        act_dim=32,
+        use_direct=True,
+        allow_low_rank_direct=True,
+    ).eval()
+    pt_path = tmp_path / "univ.pt"
+    npz_path = tmp_path / f"univ_{'fp16' if fp16 else 'fp32'}.npz"
+    save_universal_agent(pt_path, u_agent)
+    export_checkpoint(pt_path, npz_path, fp16=fp16)
+
+    assert is_universal_npz(npz_path)
+    np_agent, _ = load_np_agent(npz_path)
+    assert isinstance(np_agent, NumpyUniversalAgent)
+
+    tol = 5e-2 if fp16 else 1e-4
+    for n, h in ((2, 7), (3, 7), (4, 7), (5, 7), (2, 12)):
+        rules = rules_for_table(n, h)
+        pt_pol = NeuralPolicy(u_agent, rules, device="cpu")
+        np_pol = NumpyNeuralPolicy(np_agent, rules)
+        game = Game(rules)
+        state = game.new(random.Random(100 + n * 10 + h))
+        for _ in range(8):
+            if state.done:
+                break
+            view = game.view(state, state.current)
+            pt_act = pt_pol.act(view)
+            np_act = np_pol.act(view)
+            assert np_act == pt_act
+            pt_val, pt_out = pt_pol.value_and_outcome(view)
+            np_val, np_out = np_pol.value_and_outcome(view)
+            assert pt_out is None and np_out is None
+            assert abs(pt_val - np_val) < tol
+            state, _ = game.step(state, pt_act[0], suit=pt_act[1])
+
+
+def test_bundle_lv8_universal_multitable_torch_free(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from seven523.desktop import build_csearch_plugin
+    import seven523.web.table as table_mod
+
+    bundle_dir = ROOT / "packaging" / "bundle"
+    manifest = bundle_dir / "manifest.json"
+    prior = bundle_dir / "prior.json"
+    monkeypatch.setattr(table_mod, "torch_available", lambda: False)
+    monkeypatch.chdir(bundle_dir)
+
+    factory, search_meta, can_build, plugin_block = build_csearch_plugin(manifest)
+    cfg = WebConfig(
+        manifest=manifest,
+        prior=prior,
+        sessions_dir=tmp_path / "sessions",
+        twins_dir=tmp_path / "twins",
+        free_traces_dir=tmp_path / "web",
+        profile_path=tmp_path / "profile.json",
+        seed=0,
+        policy_factory=factory,
+        search=search_meta,
+        can_build_spec=can_build,
+        plugin=plugin_block,
+    )
+    table = TableSession.from_config(cfg)
+    opps = {o["id"]: o for o in table.config_document()["opponents"]}
+    assert "lv8" in opps
+    assert opps["lv8"]["label"] == "Lv.8 万象宗师"
+    assert opps["lv8"]["universal"] is True
+
+    # Play full 3x7 and 5x7 games torch-free against bundled lv8!
+    for n, h in ((3, 7), (5, 7)):
+        table.start(
+            {
+                "mode": "free",
+                "opponent_id": "lv8",
+                "num_players": n,
+                "hand_size": h,
+                "seat": 0,
+                "seed": 42 + n,
+            }
+        )
+        assert table.phase in ("human", "game_over")
+        if table.phase == "human":
+            aid = table.snapshot()["legal"][0]["action_id"]
+            table.apply_action({"action_id": aid, "suit": None})
+        table.quit_session()

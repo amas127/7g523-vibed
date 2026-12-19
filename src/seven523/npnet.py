@@ -27,18 +27,33 @@ from typing import Any
 import numpy as np
 
 from .actions import CATALOG, joint_mask_bits, top_rank
-from .cards import CARD_ORDER, NATURAL_INDEX, POINT_VALUE, Rank
-from .combos import ComboKind
+from .cards import CARD_ORDER, NATURAL_INDEX, NUM_CARDS, POINT_VALUE, Rank
+from .combos import FAMILY, ComboKind
 from .env import OBS_VERSION, encode_observation_into
 from .game import View
 from .history import EVENT_DIM, encode_events, encode_history
 from .rules import DEFAULT_RULES, Rules
+from .universal import (
+    H_MAX,
+    K_MAX,
+    NUM_UNIV_TEMPLATES,
+    SUIT_N,
+    UNIVERSAL_CATALOG,
+    UNIVERSAL_SCHEMA,
+    UNIV_NVEC,
+    encode_universal_views,
+    local_to_univ,
+    univ_to_local,
+    validate_universal_view,
+)
 
 __all__ = [
     "NPZ_FORMAT_VERSION",
     "NumpyAgent",
     "NumpyNeuralPolicy",
+    "NumpyUniversalAgent",
     "export_checkpoint",
+    "is_universal_npz",
     "load_np_agent",
 ]
 
@@ -164,6 +179,7 @@ def _gru_forward(
     x: np.ndarray,
     weights: Mapping[str, np.ndarray],
     prefix: str,
+    h0: np.ndarray | None = None,
 ) -> np.ndarray:
     """Single-layer unidirectional GRU matching ``nn.GRU(..., batch_first=True)``."""
     w_ih = weights[f"{prefix}.weight_ih_l0"]
@@ -172,7 +188,10 @@ def _gru_forward(
     b_hh = weights[f"{prefix}.bias_hh_l0"]
     batch, seq_len, _ = x.shape
     hidden = w_hh.shape[1]
-    h = np.zeros((batch, hidden), dtype=np.float32)
+    if h0 is None:
+        h = np.zeros((batch, hidden), dtype=np.float32)
+    else:
+        h = np.ascontiguousarray(h0, dtype=np.float32).copy()
     out = np.empty((batch, seq_len, hidden), dtype=np.float32)
     for t in range(seq_len):
         gi = x[:, t, :] @ w_ih.T + b_ih
@@ -779,15 +798,456 @@ class NumpyAgent:
         return val, outcome
 
 
+# -- universal (N, H)-invariant runtime (torch-free) -------------------------
+
+_UNIV_ACTCOND_TABLES: dict[str, np.ndarray] | None = None
+_UNIV_BIT_SHIFTS = np.arange(NUM_CARDS, dtype=np.uint64)
+
+
+def _univ_actcond_tables() -> dict[str, np.ndarray]:
+    """Static card/template tables matching ``universal_net._build_universal_action_tables``."""
+    global _UNIV_ACTCOND_TABLES
+    if _UNIV_ACTCOND_TABLES is not None:
+        return _UNIV_ACTCOND_TABLES
+
+    card_to_rank = np.zeros((NUM_CARDS, 15), dtype=np.float32)
+    card_to_nat = np.zeros((NUM_CARDS, 13), dtype=np.float32)
+    for cid, card in enumerate(CARD_ORDER):
+        card_to_rank[cid, int(card.rank)] = 1.0
+        if card.rank in NATURAL_INDEX:
+            card_to_nat[cid, NATURAL_INDEX[card.rank]] = 1.0
+
+    rank_pts = np.zeros(15, dtype=np.float32)
+    for rank, pts in POINT_VALUE.items():
+        rank_pts[int(rank)] = float(pts) / 100.0
+
+    m = NUM_UNIV_TEMPLATES
+    act_need = np.zeros((m, 15), dtype=np.float32)
+    act_size = np.zeros(m, dtype=np.float32)
+    act_static = np.zeros((m, 25), dtype=np.float32)
+    act_family = np.full(m, -1, dtype=np.int64)
+    act_is_pass = np.zeros(m, dtype=np.bool_)
+    act_is_non_bomb = np.zeros(m, dtype=np.bool_)
+    act_is_non_big_bomb = np.zeros(m, dtype=np.bool_)
+    act_is_single_joker = np.zeros(m, dtype=np.bool_)
+
+    kind_map = {
+        ComboKind.SINGLE: 0,
+        ComboKind.PAIR: 1,
+        ComboKind.STRAIGHT: 2,
+        ComboKind.CONSECUTIVE_PAIRS: 3,
+        ComboKind.SMALL_BOMB: 4,
+        ComboKind.BIG_BOMB: 5,
+        None: 6,
+    }
+    for i, action in enumerate(UNIVERSAL_CATALOG):
+        k = action.kind
+        act_static[i, kind_map[k]] = 1.0
+        if k is None:
+            act_is_pass[i] = True
+            act_is_non_bomb[i] = True
+            act_is_non_big_bomb[i] = True
+            continue
+        tot = 0
+        pts_spent = 0.0
+        for rank, count in action.need:
+            act_need[i, int(rank)] = float(count)
+            tot += count
+            pts_spent += POINT_VALUE.get(rank, 0) * count
+            if rank in NATURAL_INDEX:
+                act_static[i, 12 + NATURAL_INDEX[rank]] = 1.0
+        act_size[i] = float(tot)
+        is_bomb = k in (ComboKind.SMALL_BOMB, ComboKind.BIG_BOMB)
+        is_joker_bomb = k is ComboKind.SMALL_BOMB and len(action.ranks) == 2
+        tr_int = max(int(r) for r in action.ranks)
+        if not is_bomb:
+            act_family[i] = int(FAMILY[k])
+            act_is_non_bomb[i] = True
+            if k is ComboKind.SINGLE and tr_int in (int(Rank.SMALL_JOKER), int(Rank.BIG_JOKER)):
+                act_is_single_joker[i] = True
+        if k is not ComboKind.BIG_BOMB:
+            act_is_non_big_bomb[i] = True
+
+        act_static[i, 7] = float(tot) / float(H_MAX)
+        act_static[i, 8] = float(tr_int) / 14.0
+        act_static[i, 9] = pts_spent / 50.0
+        act_static[i, 10] = 1.0 if is_bomb else 0.0
+        act_static[i, 11] = 1.0 if is_joker_bomb else 0.0
+
+    _UNIV_ACTCOND_TABLES = {
+        "card_to_rank": card_to_rank,
+        "card_to_nat": card_to_nat,
+        "rank_pts": rank_pts,
+        "act_need": act_need,
+        "act_size": act_size,
+        "act_static": act_static,
+        "act_family": act_family,
+        "act_is_pass": act_is_pass,
+        "act_is_non_bomb": act_is_non_bomb,
+        "act_is_non_big_bomb": act_is_non_big_bomb,
+        "act_is_single_joker": act_is_single_joker,
+    }
+    return _UNIV_ACTCOND_TABLES
+
+
+def _expand_events_np(
+    event_records: np.ndarray, event_lengths: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Expand int64[B, T, 2] into NaN-safe float32[B, T, 72] zeroed on pads."""
+    t_mb = event_records.shape[1]
+    t_idx = np.arange(t_mb, dtype=np.int64)[None, :]
+    valid_mask = t_idx < event_lengths[:, None]
+
+    word0 = event_records[:, :, 0].astype(np.uint64, copy=False)
+    word1 = event_records[:, :, 1].astype(np.int64, copy=False)
+
+    cards = ((word0[:, :, None] >> _UNIV_BIT_SHIFTS[None, None, :]) & np.uint64(1)).astype(
+        np.float32
+    )
+    rel_seat = word1 & 0xF
+    n_raw = (word1 >> 4) & 0xF
+    n_safe = np.maximum(n_raw, 2).astype(np.float32)
+    kind_id = np.clip((word1 >> 8) & 0x7, 0, 6)
+    size_f = ((word1 >> 11) & 0x3F).astype(np.float32) / np.float32(H_MAX)
+    is_pass = ((word1 >> 17) & 1).astype(np.float32)
+    opens_trick = ((word1 >> 18) & 1).astype(np.float32)
+    went_out = ((word1 >> 19) & 1).astype(np.float32)
+
+    kind_oh = np.eye(7, dtype=np.float32)[kind_id][:, :, :6]
+
+    r_f = rel_seat.astype(np.float32)
+    ang = np.float32(2.0 * math.pi) * r_f / n_safe
+    geom = np.stack(
+        [
+            (rel_seat == 0).astype(np.float32),
+            (rel_seat == 1).astype(np.float32),
+            (rel_seat == (n_raw - 1)).astype(np.float32),
+            r_f / n_safe,
+            (n_safe - r_f) / n_safe,
+            np.sin(ang).astype(np.float32),
+            np.cos(ang).astype(np.float32),
+            np.float32(1.0) / n_safe,
+        ],
+        axis=-1,
+    )
+
+    ev = np.concatenate(
+        [
+            cards,
+            kind_oh,
+            size_f[:, :, None],
+            is_pass[:, :, None],
+            opens_trick[:, :, None],
+            went_out[:, :, None],
+            geom,
+        ],
+        axis=-1,
+    ).astype(np.float32, copy=False)
+    ev *= valid_mask[:, :, None].astype(np.float32)
+    return ev, valid_mask, rel_seat
+
+
+def _compute_universal_dyn_feat_np(
+    ego: np.ndarray,
+    tables: Mapping[str, np.ndarray],
+    active_idx: np.ndarray | None = None,
+) -> np.ndarray:
+    """Compute 32-dim per-template dynamic afterstate features matching PyTorch."""
+    bsz = ego.shape[0]
+    if active_idx is not None:
+        act_need = tables["act_need"][active_idx]
+        act_size = tables["act_size"][active_idx]
+        act_is_pass = tables["act_is_pass"][active_idx]
+        act_family = tables["act_family"][active_idx]
+        act_is_non_bomb = tables["act_is_non_bomb"][active_idx]
+        act_is_non_big_bomb = tables["act_is_non_big_bomb"][active_idx]
+        act_is_single_joker = tables["act_is_single_joker"][active_idx]
+    else:
+        act_need = tables["act_need"]
+        act_size = tables["act_size"]
+        act_is_pass = tables["act_is_pass"]
+        act_family = tables["act_family"]
+        act_is_non_bomb = tables["act_is_non_bomb"]
+        act_is_non_big_bomb = tables["act_is_non_big_bomb"]
+        act_is_single_joker = tables["act_is_single_joker"]
+
+    m_act = act_need.shape[0]
+    hand54 = ego[:, :54]
+    hand_counts = hand54 @ tables["card_to_rank"]
+    hand_size = hand54.sum(axis=1, keepdims=True)
+    h_table = np.maximum(ego[:, 141:142] * np.float32(H_MAX), np.float32(1.0))
+    draw_empty = (ego[:, 80:81] <= np.float32(1e-6)).astype(np.float32)
+
+    res_counts = np.maximum(hand_counts[:, None, :] - act_need[None, :, :], np.float32(0.0))
+    act_sz = act_size[None, :, None]
+    cards_left = np.maximum(hand_size[:, None, :] - act_sz, np.float32(0.0))
+
+    non_pass_mask = (~act_is_pass).astype(np.float32)[None, :, None]
+    empties_hand = (
+        (hand_size[:, None, :] > np.float32(0.5)).astype(np.float32)
+        * (cards_left <= np.float32(0.5)).astype(np.float32)
+        * non_pass_mask
+    )
+    triggers_dig = empties_hand * draw_empty[:, None, :]
+    pts_left = (res_counts @ tables["rank_pts"])[:, :, None]
+
+    pairs_before = (hand_counts >= 1.5).astype(np.float32).sum(axis=-1, keepdims=True)[:, None, :]
+    pairs_after = (res_counts >= 1.5).astype(np.float32).sum(axis=-1, keepdims=True)
+    bombs3_before = (hand_counts >= 2.5).astype(np.float32).sum(axis=-1, keepdims=True)[:, None, :]
+    bombs3_after = (res_counts >= 2.5).astype(np.float32).sum(axis=-1, keepdims=True)
+    bombs4_before = (hand_counts >= 3.5).astype(np.float32).sum(axis=-1, keepdims=True)[:, None, :]
+    bombs4_after = (res_counts >= 3.5).astype(np.float32).sum(axis=-1, keepdims=True)
+
+    joker_before = ((hand_counts[:, 12:13] >= 0.5) & (hand_counts[:, 13:14] >= 0.5)).astype(
+        np.float32
+    )[:, None, :]
+    joker_after = ((res_counts[:, :, 12:13] >= 0.5) & (res_counts[:, :, 13:14] >= 0.5)).astype(
+        np.float32
+    )
+
+    breaks_pair = ((pairs_before - pairs_after) > 0.5).astype(np.float32) * (
+        act_family == 0
+    ).astype(np.float32)[None, :, None]
+    breaks_bomb3 = ((bombs3_before - bombs3_after) > 0.5).astype(np.float32) * (
+        act_is_non_bomb
+    ).astype(np.float32)[None, :, None]
+    breaks_bomb4 = ((bombs4_before - bombs4_after) > 0.5).astype(np.float32) * (
+        act_is_non_big_bomb
+    ).astype(np.float32)[None, :, None]
+    breaks_joker = ((joker_before - joker_after) > 0.5).astype(np.float32) * (
+        act_is_single_joker
+    ).astype(np.float32)[None, :, None]
+    singletons_after = ((res_counts > 0.5) & (res_counts < 1.5)).astype(np.float32).sum(
+        axis=-1, keepdims=True
+    )
+
+    h_b = h_table[:, None, :]
+    half_h = np.maximum(np.float32(0.5) * h_b, np.float32(1.0))
+    act_sz_exp = np.broadcast_to(act_sz, (bsz, m_act, 1))
+    return np.concatenate(
+        [
+            res_counts * np.float32(0.25),
+            act_sz_exp / h_b,
+            cards_left / h_b,
+            cards_left / np.float32(H_MAX),
+            empties_hand,
+            triggers_dig,
+            pts_left,
+            pairs_after / half_h,
+            pairs_after / np.float32(13.0),
+            bombs3_after / np.float32(6.0),
+            bombs4_after / np.float32(6.0),
+            joker_after,
+            breaks_pair,
+            breaks_bomb3,
+            breaks_bomb4,
+            breaks_joker,
+            singletons_after / h_b,
+            singletons_after / np.float32(15.0),
+        ],
+        axis=-1,
+    ).astype(np.float32, copy=False)
+
+
+class NumpyUniversalAgent:
+    """Torch-free forward evaluator for exported ``UniversalAgent`` ``.npz`` bundles."""
+
+    is_universal: bool = True
+
+    def __init__(
+        self, meta: Mapping[str, Any], weights: Mapping[str, np.ndarray]
+    ) -> None:
+        if meta.get("schema") != UNIVERSAL_SCHEMA:
+            raise ValueError(
+                f"unsupported universal npz schema {meta.get('schema')!r}; expected {UNIVERSAL_SCHEMA!r}"
+            )
+        self.meta = dict(meta)
+        self.weights: dict[str, np.ndarray] = {
+            k: np.ascontiguousarray(v, dtype=np.float32)
+            for k, v in weights.items()
+        }
+        self.hidden = int(meta["hidden"])
+        self.activation = str(meta.get("activation", "silu"))
+        self.blocks_n = int(meta.get("blocks", 3))
+        self.event_dim = int(meta.get("event_dim", 64))
+        self.opp_dim = int(meta.get("opp_dim", 128))
+        self.act_dim = int(meta.get("act_dim", 64))
+        self.use_direct = bool(meta.get("use_direct", True))
+        self.nvec = [int(v) for v in meta.get("nvec", list(UNIV_NVEC))]
+        self.vf_outcome = False
+        self.obs_dim = 0
+        self.seq_len = 0
+        self.event_len = 0
+
+        extra = meta.get("extra")
+        train_args = extra.get("args", {}) if isinstance(extra, Mapping) else {}
+        if not isinstance(train_args, Mapping):
+            train_args = {}
+        self.reward_shaping = str(
+            meta.get("reward_shaping")
+            or train_args.get("reward_shaping")
+            or "arcsin_nzs"
+        )
+        raw_wj = meta.get("win_jump", train_args.get("win_jump", 1.0))
+        self.win_jump = float(raw_wj) if isinstance(raw_wj, (int, float)) else 1.0
+        raw_am = meta.get("arcsin_mix", train_args.get("arcsin_mix", 0.5))
+        self.arcsin_mix = float(raw_am) if isinstance(raw_am, (int, float)) else 0.5
+
+    def forward_logits_and_value(
+        self,
+        ego: np.ndarray,
+        opp_feats: np.ndarray,
+        opp_mask: np.ndarray,
+        event_records: np.ndarray,
+        event_lengths: np.ndarray,
+        *,
+        active_tpl_idx: np.ndarray | None = None,
+        compute_actor: bool = True,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Run exact NumPy forward pass matching ``UniversalAgent.forward_with_context``."""
+        w = self.weights
+        tables = _univ_actcond_tables()
+        ego = np.ascontiguousarray(ego, dtype=np.float32)
+        opp_feats = np.ascontiguousarray(opp_feats, dtype=np.float32)
+        opp_mask = np.asarray(opp_mask, dtype=np.bool_)
+        event_records = np.asarray(event_records, dtype=np.int64)
+        event_lengths = np.asarray(event_lengths, dtype=np.int64)
+
+        bsz = ego.shape[0]
+        k_w = opp_feats.shape[1]
+        d_half = self.opp_dim // 2
+
+        z_init = w["z_global_init"]
+        z_no_ev = w["z_no_event"]
+        t_mb = event_records.shape[1]
+        if t_mb > 0 and int(event_lengths.max()) > 0:
+            ev_raw, valid_mask, rel_seat = _expand_events_np(event_records, event_lengths)
+            ev_emb = _linear(ev_raw, w, "event_mlp.0")
+            ev_emb = _silu(ev_emb)
+            ev_emb = _linear(ev_emb, w, "event_mlp.2")
+            ev_emb *= valid_mask[:, :, None].astype(np.float32)
+            h0 = np.broadcast_to(z_init[None, :], (bsz, self.event_dim))
+            h_raw = _gru_forward(ev_emb, w, "gru_global", h0=h0)
+            h_seq = h_raw * valid_mask[:, :, None].astype(np.float32)
+            h_cat = np.concatenate([h0[:, None, :], h_seq], axis=1)
+            rows = np.arange(bsz)
+            z_global = h_cat[rows, np.clip(event_lengths, 0, t_mb), :]
+
+            t_idx = np.arange(1, t_mb + 1, dtype=np.int64)[None, None, :]
+            k_vals = np.arange(1, k_w + 1, dtype=np.int64)[None, :, None]
+            m_bk = valid_mask[:, None, :] & (rel_seat[:, None, :] == k_vals)
+            counts_bk = m_bk.sum(axis=-1, keepdims=True)
+            has_acted = counts_bk > 0
+            m_f = m_bk.astype(np.float32)
+            z_sum = np.matmul(m_f, h_seq)
+            z_mean = z_sum / np.maximum(counts_bk, 1).astype(np.float32)
+            last_pos = np.argmax(m_bk.astype(np.int64) * t_idx, axis=-1)
+            z_last = np.take_along_axis(
+                h_seq, last_pos[:, :, None], axis=1
+            )
+            no_ev = np.broadcast_to(z_no_ev[None, None, :], (bsz, k_w, self.event_dim))
+            z_mean = np.where(has_acted, z_mean, no_ev).astype(np.float32, copy=False)
+            z_last = np.where(has_acted, z_last, no_ev).astype(np.float32, copy=False)
+            has_acted_f = has_acted.astype(np.float32)
+        else:
+            z_global = np.broadcast_to(z_init[None, :], (bsz, self.event_dim)).copy()
+            z_last = np.broadcast_to(z_no_ev[None, None, :], (bsz, k_w, self.event_dim)).copy()
+            z_mean = z_last.copy()
+            has_acted_f = np.zeros((bsz, k_w, 1), dtype=np.float32)
+
+        # 2. Seat-relative opponent ring bidirectional GRUs
+        opp_in = np.concatenate([opp_feats, z_last, z_mean, has_acted_f], axis=-1)
+        opp_mask_f = opp_mask[:, :k_w, None].astype(np.float32)
+        opp_emb = _silu(_linear(opp_in, w, "opp_proj")) * opp_mask_f
+        opp_lens = np.maximum(opp_mask[:, :k_w].sum(axis=1), 1)
+        rows = np.arange(bsz)
+
+        uf = _gru_forward(opp_emb, w, "gru_opp_fwd")
+        hf_last = uf[rows, opp_lens - 1, :]
+
+        k_idx = np.arange(k_w, dtype=np.int64)[None, :]
+        rev_idx = np.maximum(opp_lens[:, None] - 1 - k_idx, 0)
+        opp_emb_rev = np.take_along_axis(
+            opp_emb, rev_idx[:, :, None], axis=1
+        )
+        ur_rev = _gru_forward(opp_emb_rev, w, "gru_opp_rev")
+        ur = np.take_along_axis(ur_rev, rev_idx[:, :, None], axis=1)
+        hr_first = ur[:, 0, :]
+
+        u_local = np.concatenate([uf, ur], axis=-1) * opp_mask_f
+        u_mean = u_local.sum(axis=1) / opp_lens[:, None].astype(np.float32)
+        u_pool = np.concatenate([hf_last, hr_first, u_mean], axis=-1)
+
+        # 3. Ego enrichment + residual trunk + critic
+        hand54 = ego[:, :54]
+        unseen54 = ego[:, 85:139]
+        trunk_in = np.concatenate(
+            [
+                ego,
+                (hand54 @ tables["card_to_rank"]) * np.float32(0.25),
+                (unseen54 @ tables["card_to_rank"]) * np.float32(0.25),
+                ((hand54 @ tables["card_to_nat"]) > np.float32(0.5)).astype(np.float32),
+                hand54.sum(axis=1, keepdims=True) / np.float32(H_MAX),
+                (ego[:, 80:81] <= np.float32(1e-6)).astype(np.float32),
+                z_global,
+                u_pool,
+            ],
+            axis=-1,
+        )
+        h = _activate(_linear(trunk_in, w, "trunk_in.0"), self.activation)
+        for i in range(self.blocks_n):
+            xn = _layer_norm(h, w, f"trunk_blocks.{i}.0")
+            xn = _activate(_linear(xn, w, f"trunk_blocks.{i}.1"), self.activation)
+            h = h + _linear(xn, w, f"trunk_blocks.{i}.3")
+        trunk_h = _layer_norm(h, w, "trunk_norm")
+        value = _linear(trunk_h, w, "critic")
+
+        if not compute_actor:
+            return np.empty((bsz, 0), dtype=np.float32), value
+
+        # 4. Universal ActCond + direct + extra suit head
+        slice_active = active_tpl_idx is not None and active_tpl_idx.size < NUM_UNIV_TEMPLATES
+        act_idx = active_tpl_idx if slice_active else None
+        act_static = tables["act_static"][act_idx] if slice_active else tables["act_static"]
+        dyn_feat = _compute_universal_dyn_feat_np(ego, tables, active_idx=act_idx)
+
+        st = _linear(act_static, w, "actor.static_proj")[None, :, :]
+        dy = dyn_feat @ w["actor.dyn_proj.weight"].T
+        h_act = _silu(st + dy)
+        act_emb = _linear(h_act, w, "actor.act_out")
+        gate, bias = np.split(_linear(trunk_h, w, "actor.state_film"), 2, axis=-1)
+        fused = _silu(act_emb * (np.float32(1.0) + gate[:, None, :]) + bias[:, None, :])
+        sub_logits = _linear(fused, w, "actor.score_out")[:, :, 0]
+
+        if self.use_direct and "actor.direct_head.weight" in w:
+            dw = w["actor.direct_head.weight"]
+            db = w["actor.direct_head.bias"]
+            if slice_active:
+                assert act_idx is not None
+                sub_logits = sub_logits + (trunk_h @ dw[act_idx].T + db[act_idx])
+            else:
+                sub_logits = sub_logits + (trunk_h @ dw.T + db)
+
+        if slice_active:
+            assert act_idx is not None
+            tpl_logits = np.full((bsz, NUM_UNIV_TEMPLATES), np.float32(-1e8), dtype=np.float32)
+            tpl_logits[:, act_idx] = sub_logits
+        else:
+            tpl_logits = sub_logits
+        ext_logits = _linear(trunk_h, w, "actor.extra_head")
+        logits = np.concatenate([tpl_logits, ext_logits], axis=-1).astype(np.float32, copy=False)
+        return logits, value
+
+
 # -- Policy adapter ----------------------------------------------------------
 
 
 class NumpyNeuralPolicy:
-    """Torch-free ``Policy`` implementation backed by :class:`NumpyAgent`."""
+    """Torch-free ``Policy`` implementation backed by :class:`NumpyAgent` or :class:`NumpyUniversalAgent`."""
 
     def __init__(
         self,
-        agent: NumpyAgent,
+        agent: NumpyAgent | NumpyUniversalAgent,
         rules: Rules = DEFAULT_RULES,
         sample: bool = False,
         seed: int | None = None,
@@ -796,10 +1256,31 @@ class NumpyNeuralPolicy:
         self.rules = rules
         self.sample = sample
         self.rng = random.Random(seed)
+        self._is_universal = bool(getattr(agent, "is_universal", False))
         self._nvec = list(agent.nvec)
         self._n0 = self._nvec[0]
         self._n0_mask = (1 << self._n0) - 1
-        self._obs_buf = np.empty(agent.obs_dim, dtype=np.float32)
+        self._obs_buf = (
+            np.empty(0, dtype=np.float32)
+            if self._is_universal
+            else np.empty(agent.obs_dim, dtype=np.float32)
+        )
+        self._univ_rules_cache: dict[
+            Rules, tuple[tuple[int, ...], tuple[int, ...], int, np.ndarray]
+        ] = {}
+
+    def _univ_tables_for(
+        self, r: Rules
+    ) -> tuple[tuple[int, ...], tuple[int, ...], int, np.ndarray]:
+        cached = self._univ_rules_cache.get(r)
+        if cached is None:
+            l2u = local_to_univ(r)
+            u2l = univ_to_local(r)
+            loc_mask = (1 << len(l2u)) - 1
+            active_idx = np.asarray(sorted(set(l2u)), dtype=np.int64)
+            cached = (l2u, u2l, loc_mask, active_idx)
+            self._univ_rules_cache[r] = cached
+        return cached
 
     def _observation_inputs(
         self, view: View
@@ -849,6 +1330,43 @@ class NumpyNeuralPolicy:
         return int(len(probs) - 1)
 
     def act(self, view: View) -> tuple[int, int | None]:
+        if self._is_universal:
+            assert isinstance(self.agent, NumpyUniversalAgent)
+            r = validate_universal_view(view, self.rules)
+            l2u, u2l, loc_mask, active_idx = self._univ_tables_for(r)
+            m = int(view.mask) & loc_mask
+            if m == 0:
+                raise ValueError("NumpyNeuralPolicy was asked to act with no legal action")
+            head0_mask = np.zeros(NUM_UNIV_TEMPLATES, dtype=np.bool_)
+            while m:
+                lsb = m & -m
+                head0_mask[l2u[lsb.bit_length() - 1]] = True
+                m ^= lsb
+            enc = encode_universal_views((view,), fallback_rules=self.rules)
+            k_w = r.num_players - 1
+            logits, _ = self.agent.forward_logits_and_value(
+                enc["ego"],
+                enc["opp_feats"][:, :k_w],
+                enc["opp_mask"][:, :k_w],
+                enc["event_records"],
+                enc["event_lengths"],
+                active_tpl_idx=active_idx,
+            )
+            row = logits[0]
+            head0_logits = np.where(head0_mask, row[:NUM_UNIV_TEMPLATES], np.float32(-1e8))
+            if self.sample:
+                u_id = self._sample_categorical(head0_logits)
+                c1: int | None = self._sample_categorical(
+                    row[NUM_UNIV_TEMPLATES : NUM_UNIV_TEMPLATES + SUIT_N]
+                )
+            else:
+                u_id = int(np.argmax(head0_logits))
+                c1 = int(np.argmax(row[NUM_UNIV_TEMPLATES : NUM_UNIV_TEMPLATES + SUIT_N]))
+            loc_id = u2l[u_id]
+            if loc_id < 0:
+                raise RuntimeError(f"universal template {u_id} is not representable in {r!r}")
+            return loc_id, c1
+
         if (view.mask & self._n0_mask) == 0:
             raise ValueError("NumpyNeuralPolicy was asked to act with no legal action")
         obs, seqs, events, event_seats, event_mask = self._observation_inputs(view)
@@ -858,7 +1376,7 @@ class NumpyNeuralPolicy:
         if self.sample:
             c0 = self._sample_categorical(head0_logits)
             if len(self._nvec) > 1:
-                c1: int | None = self._sample_categorical(
+                c1 = self._sample_categorical(
                     logits[self._n0 : self._n0 + self._nvec[1]]
                 )
             else:
@@ -872,6 +1390,20 @@ class NumpyNeuralPolicy:
         return c0, c1
 
     def value_and_outcome(self, view: View) -> tuple[float, float | None]:
+        if self._is_universal:
+            assert isinstance(self.agent, NumpyUniversalAgent)
+            r = validate_universal_view(view, self.rules)
+            enc = encode_universal_views((view,), fallback_rules=self.rules)
+            k_w = r.num_players - 1
+            _, value = self.agent.forward_logits_and_value(
+                enc["ego"],
+                enc["opp_feats"][:, :k_w],
+                enc["opp_mask"][:, :k_w],
+                enc["event_records"],
+                enc["event_lengths"],
+                compute_actor=False,
+            )
+            return float(value[0, 0]), None
         obs, seqs, events, event_seats, event_mask = self._observation_inputs(view)
         return self.agent.get_value_and_outcome(
             obs, seqs, events, event_seats, event_mask
@@ -881,7 +1413,25 @@ class NumpyNeuralPolicy:
 # -- I/O & Torch -> NPZ export ----------------------------------------------
 
 
-def load_np_agent(path: str | Path) -> tuple[NumpyAgent, dict[str, Any]]:
+def is_universal_npz(path: str | Path) -> bool:
+    """True iff ``path`` is a torch-free ``.npz`` bundle carrying ``universal_nh_v1``."""
+    p = Path(path)
+    if not p.is_file() or p.suffix.lower() != ".npz":
+        return False
+    try:
+        with np.load(p, allow_pickle=False) as archive:
+            if _META_KEY not in archive.files:
+                return False
+            raw_meta = bytes(archive[_META_KEY].tobytes())
+            meta = json.loads(raw_meta.decode("utf-8"))
+        return meta.get("schema") == UNIVERSAL_SCHEMA
+    except Exception:
+        return False
+
+
+def load_np_agent(
+    path: str | Path,
+) -> tuple[NumpyAgent | NumpyUniversalAgent, dict[str, Any]]:
     """Load a pure-NumPy ``.npz`` checkpoint saved by :func:`export_checkpoint`."""
     p = Path(path)
     with np.load(p, allow_pickle=False) as archive:
@@ -895,6 +1445,8 @@ def load_np_agent(path: str | Path) -> tuple[NumpyAgent, dict[str, Any]]:
                 weights[key[len(_WEIGHT_PREFIX) :]] = np.asarray(
                     archive[key], dtype=np.float32
                 )
+    if meta.get("schema") == UNIVERSAL_SCHEMA:
+        return NumpyUniversalAgent(meta, weights), dict(meta.get("extra") or {})
     return NumpyAgent(meta, weights), dict(meta.get("extra") or {})
 
 
@@ -906,65 +1458,105 @@ def export_checkpoint(
 ) -> Path:
     """Convert a PyTorch ``.pt`` checkpoint into a torch-free ``.npz`` bundle.
 
-    Requires ``torch`` only at export time; the produced ``.npz`` loads via
-    :func:`load_np_agent` with only ``numpy``.  When ``fp16=True``, 2-D weight
-    matrices are stored in float16 (halving file size) while 1-D biases and
-    normalization buffers stay float32 for numerical stability.
+    Supports both legacy ``obs_v5`` ``Agent`` checkpoints and universal
+    ``(N, H)``-invariant ``UniversalAgent`` checkpoints.
     """
     import torch  # lazy: only needed at export time
 
     from .networks import load_agent
+    from .universal_net import is_universal_checkpoint, load_universal_agent
 
-    agent, extra = load_agent(src_pt, device="cpu")
-    agent.eval()
-    meta: dict[str, Any] = {
-        "format_version": NPZ_FORMAT_VERSION,
-        "obs_version": OBS_VERSION,
-        "obs_dim": int(agent.obs_dim),
-        "nvec": [int(v) for v in agent.nvec.tolist()],
-        "hidden": int(agent.hidden),
-        "activation": str(agent.activation),
-        "arch": str(getattr(agent, "arch", "shared")),
-        "gn_groups": int(getattr(agent, "gn_groups", 8)),
-        "res_expansion": float(getattr(agent, "res_expansion", 3.0)),
-        "vf_nll": bool(getattr(agent, "vf_nll", False)),
-        "vf_sample": bool(getattr(agent, "vf_sample", False)),
-        "vf_outcome": bool(getattr(agent, "vf_outcome", False)),
-        "vf_hl_gauss": bool(getattr(agent, "vf_hl_gauss", False)),
-        "vf_bins": int(getattr(agent, "vf_bins", 51)),
-        "vf_min": float(getattr(agent, "vf_min", -2.2)),
-        "vf_max": float(getattr(agent, "vf_max", 2.2)),
-        "seq_len": int(getattr(agent, "seq_len", 0)),
-        "seq_emb": int(getattr(agent, "seq_emb", 16)),
-        "seq_hidden": int(getattr(agent, "seq_hidden", 32)),
-        "seq_blind": bool(getattr(agent, "seq_blind", False)),
-        "seq_order": str(getattr(agent, "seq_order", "chrono")),
-        "event_len": int(getattr(agent, "event_len", 0)),
-        "event_dim": int(getattr(agent, "event_dim", EVENT_DIM)),
-        "event_emb": int(getattr(agent, "event_emb", 32)),
-        "event_hidden": int(getattr(agent, "event_hidden", 32)),
-        "seat_emb": int(getattr(agent, "seat_emb", 16)),
-        "event_blind": bool(getattr(agent, "event_blind", False)),
-        "event_seat": str(getattr(agent, "event_seat", "concat")),
-        "event_order": str(getattr(agent, "event_order", "chrono")),
-        "event_pass": str(getattr(agent, "event_pass", "keep")),
-        "event_boundary_blind": bool(getattr(agent, "event_boundary_blind", False)),
-        "event_noisy": bool(getattr(agent, "event_noisy", False)),
-        "event_went_out": str(getattr(agent, "event_went_out", "keep")),
-        "num_players": int(getattr(agent, "num_players", 2)),
-        "actcond_raw_hand_move": bool(getattr(agent, "actcond_raw_hand_move", False)),
-        "reward_shaping": str(getattr(agent, "reward_shaping", "terminal") or "terminal"),
-        "win_jump": float(getattr(agent, "win_jump", 0.0) or 0.0),
-        "arcsin_mix": float(getattr(agent, "arcsin_mix", 0.0) or 0.0),
-        "fp16": bool(fp16),
-    }
-    if extra:
-        # Keep JSON-serialisable metadata if present.
-        try:
-            json.dumps(extra)
-            meta["extra"] = extra
-        except TypeError:
-            pass
+    if is_universal_checkpoint(src_pt):
+        u_agent, extra = load_universal_agent(src_pt, device="cpu")
+        u_agent.eval()
+        train_args = extra.get("args", {}) if isinstance(extra, Mapping) else {}
+        if not isinstance(train_args, Mapping):
+            train_args = {}
+        meta: dict[str, Any] = {
+            "schema": UNIVERSAL_SCHEMA,
+            "format_version": NPZ_FORMAT_VERSION,
+            "hidden": int(u_agent.hidden),
+            "activation": str(u_agent.activation),
+            "blocks": int(u_agent.blocks_n),
+            "event_dim": int(u_agent.event_dim),
+            "opp_dim": int(u_agent.opp_dim),
+            "act_dim": int(u_agent.act_dim),
+            "use_direct": bool(u_agent.use_direct),
+            "allow_low_rank_direct": bool(u_agent.allow_low_rank_direct),
+            "nvec": list(UNIV_NVEC),
+            "reward_shaping": str(
+                getattr(u_agent, "reward_shaping", None)
+                or train_args.get("reward_shaping")
+                or "arcsin_nzs"
+            ),
+            "win_jump": float(
+                getattr(u_agent, "win_jump", train_args.get("win_jump", 1.0)) or 1.0
+            ),
+            "arcsin_mix": float(
+                getattr(u_agent, "arcsin_mix", train_args.get("arcsin_mix", 0.5)) or 0.5
+            ),
+            "fp16": bool(fp16),
+        }
+        if extra:
+            try:
+                json.dumps(extra)
+                meta["extra"] = extra
+            except TypeError:
+                if isinstance(train_args, Mapping) and train_args:
+                    meta["extra"] = {"args": dict(train_args)}
+        agent_obj: Any = u_agent
+    else:
+        agent, extra = load_agent(src_pt, device="cpu")
+        agent.eval()
+        meta = {
+            "format_version": NPZ_FORMAT_VERSION,
+            "obs_version": OBS_VERSION,
+            "obs_dim": int(agent.obs_dim),
+            "nvec": [int(v) for v in agent.nvec.tolist()],
+            "hidden": int(agent.hidden),
+            "activation": str(agent.activation),
+            "arch": str(getattr(agent, "arch", "shared")),
+            "gn_groups": int(getattr(agent, "gn_groups", 8)),
+            "res_expansion": float(getattr(agent, "res_expansion", 3.0)),
+            "vf_nll": bool(getattr(agent, "vf_nll", False)),
+            "vf_sample": bool(getattr(agent, "vf_sample", False)),
+            "vf_outcome": bool(getattr(agent, "vf_outcome", False)),
+            "vf_hl_gauss": bool(getattr(agent, "vf_hl_gauss", False)),
+            "vf_bins": int(getattr(agent, "vf_bins", 51)),
+            "vf_min": float(getattr(agent, "vf_min", -2.2)),
+            "vf_max": float(getattr(agent, "vf_max", 2.2)),
+            "seq_len": int(getattr(agent, "seq_len", 0)),
+            "seq_emb": int(getattr(agent, "seq_emb", 16)),
+            "seq_hidden": int(getattr(agent, "seq_hidden", 32)),
+            "seq_blind": bool(getattr(agent, "seq_blind", False)),
+            "seq_order": str(getattr(agent, "seq_order", "chrono")),
+            "event_len": int(getattr(agent, "event_len", 0)),
+            "event_dim": int(getattr(agent, "event_dim", EVENT_DIM)),
+            "event_emb": int(getattr(agent, "event_emb", 32)),
+            "event_hidden": int(getattr(agent, "event_hidden", 32)),
+            "seat_emb": int(getattr(agent, "seat_emb", 16)),
+            "event_blind": bool(getattr(agent, "event_blind", False)),
+            "event_seat": str(getattr(agent, "event_seat", "concat")),
+            "event_order": str(getattr(agent, "event_order", "chrono")),
+            "event_pass": str(getattr(agent, "event_pass", "keep")),
+            "event_boundary_blind": bool(getattr(agent, "event_boundary_blind", False)),
+            "event_noisy": bool(getattr(agent, "event_noisy", False)),
+            "event_went_out": str(getattr(agent, "event_went_out", "keep")),
+            "num_players": int(getattr(agent, "num_players", 2)),
+            "actcond_raw_hand_move": bool(getattr(agent, "actcond_raw_hand_move", False)),
+            "reward_shaping": str(getattr(agent, "reward_shaping", "terminal") or "terminal"),
+            "win_jump": float(getattr(agent, "win_jump", 0.0) or 0.0),
+            "arcsin_mix": float(getattr(agent, "arcsin_mix", 0.0) or 0.0),
+            "fp16": bool(fp16),
+        }
+        if extra:
+            # Keep JSON-serialisable metadata if present.
+            try:
+                json.dumps(extra)
+                meta["extra"] = extra
+            except TypeError:
+                pass
+        agent_obj = agent
 
     arrays: dict[str, np.ndarray] = {
         _META_KEY: np.frombuffer(
@@ -973,7 +1565,7 @@ def export_checkpoint(
         )
     }
     with torch.no_grad():
-        for key, tensor in agent.state_dict().items():
+        for key, tensor in agent_obj.state_dict().items():
             if not isinstance(tensor, torch.Tensor):
                 continue
             arr = tensor.detach().cpu().numpy()

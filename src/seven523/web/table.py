@@ -35,6 +35,7 @@ human is the only driver.
 """
 from __future__ import annotations
 
+import json
 import math
 import random
 import threading
@@ -45,10 +46,14 @@ from pathlib import Path
 from typing import Any
 
 from ..actions import resolve
-from ..cards import card_key
+from ..cards import NUM_CARDS, card_key
 from ..game import Game, GameState, StepResult, View
 from ..match import Match, TurnHook
 from ..placement import (
+    FAST_RANK_PRESETS,
+    RANK_TIERS,
+    FastRankConfig,
+    FastRankSession,
     Opponent,
     PlacementSession,
     ScheduledGame,
@@ -78,6 +83,8 @@ from ..twin import (
     TwinSession,
     new_twin_id,
 )
+from ..universal import H_MAX, N_MAX, rules_for_table
+from .profile import ProfileStore
 from .view import (
     card_json,
     combo_json,
@@ -108,8 +115,20 @@ __all__ = [
 #: placement uses the one merged manifest pool.  v7: the free-play search
 #: wrapper is single-model and its ``options`` may declare float knobs
 #: (``outcome_blend`` / beta).  v8: free play gained the opt-in live
-#: ``estimate`` readout (snapshot field + start flag).
-PROTO_VERSION = 8
+#: ``estimate`` readout (snapshot field + start flag).  v9: universal (N, H)
+#: table settings in free play, fast adaptive ``ranking`` mode with session
+#: extension, and persistent career ``profile`` / achievements endpoints.
+PROTO_VERSION = 9
+
+UNIVERSAL_TABLE_PRESETS: tuple[dict[str, Any], ...] = (
+    {"id": "2x7", "label": "经典 2×7", "num_players": 2, "hand_size": 7, "ood": False},
+    {"id": "3x7", "label": "三人 3×7", "num_players": 3, "hand_size": 7, "ood": False},
+    {"id": "4x7", "label": "四人 4×7", "num_players": 4, "hand_size": 7, "ood": False},
+    {"id": "5x7", "label": "五人 5×7", "num_players": 5, "hand_size": 7, "ood": True},
+    {"id": "6x7", "label": "六人 6×7", "num_players": 6, "hand_size": 7, "ood": True},
+    {"id": "2x27", "label": "全牌 2×27", "num_players": 2, "hand_size": 27, "ood": True},
+    {"id": "10x5", "label": "十人 10×5", "num_players": 10, "hand_size": 5, "ood": True},
+)
 
 
 class WebError(Exception):
@@ -175,6 +194,8 @@ class WebConfig:
     twins_dir: Path = Path("traces/twins")
     #: Free-play traces land under ``free_traces_dir/<run-id>/``.
     free_traces_dir: Path = Path("traces/web")
+    #: Persistent career profile, saved rank scores, and achievements JSON.
+    profile_path: Path = Path("traces/profile.json")
     #: Server RNG seed for dealing; ``None`` is random.
     seed: int | None = None
     #: Free-play policy seam: ``(spec, rules, policy_seed, search) -> Policy``.
@@ -246,6 +267,8 @@ class TableSession:
         self.rng = rng or random.Random(web_config.seed)
         self.run_id = run_id or datetime.now().strftime("run-%Y%m%d-%H%M%S")
         self.opponent_by_id = {opponent.id: opponent for opponent in self.opponents}
+        self.profile_store = ProfileStore(web_config.profile_path)
+        self._universal_spec_cache: dict[str, bool] = {}
         self.lock = threading.RLock()
         self.manifest_warnings: list[str] = []
         self.reset()
@@ -299,10 +322,11 @@ class TableSession:
     # -- lifecycle ---------------------------------------------------------
 
     def reset(self) -> None:
-        """Drop the live game; keep the loaded pool/prior."""
+        """Drop the live game; keep the loaded pool/prior/profile."""
         self.mode: str | None = None
         self.phase = "idle"
         self.error: str | None = None
+        self.active_rules: Rules = self.rules
         self.match: Match | None = None
         self.game: Game | None = None
         self.view: View | None = None
@@ -316,12 +340,15 @@ class TableSession:
         self.record: dict[str, Any] | None = None
         self.trace_path: str | None = None
         self.result: dict[str, Any] | None = None
+        self.newly_unlocked: list[dict[str, Any]] = []
         self.turn = 0
         self.tricks_completed = 0
         self.game_index = 0
         self.games_total = 0
         self.driver: _PlacementDriver | None = None
         self.session: PlacementSession | None = None
+        self.ranking_driver: _FastRankDriver | None = None
+        self.ranking_session: FastRankSession | None = None
         self.twin_driver: _TwinDriver | None = None
         self.twin_session: TwinSession | None = None
         self.report: dict[str, Any] | None = None
@@ -341,6 +368,44 @@ class TableSession:
         """Display label for ``opponent_id`` (falls back to the raw id)."""
         return self.opponent_labels.get(opponent_id, opponent_id)
 
+    def _is_universal_spec(self, spec: str | None) -> bool:
+        """Torch-free cached check for whether ``spec`` plays arbitrary ``(N, H)`` tables."""
+        if not spec or spec == "random":
+            return True
+        if spec in self._universal_spec_cache:
+            return self._universal_spec_cache[spec]
+        result = False
+        if spec.startswith("rolloutt:"):
+            result = False
+        elif is_npz_spec(spec):
+            from ..npnet import is_universal_npz
+
+            raw = spec[len("ckpt:") :].strip()
+            candidates = (Path(raw), self.web_config.manifest.parent / raw)
+            result = any(is_universal_npz(c) for c in candidates)
+        elif spec.startswith("ckpt:"):
+            raw = spec[len("ckpt:") :].strip()
+            p = Path(raw)
+            if not p.is_file():
+                p = self.web_config.manifest.parent / raw
+            args_file = p.parent / "args.json"
+            if args_file.is_file():
+                try:
+                    doc = json.loads(args_file.read_text(encoding="utf-8"))
+                    if isinstance(doc, Mapping) and "nh_tables" in doc:
+                        result = True
+                except Exception:
+                    pass
+            if not result and p.is_file() and torch_available():
+                try:
+                    from ..universal_net import is_universal_checkpoint
+
+                    result = bool(is_universal_checkpoint(p))
+                except Exception:
+                    result = False
+        self._universal_spec_cache[spec] = result
+        return result
+
     def config_document(self) -> dict[str, Any]:
         """The ``GET /api/config`` payload: the pool, prior and capabilities."""
         with self.lock:
@@ -356,6 +421,7 @@ class TableSession:
                     "sigma": opponent.sigma,
                     "anchor": bool(opponent.anchor),
                     "spec": opponent.spec,
+                    "universal": self._is_universal_spec(opponent.spec),
                     **(
                         {"search_config": dict(self.search_configs[opponent.id])}
                         if opponent.id in self.search_configs
@@ -369,6 +435,18 @@ class TableSession:
                 "manifest": str(self.web_config.manifest),
                 "rules_revision": RULES_REVISION,
                 "num_players": self.rules.num_players,
+                "hand_size": self.rules.hand_size,
+                "universal_domain": {
+                    "n_min": 2,
+                    "n_max": N_MAX,
+                    "h_min": 5,
+                    "h_max": H_MAX,
+                    "deck_size": NUM_CARDS,
+                    "presets": list(UNIVERSAL_TABLE_PRESETS),
+                },
+                "rank_tiers": list(RANK_TIERS),
+                "ranking_presets": list(FAST_RANK_PRESETS.values()),
+                "profile": self.profile_store.to_dict(),
                 "opponents": opponents,
                 "anchors": dict(self.anchors),
                 "games_options": [2, 4, 6, 10],
@@ -400,11 +478,13 @@ class TableSession:
     # -- starting sessions ---------------------------------------------------
 
     def start(self, request: Mapping[str, Any]) -> None:
-        """Start a free game or a placement session from a request body."""
+        """Start a free game, fast ranking, placement, or twin session."""
         with self.lock:
             mode = str(request.get("mode") or "")
             if mode == "free":
                 self._start_free(request)
+            elif mode == "ranking":
+                self._start_ranking(request)
             elif mode == "placement":
                 self._start_placement(request)
             elif mode == "twin":
@@ -499,9 +579,9 @@ class TableSession:
         """
         factory = self.web_config.policy_factory
         if factory is not None:
-            return factory(spec, self.rules, seed, dict(search or {}))
+            return factory(spec, self.active_rules, seed, dict(search or {}))
         return policy_from_spec(
-            spec, self.rules, seed=seed, device=self.web_config.device
+            spec, self.active_rules, seed=seed, device=self.web_config.device
         )
 
     def _manifest_policy_factory(
@@ -583,11 +663,16 @@ class TableSession:
                             "path": rel,
                             "spec": spec,
                             "mtime": int(mtime),
+                            "universal": self._is_universal_spec(spec),
                         },
                     )
                 )
-        models_dir = root / "models"
-        if models_dir.is_dir():
+        for models_dir, grp in (
+            (root / "models", "models"),
+            (root / "packaging" / "bundle" / "models", "bundle"),
+        ):
+            if not models_dir.is_dir():
+                continue
             for path in models_dir.rglob("*.npz"):
                 if not path.is_file():
                     continue
@@ -608,14 +693,18 @@ class TableSession:
                         {
                             "id": path.stem,
                             "run": path.stem,
-                            "group": "models",
+                            "group": grp,
                             "path": rel,
                             "spec": spec,
                             "mtime": int(mtime),
+                            "universal": self._is_universal_spec(spec),
                         },
                     )
                 )
-        found.sort(key=lambda item: item[0], reverse=True)
+        found.sort(
+            key=lambda item: (1 if item[1].get("universal") else 0, item[0]),
+            reverse=True,
+        )
         return [entry for _, entry in found[:40]]
 
     def _resolve_custom_opponent(
@@ -648,6 +737,23 @@ class TableSession:
 
     def _start_free(self, request: Mapping[str, Any]) -> None:
         self.reset()
+        # Universal (N, H) table configuration
+        raw_n = request.get("num_players", self.rules.num_players)
+        raw_h = request.get("hand_size", self.rules.hand_size)
+        try:
+            n_players = int(raw_n)
+            hand_size = int(raw_h)
+        except (TypeError, ValueError) as exc:
+            raise WebError(f"num_players / hand_size 需要是整数：{raw_n!r}, {raw_h!r}") from exc
+        if n_players == DEFAULT_RULES.num_players and hand_size == DEFAULT_RULES.hand_size:
+            active_rules = DEFAULT_RULES
+        else:
+            try:
+                active_rules = rules_for_table(n_players, hand_size)
+            except ValueError as exc:
+                raise WebError(str(exc)) from exc
+        is_classic = active_rules == DEFAULT_RULES
+
         custom_spec = request.get("custom_spec")
         is_custom = False
         if custom_spec not in (None, ""):
@@ -666,62 +772,163 @@ class TableSession:
                 raise WebError(f"未知对手 {opponent_id!r}")
             opponent = found_opp
         require_torch(opponent.spec, opponent.id)
-        try:
-            seat = int(request.get("seat", 0))
-        except (TypeError, ValueError) as exc:
-            raise WebError("seat 需要是 0 或 1") from exc
-        if not 0 <= seat < self.rules.num_players:
-            raise WebError(f"seat 越界：{seat}")
+        if not is_classic and not self._is_universal_spec(opponent.spec):
+            raise WebError(
+                f"对手 {self.opponent_label(opponent.id)} 仅支持经典 2×7；"
+                f"{n_players}×{hand_size} 牌桌请选择通用模型（如 Lv.8 万象宗师）或 RandomBot"
+            )
+
+        raw_seat = request.get("seat", 0)
+        if raw_seat == "random" or raw_seat == -1 or raw_seat == "-1":
+            seat = self.rng.randrange(active_rules.num_players)
+        else:
+            try:
+                seat = int(raw_seat)
+            except (TypeError, ValueError) as exc:
+                raise WebError(f"seat 需要是 0..{active_rules.num_players - 1} 或 -1（随机）") from exc
+            if not 0 <= seat < active_rules.num_players:
+                raise WebError(f"seat 越界：{seat}（允许 0..{active_rules.num_players - 1}）")
         seed = self._seed_from(request)
         raw_use_search = request.get("use_search")
         if raw_use_search is not None and not isinstance(raw_use_search, bool):
             raise WebError(f"use_search 需要是布尔值：{raw_use_search!r}")
-        disable_search = raw_use_search is False
+        if not is_classic and (raw_use_search is True or request.get("search")):
+            raise WebError("搜索包装仅支持经典 2×7，通用多人数/手牌局请关闭搜索使用 Raw 神经推理")
+        disable_search = (raw_use_search is False) or (not is_classic)
         if disable_search and request.get("search"):
             raise WebError("已关闭搜索（use_search=false），不能同时传 search 参数")
         show_estimate = request.get("estimate", False)
         if not isinstance(show_estimate, bool):
             raise WebError(f"estimate 需要是布尔值：{show_estimate!r}")
+
+        self.active_rules = active_rules
+        raw_spec = opponent.spec or "random"
         if disable_search:
             search = {}
-            raw_spec = opponent.spec or "random"
             if raw_spec.startswith("rolloutt:"):
                 raw_spec = "ckpt:" + raw_spec[len("rolloutt:") :]
-            policy = policy_from_spec(
-                raw_spec,
-                self.rules,
-                seed=policy_seed(seed, seat),
-                device=self.web_config.device,
-            )
+            policies: list[Policy | None] = [
+                None
+                if index == seat
+                else policy_from_spec(
+                    raw_spec,
+                    active_rules,
+                    seed=policy_seed(seed, index),
+                    device=self.web_config.device,
+                )
+                for index in range(active_rules.num_players)
+            ]
+            primary_policy = next((p for p in policies if p is not None), None)
             self.free_search_enabled = False
         else:
             search = self.normalize_search(
                 request.get("search"), pinned=self.search_configs.get(opponent.id)
             )
-            policy = self.free_play_policy(
-                opponent.spec or "random", policy_seed(seed, seat), search
-            )
+            policies = [
+                None
+                if index == seat
+                else self.free_play_policy(
+                    raw_spec, policy_seed(seed, index), search
+                )
+                for index in range(active_rules.num_players)
+            ]
+            primary_policy = next((p for p in policies if p is not None), None)
             self.free_search_enabled = self.web_config.search is not None
-        policies: list[Policy | None] = [
-            None if index == seat else policy for index in range(self.rules.num_players)
-        ]
+
         self.mode = "free"
         self.human_seat = seat
         self.opponent = opponent
         self.opponent_is_custom = is_custom
         self.seed = seed
         self.search = search
-        self.free_policy = policy
+        self.free_policy = primary_policy
         self.show_estimate = show_estimate
         self.names = seat_names(
             seat,
-            self.rules.num_players,
+            active_rules.num_players,
             opponent.id if is_custom else self.opponent_label(opponent.id),
         )
         self.game_index = 1
         self.games_total = 1
-        self.begin_match(Match(self.rules, policies, rng=random.Random(seed)))
+        self.begin_match(Match(active_rules, policies, rng=random.Random(seed)))
         self.advance()
+
+    def _start_ranking(self, request: Mapping[str, Any]) -> None:
+        """Start a fast adaptive ranking session (supports career continuation)."""
+        self.reset()
+        preset = str(request.get("preset") or "quick").strip().lower()
+        if preset not in FAST_RANK_PRESETS:
+            preset = "quick"
+        raw_games = request.get("games")
+        games: int | None = None
+        if raw_games not in (None, ""):
+            try:
+                games = int(raw_games)
+            except (TypeError, ValueError) as exc:
+                raise WebError("games 需要是整数") from exc
+            if not 2 <= games <= 50:
+                raise WebError("games 需要位于 2..50 之间")
+
+        use_prior = bool(request.get("use_prior", self.prior is not None))
+        if use_prior and self.prior is None:
+            use_prior = False
+
+        if not torch_available():
+            for opponent in self.opponents:
+                if spec_requires_torch(opponent.spec):
+                    raise WebError(
+                        "排位池含 ckpt/搜索对手，需要 torch；"
+                        "用 uv run --group train … 启动"
+                    )
+        if not npnet_available():
+            for opponent in self.opponents:
+                if is_npz_spec(opponent.spec):
+                    raise WebError("排位池含 .npz 对手，需要 numpy 推理运行时")
+
+        prior_mu = 145.0
+        prior_sigma = 85.0
+        prior_games = 0
+        continued = False
+        if bool(request.get("continue_career", False)):
+            prof = self.profile_store.to_dict()
+            cr = prof.get("current_rank")
+            if isinstance(request.get("continue_mu"), (int, float)):
+                prior_mu = float(request["continue_mu"])
+                raw_sd = request.get("continue_sigma")
+                base_sd = float(raw_sd) if isinstance(raw_sd, (int, float)) else 32.0
+                prior_sigma = max(24.0, min(75.0, math.hypot(base_sd, 14.0)))
+                prior_games = int(cr.get("games_played") or 0) if isinstance(cr, Mapping) else 0
+                continued = True
+            elif isinstance(cr, Mapping) and isinstance(cr.get("mu"), (int, float)):
+                prior_mu = float(cr["mu"])
+                base_sd = float(cr.get("sigma") or 32.0)
+                prior_sigma = max(24.0, min(75.0, math.hypot(base_sd, 14.0)))
+                prior_games = int(cr.get("games_played") or 0)
+                continued = True
+
+        seed = self._seed_from(request)
+        config = FastRankConfig.from_preset(
+            preset,
+            games=games,
+            prior_mu=prior_mu,
+            prior_sigma=prior_sigma,
+            prior_games=prior_games,
+            continued_from_career=continued,
+        )
+        self.mode = "ranking"
+        self.active_rules = self.rules
+        self.games_total = config.games
+        self.ranking_driver = _FastRankDriver(
+            table=self,
+            config=config,
+            use_prior=use_prior,
+            seed=seed,
+            policy_factory=self._manifest_policy_factory(),
+        )
+        self.ranking_session = self.ranking_driver.session
+        self.ranking_driver.start_next()
+        if self.phase == "idle":
+            self.phase = "session_over"
 
     def _start_placement(self, request: Mapping[str, Any]) -> None:
         """Start a placement session over the one merged manifest pool.
@@ -955,14 +1162,45 @@ class TableSession:
             self.advance()
 
     def continue_round(self) -> None:
-        """Start the next game of a placement **or** twin session."""
+        """Start the next game of a ranking, placement, or twin session."""
         with self.lock:
-            if self.mode == "placement":
+            if self.mode == "ranking":
+                self.continue_ranking()
+            elif self.mode == "placement":
                 self.continue_placement()
             elif self.mode == "twin":
                 self.continue_twin()
             else:
                 raise WebError("当前没有待继续的会话")
+
+    def continue_ranking(self) -> None:
+        """Start the next fast-ranking game after a round-over screen."""
+        with self.lock:
+            if self.mode != "ranking" or self.ranking_driver is None:
+                raise WebError("没有进行中的排位会话")
+            if self.phase != "round_over":
+                raise WebError("当前没有待继续的排位牌局")
+            self.ranking_driver.start_next()
+            if self.phase == "idle":
+                self.phase = "session_over"
+
+    def extend_ranking(self, request: Mapping[str, Any]) -> None:
+        """Extend the active or just-finished ranking session by ``extra_games``."""
+        with self.lock:
+            if self.mode != "ranking" or self.ranking_driver is None:
+                raise WebError("当前没有可继续的排位会话")
+            raw = request.get("extra_games", 2)
+            try:
+                extra = int(raw)
+            except (TypeError, ValueError) as exc:
+                raise WebError(f"extra_games 需要是整数：{raw!r}") from exc
+            if not 1 <= extra <= 20:
+                raise WebError("extra_games 需要位于 1..20 之间")
+            self.ranking_driver.extend(extra)
+            self.games_total = self.ranking_driver.session.target_games
+            self.ranking_driver.start_next()
+            if self.phase == "idle":
+                self.phase = "session_over"
 
     def continue_placement(self) -> None:
         """Start the next placement game after a round-over screen."""
@@ -987,9 +1225,15 @@ class TableSession:
                 self.phase = "session_over"
 
     def quit_session(self) -> None:
-        """Abandon the live game (and close a placement/twin session, if any)."""
+        """Abandon the live game (and close a ranking/placement/twin session, if any)."""
         with self.lock:
-            if self.mode == "placement" and self.driver is not None:
+            if self.mode == "ranking" and self.ranking_driver is not None:
+                self.ranking_driver.abandon_current()
+                if not self.ranking_driver.finished:
+                    self.ranking_driver.finish("quit")
+                elif self.phase != "session_over":
+                    self.phase = "session_over"
+            elif self.mode == "placement" and self.driver is not None:
                 self.driver.abandon_current()
                 if not self.driver.finished:
                     self.driver.finish("quit")
@@ -1011,7 +1255,11 @@ class TableSession:
     # -- finishing -----------------------------------------------------------
 
     def _finish_game(self) -> None:
-        if self.mode == "placement":
+        if self.mode == "ranking":
+            if self.ranking_driver is None:
+                raise WebError("排位会话状态不一致", status=500)
+            self.ranking_driver.finish_game()
+        elif self.mode == "placement":
             if self.driver is None:
                 raise WebError("定级会话状态不一致", status=500)
             self.driver.finish_game()
@@ -1027,19 +1275,20 @@ class TableSession:
             raise WebError("对局状态不一致", status=500)
         match = self.match
         record = self.record
+        rules = self.active_rules
         record["final_scores"] = list(match.state.scores)
         if self.search:
             # Free-play annotation: which (t, K, beta) this game faced.  Batch
             # traces never carry it; replays ignore unknown top-level keys.
             record["opponent_search"] = dict(self.search)
         trace = build_trace(
-            self.rules,
+            rules,
             seed=self.seed,
             human_seat=self.human_seat,
             players=session_player_labels(
                 human_id="human",
                 human_seat=self.human_seat,
-                num_players=self.rules.num_players,
+                num_players=rules.num_players,
                 opponent=self.opponent,
             ),
             created_at=datetime.now().isoformat(timespec="seconds"),
@@ -1055,18 +1304,33 @@ class TableSession:
         scores = list(match.state.scores)
         best = max(scores)
         winners = [seat for seat, score in enumerate(scores) if score == best]
+        human_won = len(winners) == 1 and winners[0] == self.human_seat
+        is_draw = len(winners) > 1 and self.human_seat in winners
         if len(winners) > 1:
             outcome = "平局"
-        elif winners[0] == self.human_seat:
+        elif human_won:
             outcome = "你赢了！"
         else:
             outcome = f"{self.names[winners[0]]}赢了"
+        newly = self.profile_store.record_game_outcome(
+            won=human_won,
+            draw=is_draw,
+            human_score=scores[self.human_seat],
+            num_players=rules.num_players,
+            hand_size=rules.hand_size,
+            opponent_id=self.opponent.id,
+            opponent_mu=self.opponent.mu,
+            opponent_is_universal=self._is_universal_spec(self.opponent.spec),
+            is_ranked=False,
+        )
+        self.newly_unlocked = newly
         self.result = {
             "scores": scores,
             "winner": winners[0] if len(winners) == 1 else None,
             "outcome": outcome,
             "trace_path": self.trace_path,
             "steps": len(record["steps"]),
+            "newly_unlocked": newly,
         }
         self.phase = "game_over"
         self.view = match.game.view(match.state, self.human_seat)
@@ -1122,7 +1386,7 @@ class TableSession:
             and rew_mode in ("arcsin", "terminal_win", "trick_diff_win", "terminal_win_nzs", "arcsin_nzs")
         )
         scale = (1.0 + win_jump) if unified_jump else 1.0
-        total = float(self.rules.total_points)
+        total = float(self.active_rules.total_points)
         margin = (raw_val / scale) * total
 
         # Bound to mathematically reachable final margin given already-scored points
@@ -1208,15 +1472,98 @@ class TableSession:
             "report": self.report,
         }
 
+    def profile_document(self) -> dict[str, Any]:
+        with self.lock:
+            return self.profile_store.to_dict()
+
+    def save_profile_action(self, request: Mapping[str, Any]) -> dict[str, Any]:
+        with self.lock:
+            action = str(request.get("action") or "save_rank")
+            if action == "set_name":
+                return self.profile_store.set_player_name(str(request.get("player_name") or ""))
+            if action == "sync":
+                client_doc = request.get("profile")
+                if isinstance(client_doc, Mapping):
+                    return self.profile_store.merge_client_profile(client_doc)
+                return self.profile_store.to_dict()
+            if action == "save_rank":
+                if self.mode == "ranking" and self.ranking_session is not None and self.ranking_session.records:
+                    rep = self.ranking_session.report()
+                    h = rep["human"]
+                    return self.profile_store.save_rank_snapshot(
+                        mu=float(h["mu"]),
+                        sigma=float(h["sigma"]),
+                        ci_half_width=float(h["ci_half_width"]),
+                        games_played=int(h["n"]),
+                        label=str(request.get("label") or ""),
+                        preset=str(rep.get("preset") or "quick"),
+                        wins=int(h["wins"]),
+                        losses=int(h["losses"]),
+                        draws=int(h["draws"]),
+                    )
+                if self.mode == "placement" and self.session is not None and self.session.fit is not None:
+                    rep = self.session.report()
+                    h = rep["human"]
+                    wins = sum(1 for r in self.session.records if r.result == "win")
+                    losses = sum(1 for r in self.session.records if r.result == "loss")
+                    draws = sum(1 for r in self.session.records if r.result == "draw")
+                    return self.profile_store.save_rank_snapshot(
+                        mu=float(h["mu"]),
+                        sigma=float(h["sigma"]),
+                        ci_half_width=float(h["ci_half_width"]),
+                        games_played=int(h["n"]),
+                        label=str(request.get("label") or ""),
+                        preset="classic",
+                        wins=wins,
+                        losses=losses,
+                        draws=draws,
+                    )
+                raw_mu = request.get("mu")
+                if isinstance(raw_mu, (int, float)):
+                    raw_sd = request.get("sigma", 30.0)
+                    raw_hw = request.get("ci_half_width", float(raw_sd) * 1.96)
+                    return self.profile_store.save_rank_snapshot(
+                        mu=float(raw_mu),
+                        sigma=float(raw_sd),
+                        ci_half_width=float(raw_hw),
+                        games_played=int(request.get("games_played") or 0),
+                        label=str(request.get("label") or ""),
+                        preset=str(request.get("preset") or "quick"),
+                    )
+                raise WebError("没有可保存的排位成绩")
+            raise WebError(f"未知档案操作：{action!r}")
+
+    def reset_profile(self) -> dict[str, Any]:
+        with self.lock:
+            return self.profile_store.reset()
+
+    def ranking_progress(self) -> dict[str, Any] | None:
+        session = self.ranking_session
+        if self.mode != "ranking" or session is None:
+            return None
+        progress = session.progress_dict()
+        if self.report is not None:
+            progress["report"] = self.report
+        return progress
+
     def snapshot(self) -> dict[str, Any]:
         """Everything the page needs to render the current state."""
         with self.lock:
+            ar = self.active_rules
             out: dict[str, Any] = {
                 "mode": self.mode,
                 "phase": self.phase,
                 "error": self.error,
                 "human_seat": self.human_seat,
-                "num_players": self.rules.num_players,
+                "num_players": ar.num_players,
+                "hand_size": ar.hand_size,
+                "rules": {
+                    "num_players": ar.num_players,
+                    "hand_size": ar.hand_size,
+                    "straight_max": ar.straight_max,
+                    "consecutive_pairs_max": ar.consecutive_pairs_max,
+                    "total_points": ar.total_points,
+                },
                 "names": list(self.names),
                 "opponent": (
                     None
@@ -1233,6 +1580,7 @@ class TableSession:
                         "sigma": self.opponent.sigma,
                         "anchor": bool(self.opponent.anchor),
                         "spec": self.opponent.spec,
+                        "universal": self._is_universal_spec(self.opponent.spec),
                         **({"custom": True} if self.opponent_is_custom else {}),
                     }
                 ),
@@ -1250,8 +1598,11 @@ class TableSession:
                 "turn": self.turn,
                 "tricks_completed": self.tricks_completed,
                 "log": list(self.log),
+                "ranking": self.ranking_progress(),
                 "placement": self.placement_progress(),
                 "twin": self.twin_progress(),
+                "profile": self.profile_store.to_dict(),
+                "newly_unlocked": list(self.newly_unlocked),
                 "result": self.result,
                 "trace_path": self.trace_path,
                 "rules_revision": RULES_REVISION,
@@ -1284,7 +1635,7 @@ class TableSession:
                             for card in sorted(view.hand, key=hand_key)
                         ],
                         "plays": [
-                            play_json(play, self.rules) for play in view.plays
+                            play_json(play, ar) for play in view.plays
                         ],
                         "counter": counter_json(view),
                         "legal": (
@@ -1505,4 +1856,150 @@ class _TwinDriver:
             self.table.report = report
             self.table.stopped_reason = reason
             self.finished = True
+            self.table.phase = "session_over"
+
+
+class _FastRankDriver:
+    """Step-driven front end to :class:`FastRankSession` with live profile updates."""
+
+    def __init__(
+        self,
+        *,
+        table: TableSession,
+        config: FastRankConfig,
+        use_prior: bool,
+        seed: int,
+        policy_factory: Callable[[Opponent, int], Policy] | None = None,
+    ) -> None:
+        sessions_dir = table.web_config.sessions_dir
+        directory = sessions_dir / new_session_id(sessions_dir)
+        self.table = table
+        self.session = FastRankSession(
+            opponents=table.opponents,
+            anchors=table.anchors,
+            directory=directory,
+            session_id=directory.name,
+            config=config,
+            rules=table.rules,
+            rng=random.Random(seed),
+            trace_prior=table.prior if use_prior else None,
+            device=table.web_config.device,
+            policy_factory=policy_factory,
+        )
+        self.session.begin()
+        self.current: _CurrentGame | None = None
+        self.finished = False
+
+    def extend(self, extra_games: int) -> None:
+        with self.table.lock:
+            self.session.extend(extra_games)
+            self.finished = False
+
+    def start_next(self) -> None:
+        with self.table.lock:
+            if self.finished or self.current is not None:
+                return
+            session = self.session
+            scheduled = session.next_game()
+            if scheduled is None:
+                self.finish(session.stopped_reason or "max_games")
+                return
+            policy = session.opponent_policy(scheduled)
+            policies: list[Policy | None] = [
+                None if seat == scheduled.seat else policy
+                for seat in range(session.rules.num_players)
+            ]
+            match = Match(session.rules, policies, rng=random.Random(scheduled.seed))
+            self.current = _CurrentGame(
+                scheduled=scheduled,
+                match=match,
+                record={"initial": initial_snapshot(match.state), "steps": []},
+            )
+            table = self.table
+            table.game_index = scheduled.index + 1
+            table.games_total = session.target_games
+            table.opponent = scheduled.opponent
+            table.seed = scheduled.seed
+            table.human_seat = scheduled.seat
+            table.names = seat_names(
+                scheduled.seat,
+                session.rules.num_players,
+                table.opponent_label(scheduled.opponent.id),
+            )
+            table.begin_match(match, self.current.record)
+            table.advance()
+
+    def finish_game(self) -> None:
+        current = self.current
+        if current is None:
+            raise WebError("没有进行中的排位牌局", status=409)
+        session = self.session
+        table = self.table
+        match = current.match
+        scheduled = current.scheduled
+        current.record["final_scores"] = list(match.state.scores)
+        trace = build_trace(
+            session.rules,
+            seed=scheduled.seed,
+            human_seat=scheduled.seat,
+            players=session.player_labels(scheduled),
+            created_at=session.created_at,
+            **current.record,
+        )
+        path = save_trace(
+            session.directory
+            / trace_filename(
+                scheduled.index, scheduled.seed, scheduled.seat, scheduled.opponent.id
+            ),
+            trace,
+        )
+        rec = session.commit_game(
+            scheduled,
+            scores=trace["final_scores"],
+            trace=trace,
+            trace_path=path,
+        )
+        self.current = None
+        table.trace_path = str(path)
+
+        newly = table.profile_store.record_game_outcome(
+            won=(rec.result == "win"),
+            draw=(rec.result == "draw"),
+            human_score=int(rec.scores[rec.seat]),
+            num_players=session.rules.num_players,
+            hand_size=session.rules.hand_size,
+            opponent_id=scheduled.opponent.id,
+            opponent_mu=scheduled.opponent.mu,
+            opponent_is_universal=table._is_universal_spec(scheduled.opponent.spec),
+            is_ranked=True,
+        )
+        table.newly_unlocked = newly
+        if session.stopped_reason is not None:
+            self.finish(session.stopped_reason)
+        else:
+            table.phase = "round_over"
+
+    def abandon_current(self) -> None:
+        with self.table.lock:
+            self.current = None
+
+    def finish(self, reason: str) -> None:
+        with self.table.lock:
+            report = self.session.finish(reason)
+            self.table.report = report
+            self.table.stopped_reason = reason
+            self.finished = True
+            if report is not None:
+                h = report["human"]
+                more = self.table.profile_store.update_career_rank(
+                    mu=float(h["mu"]),
+                    sigma=float(h["sigma"]),
+                    ci_half_width=float(h["ci_half_width"]),
+                    games_played=int(h["total_career_games"]),
+                    preset=str(report.get("preset") or "quick"),
+                )
+                seen_ids = {a["id"] for a in self.table.newly_unlocked}
+                for a in more:
+                    if a["id"] not in seen_ids:
+                        self.table.newly_unlocked.append(a)
             self.table.phase = "session_over"

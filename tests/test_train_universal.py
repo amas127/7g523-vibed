@@ -111,16 +111,32 @@ def test_train_universal_cohort_rotation_and_eviction(tmp_path) -> None:
 
 
 def test_train_universal_default_args() -> None:
+    from seven523.universal import core_nh_tables, stratified_nh_weights
+
     ns = parse_args([])
     assert ns.nh_tables == "core"
+    assert ns.total_timesteps == 150_000_000
+    assert (ns.snapshot_interval, ns.log_interval) == (200, 50)
     assert ns.compile is True
     assert (ns.num_envs, ns.num_steps, ns.num_minibatches) == (256, 64, 8)
-    assert ns.learning_rate == 8e-4
+    assert (ns.learning_rate, ns.lr_floor, ns.ent_coef) == (8e-4, 2e-5, 0.01)
+    assert (ns.event_dim, ns.opp_dim, ns.act_dim) == (64, 128, 64)
+    assert ns.nh_table_weights == "sqrt_n"
     assert ns.belief_aux_coef == 0.15
     assert ns.reward_shaping == "arcsin_nzs"
     assert ns.arcsin_mix == 0.5
     assert ns.self_play_refresh == 25
     assert (ns.league_snapshot_every, ns.league_cohort_size, ns.league_cohort_rotate) == (30, 0, 20)
+
+    core = core_nh_tables()
+    w_sqrt = stratified_nh_weights(core, "sqrt_n")
+    w_lin = stratified_nh_weights(core, "linear_n")
+    w_uni = stratified_nh_weights(core, "uniform")
+    assert abs(float(w_sqrt.sum()) - 1.0) < 1e-12
+    assert abs(float(w_lin.sum()) - 1.0) < 1e-12
+    assert abs(float(w_uni.sum()) - 1.0) < 1e-12
+    # 2p share increases monotonically: linear_n (2/9) < sqrt_n < uniform (1/3)
+    assert float(w_lin[:5].sum()) < float(w_sqrt[:5].sum()) < float(w_uni[:5].sum())
 
 
 def test_persistent_league_never_swaps_mid_episode_opponent() -> None:

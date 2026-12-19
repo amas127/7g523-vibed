@@ -1499,7 +1499,6 @@ class UniversalPolicyBank:
         m0 = self.models[0]
         self.act_fn = {"silu": F.silu, "relu": F.relu, "gelu": F.gelu}[m0.activation]
         self._tpl_cache: dict[tuple[int, int], tuple[Any, ...]] = {}
-        self._versions: list[tuple[int, int]] = [self._model_version(m) for m in self.models]
 
         if self.num_models == 1:
             return
@@ -1579,18 +1578,11 @@ class UniversalPolicyBank:
             self.dir_w = None
             self.dir_b = None
 
-    @staticmethod
-    def _model_version(model: UniversalAgent) -> tuple[int, int]:
-        return (int(model.event_mlp[0].weight._version), int(model.critic.weight._version))
-
     @torch.no_grad()
     def sync_dirty_models(self) -> None:
-        """Refresh only slots whose underlying parameter version changed."""
+        """Refresh all stacked model slots in-place (~0.4ms/update; immune to fused-Adam _version=0)."""
         for idx, m in enumerate(self.models):
-            ver = self._model_version(m)
-            if ver != self._versions[idx]:
-                self.refresh_model(idx, m)
-                self._versions[idx] = ver
+            self.refresh_model(idx, m)
 
     @torch.no_grad()
     def refresh_model(self, idx: int, model: UniversalAgent) -> None:
