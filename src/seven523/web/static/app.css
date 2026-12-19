@@ -165,9 +165,6 @@ small { color: var(--ink-muted); }
   font-size: clamp(11px, 1.25vh, 12px);
 }
 .modebar .spacer { flex: 1; min-width: 8px; }
-.score-chip { font-variant-numeric: tabular-nums; }
-.modebar .score-chip { font-size: clamp(11.5px, 1.35vh, 13px); padding: 3px clamp(8px, 0.9vw, 11px); }
-.modebar .score-chip b { font-size: 1.35em; margin-left: 3px; }
 
 .race-meter {
   display: flex; align-items: center; gap: clamp(6px, 0.8vw, 10px);
@@ -799,26 +796,12 @@ small { color: var(--ink-muted); }
   font-weight: 700; font-size: 13.5px;
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%;
 }
-.opp-card .mu { font-variant-numeric: tabular-nums; color: #ffe082; font-size: 12.5px; font-weight: 600; }
-.opp-card .mu-row { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; margin-top: 2px; }
-.opp-card .mu-pill {
-  display: inline-flex; align-items: center; gap: 3px;
-  padding: 2px 7px; border-radius: 6px; font-size: 11px; font-weight: 600;
-  font-variant-numeric: tabular-nums; white-space: nowrap;
-}
-.opp-card .mu-pill.raw { background: rgba(244, 197, 83, 0.14); color: #ffe082; border: 1px solid rgba(244, 197, 83, 0.34); }
-.opp-card .mu-pill.search { background: rgba(121, 204, 255, 0.14); color: #a7deff; border: 1px solid rgba(121, 204, 255, 0.34); }
 .opp-card .tag {
   font-size: 11px; color: var(--ink-muted);
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%;
 }
 .opp-card .mu-bar { height: 4px; border-radius: 999px; background: rgba(255, 255, 255, 0.1); overflow: hidden; margin-top: 3px; }
 .opp-card .mu-bar > i { display: block; height: 100%; background: linear-gradient(90deg, #5ce09e, var(--gold)); border-radius: 999px; }
-
-.custom-ckpt-row {
-  display: flex; gap: 8px; align-items: center; margin-top: 10px;
-}
-.custom-ckpt-row input { max-width: none; flex: 1; }
 
 .field { margin: 14px 0; }
 .field:first-child { margin-top: 0; }
@@ -853,22 +836,6 @@ input[type="text"]:focus, input[type="number"]:focus, input[type="password"]:foc
   border-color: var(--gold);
   box-shadow: 0 0 0 3px rgba(244, 197, 83, 0.18);
 }
-.search-row { display: flex; gap: 10px; flex-wrap: wrap; margin-bottom: 8px; }
-.search-row input { max-width: 110px; }
-
-/* Collapsible technical details */
-details.tech-note {
-  margin-top: 18px; border-radius: 13px;
-  border: 1px solid rgba(255, 255, 255, 0.1);
-  background: rgba(0, 0, 0, 0.22); padding: 10px 14px; font-size: 12.5px;
-}
-details.tech-note summary {
-  cursor: pointer; color: var(--ink-muted); font-weight: 600; list-style: none;
-  display: flex; align-items: center; gap: 8px;
-}
-details.tech-note summary::-webkit-details-marker { display: none; }
-details.tech-note .tech-body { margin-top: 10px; color: var(--ink-muted); line-height: 1.65; }
-
 .hint-note {
   margin-top: 12px; padding: 10px 14px; border-radius: 12px; font-size: 12.5px;
   background: rgba(244, 197, 83, 0.09); border: 1px solid rgba(244, 197, 83, 0.3);
@@ -1059,69 +1026,16 @@ table.games td { padding: 7px 8px; border-bottom: 1px solid rgba(255, 255, 255, 
   .va .va-felt { min-height: 200px; }
 }
 
-/* -- Universal (N, H) pre-game settings tuner ----------------------------- */
-.univ-panel {
-  border-color: rgba(244, 197, 83, 0.34);
-  background: linear-gradient(160deg, rgba(13, 56, 39, 0.72), rgba(7, 25, 18, 0.86));
-}
-.preset-pills {
-  display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px;
-}
-.preset-pill {
-  padding: 5px 10px; border-radius: 999px; font-size: 12px; font-weight: 600;
-  border: 1px solid rgba(255, 255, 255, 0.16); background: rgba(255, 255, 255, 0.05);
-  color: var(--ink-muted); transition: all 0.12s ease;
-}
-.preset-pill:hover { background: rgba(255, 255, 255, 0.13); color: var(--ink); }
-.preset-pill.on {
-  background: var(--gold-soft); border-color: rgba(244, 197, 83, 0.65); color: #ffe28a;
-}
-.preset-pill.ood { border-color: rgba(121, 204, 255, 0.32); }
-.preset-pill.ood.on {
-  background: var(--sky-soft); border-color: rgba(121, 204, 255, 0.72); color: #bce6ff;
-}
-.slider-row {
-  display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: 8px;
-}
-.slider-row input[type="range"] {
-  width: 100%; accent-color: var(--gold); cursor: pointer;
-}
-.slider-val {
-  min-width: 48px; text-align: center; font-weight: 800; color: var(--gold);
-  font-variant-numeric: tabular-nums; font-size: 14px;
-}
-.rule-chips {
-  display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px;
-}
-.opp-card .mu-pill.univ {
-  background: rgba(92, 224, 158, 0.14); border: 1px solid rgba(92, 224, 158, 0.42);
-  color: #8cf0bc; font-size: 10.5px; padding: 1px 6px; border-radius: 999px;
-}
-.opp-card .mu-pill.classic-only {
-  background: rgba(255, 255, 255, 0.06); border: 1px solid rgba(255, 255, 255, 0.14);
-  color: var(--ink-dim); font-size: 10.5px; padding: 1px 6px; border-radius: 999px;
-}
-
-/* -- Multi-player (N=3..10) & large-hand (H=10..27) table ----------------- */
+/* -- Multi-player (N=3..4) table ------------------------------------------ */
 .opp-strip {
   display: flex; flex-wrap: wrap; justify-content: center; gap: clamp(6px, 0.8vw, 10px);
   width: 100%; max-width: 100%;
-}
-.opp-strip.crowd {
-  display: grid; grid-template-columns: repeat(auto-fit, minmax(128px, 1fr)); gap: 6px;
 }
 .va .seat-box.compact {
   padding: 5px 10px; gap: 8px; border-radius: 12px;
 }
 .va .seat-box.compact .seat-score b { font-size: clamp(15px, 2vh, 20px); }
 .va .seat-box.compact .oppo-cards .card { --cw: 22px; }
-.va .seat-box.micro {
-  padding: 4px 8px; gap: 6px; border-radius: 10px; min-width: 0;
-}
-.va .seat-box.micro .seat-score { padding-right: 6px; }
-.va .seat-box.micro .seat-score b { font-size: 15px; }
-.va .seat-box.micro .who { font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; }
-.va .seat-box.micro .meta { font-size: 10.5px; }
 .standings-pill {
   display: inline-flex; align-items: center; gap: 8px;
   padding: 3px 11px; border-radius: 999px; font-size: 12px; font-variant-numeric: tabular-nums;
@@ -1129,10 +1043,6 @@ table.games td { padding: 7px 8px; border-bottom: 1px solid rgba(255, 255, 255, 
 }
 .standings-pill b { color: var(--gold); }
 .va .va-myhand { max-width: calc(100vw - 140px); overflow-x: auto; padding-bottom: 2px; }
-.va .va-myhand .hand.hand-dense .card { --cw: clamp(46px, min(9.2vh, 6.4vw), 78px); }
-.va .va-myhand .hand.hand-dense .card + .card { margin-left: calc(var(--cw) * -0.42); }
-.va .va-myhand .hand.hand-ultra .card { --cw: clamp(38px, min(7.8vh, 5.2vw), 60px); }
-.va .va-myhand .hand.hand-ultra .card + .card { margin-left: calc(var(--cw) * -0.50); }
 .result-card .scores .score-row-item { display: flex; flex-direction: column; align-items: center; gap: 2px; }
 .result-card .scores .score-row-item.is-me { border-color: rgba(244, 197, 83, 0.6); background: var(--gold-soft); }
 .result-card .scores .score-rank { font-size: 11px; color: var(--ink-muted); }
@@ -1146,10 +1056,19 @@ table.games td { padding: 7px 8px; border-bottom: 1px solid rgba(255, 255, 255, 
   box-shadow: var(--shadow-md);
 }
 .career-sep { color: var(--ink-dim); font-weight: 400; }
-.rank-inline-status {
-  display: flex; align-items: center; gap: 14px; margin-bottom: 16px;
-  padding-bottom: 14px; border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+.rank-lobby { display: flex; flex-direction: column; gap: 14px; }
+.rank-lobby-head { display: flex; align-items: center; gap: 16px; }
+.rank-lobby-info { flex: 1; min-width: 0; }
+.rank-score-row { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; margin-top: 2px; }
+.rank-score-big {
+  font-size: clamp(32px, 5vw, 44px); font-weight: 800; line-height: 1.05;
+  color: var(--gold); font-variant-numeric: tabular-nums;
 }
+.rank-score-big.muted { color: var(--ink-dim); }
+.rank-score-ci { font-size: 13.5px; color: var(--ink-muted); font-variant-numeric: tabular-nums; }
+.rank-progress-wrap { display: flex; flex-direction: column; gap: 4px; }
+.rank-progress-cap { font-size: 12px; color: var(--ink-muted); }
+.rank-lobby-stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
 .result-meta { margin: 4px 0 12px; font-size: 13.5px; color: var(--ink-muted); }
 .empty-note { padding: 14px 4px; font-size: 13px; color: var(--ink-muted); line-height: 1.6; }
 .muted-cell { color: var(--ink-muted); }

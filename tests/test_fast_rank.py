@@ -142,47 +142,83 @@ def test_fast_rank_extend_and_career_continuation(tmp_path: Path) -> None:
 def test_profile_store_persistence_and_achievements(tmp_path: Path) -> None:
     p = tmp_path / "profile.json"
     store = ProfileStore(p)
-    assert len(ACHIEVEMENTS) == 10
+    assert len(ACHIEVEMENTS) == 8
 
-    unlocked = store.record_game_outcome(
+    # A 3-player 85-point win vs lv5 should only unlock first_win.
+    unlocked_partial = store.record_game_outcome(
         won=True,
         draw=False,
         human_score=85,
-        num_players=5,
+        num_players=3,
         hand_size=7,
-        opponent_id="lv8",
-        opponent_mu=273.2,
+        opponent_id="lv5",
+        opponent_mu=265.3,
+        opponent_is_universal=True,
+        is_ranked=True,
+    )
+    assert {a["id"] for a in unlocked_partial} == {"first_win"}
+
+    # A 4-player 100-point win vs lv6 unlocks high_score_100, beat_universal_150m, multiplayer_win.
+    unlocked = store.record_game_outcome(
+        won=True,
+        draw=False,
+        human_score=100,
+        num_players=4,
+        hand_size=7,
+        opponent_id="lv6",
+        opponent_mu=274.6,
         opponent_is_universal=True,
         is_ranked=True,
     )
     ids = {a["id"] for a in unlocked}
-    assert {
-        "first_win",
-        "high_score_80",
-        "beat_master",
-        "beat_universal_150m",
-        "multiplayer_win",
-        "ood_explorer",
-    } <= ids
+    assert ids == {"high_score_100", "beat_universal_150m", "multiplayer_win"}
 
-    rank_unlocks = store.update_career_rank(
-        mu=230.0, sigma=28.0, ci_half_width=54.9, games_played=4, preset="quick"
+    # Streak milestones: 5 wins -> streak_5, 10 wins -> streak_10.
+    streak_ids: set[str] = set()
+    for _ in range(3):
+        res = store.record_game_outcome(
+            won=True, draw=False, human_score=60, num_players=2, hand_size=7,
+            opponent_id="lv3", opponent_mu=218.0,
+        )
+        streak_ids.update(a["id"] for a in res)
+    assert streak_ids == {"streak_5"}
+    for _ in range(5):
+        res = store.record_game_outcome(
+            won=True, draw=False, human_score=60, num_players=2, hand_size=7,
+            opponent_id="lv3", opponent_mu=218.0,
+        )
+        streak_ids.update(a["id"] for a in res)
+    assert streak_ids == {"streak_5", "streak_10"}
+
+    # Immortal tier requires mu >= 250.
+    rank_below = store.update_career_rank(
+        mu=240.0, sigma=28.0, ci_half_width=54.9, games_played=4, preset="single"
     )
-    assert {a["id"] for a in rank_unlocks} == {"ranked_placed", "tier_diamond"}
+    assert rank_below == []
+
+    rank_immortal = store.update_career_rank(
+        mu=250.0, sigma=25.0, ci_half_width=49.0, games_played=5, preset="single"
+    )
+    assert {a["id"] for a in rank_immortal} == {"tier_immortal"}
+
+    rank_legend = store.update_career_rank(
+        mu=275.0, sigma=22.0, ci_half_width=43.1, games_played=6, preset="single"
+    )
+    assert {a["id"] for a in rank_legend} == {"tier_legend"}
 
     saved = store.save_rank_snapshot(
-        mu=230.0, sigma=28.0, ci_half_width=54.9, games_played=4, wins=3, losses=1
+        mu=275.0, sigma=22.0, ci_half_width=43.1, games_played=6, wins=5, losses=1
     )
     assert len(saved["saved_scores"]) == 1
-    assert saved["peak_mu"] == pytest.approx(230.0)
+    assert saved["peak_mu"] == pytest.approx(275.0)
 
     store.set_player_name("雀圣")
     # Reload from disk
     reloaded = ProfileStore(p).to_dict()
     assert reloaded["player_name"] == "雀圣"
-    assert reloaded["current_rank"]["mu"] == pytest.approx(230.0)
+    assert reloaded["current_rank"]["mu"] == pytest.approx(275.0)
     assert len(reloaded["saved_scores"]) == 1
-    assert "beat_universal_150m" in reloaded["achievements"]
+    assert len(reloaded["achievements"]) == 8
 
     # Reset clears cleanly
     empty = store.reset()

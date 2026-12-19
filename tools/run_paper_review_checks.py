@@ -4023,7 +4023,7 @@ def _end_to_end_pipeline_invariance_7g523(
 ) -> dict[str, Any]:
     """Verify bit-exact equality across FastCVecEnv.step, obs_v5, oracle_110, critic value, and GAE."""
     from seven523.fastenv import FastCVecEnv
-    from seven523.policies import RandomPolicy
+    from seven523.policies import RandomBot
     from seven523.networks import _build_card_action_tables
 
     ckpt = find_run_checkpoint(run_dir, "F1_full", steps, 1)
@@ -4035,8 +4035,8 @@ def _end_to_end_pipeline_invariance_7g523(
     act_elig = tables["act_suit_eligible"].numpy()
 
     def _make_pair(seed: int) -> tuple[FastCVecEnv, FastCVecEnv]:
-        opp_a = [[RandomPolicy(seed=900 + seed), RandomPolicy(seed=900 + seed)]]
-        opp_b = [[RandomPolicy(seed=900 + seed), RandomPolicy(seed=900 + seed)]]
+        opp_a = [[RandomBot(random.Random(900 + seed)), RandomBot(random.Random(900 + seed))]]
+        opp_b = [[RandomBot(random.Random(900 + seed)), RandomBot(random.Random(900 + seed))]]
         ea = FastCVecEnv(DEFAULT_RULES, learner=0, opponents=opp_a, seed=seed)
         eb = FastCVecEnv(DEFAULT_RULES, learner=0, opponents=opp_b, seed=seed)
         return ea, eb
@@ -4057,8 +4057,8 @@ def _end_to_end_pipeline_invariance_7g523(
                 if not (np.array_equal(obs_a, obs_b) and np.array_equal(ora_a, ora_b)):
                     ep_ok = False
                     break
-                ma = ea.action_masks()
-                mb = eb.action_masks()
+                ma = ea.mask_buf
+                mb = eb.mask_buf
                 if not np.array_equal(ma, mb):
                     ep_ok = False
                     break

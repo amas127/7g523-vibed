@@ -9,34 +9,18 @@
 const SUIT_BY_LABEL = { "♦": 0, "♣": 1, "♥": 2, "♠": 3 };
 const PROFILE_STORAGE_KEY = "seven523.profile.v1";
 
-const DEFAULT_UNIVERSAL_PRESETS = [
-  { id: "2x7", label: "经典 2×7", num_players: 2, hand_size: 7, ood: false },
-  { id: "3x7", label: "三人 3×7", num_players: 3, hand_size: 7, ood: false },
-  { id: "4x7", label: "四人 4×7", num_players: 4, hand_size: 7, ood: false },
-  { id: "5x7", label: "五人 5×7", num_players: 5, hand_size: 7, ood: true },
-  { id: "6x7", label: "六人 6×7", num_players: 6, hand_size: 7, ood: true },
-  { id: "2x27", label: "全牌 2×27", num_players: 2, hand_size: 27, ood: true },
-  { id: "10x5", label: "十人 10×5", num_players: 10, hand_size: 5, ood: true },
-];
-
 const S = {
   cfg: null,
-  checkpoints: [],
   profile: null,
   snap: null,
   screen: "home",
   setup: {
-    opponent: "random",
-    customSpec: "",
-    customLabel: "",
-    customInput: "",
+    opponent: "lv6",
     numPlayers: 2,
     handSize: 7,
     seat: -1, // -1 = random seat
     seed: "",
     usePrior: true,
-    useSearch: false,
-    search: null,
     estimate: false,
     rankContinue: true,
     playerNameDraft: "",
@@ -121,14 +105,6 @@ function applyAccountPayload(data) {
   S.setup.rankContinue = Boolean(S.profile && S.profile.current_rank);
 }
 
-function isClassicTable(n, h) {
-  return Number(n) === 2 && Number(h) === 7;
-}
-
-function maxHandForPlayers(_n) {
-  return 9;
-}
-
 function isRandomSpec(spec) {
   return !spec || spec === "random";
 }
@@ -138,42 +114,6 @@ function isUniversalOpponent(entry) {
   if (isRandomSpec(entry.spec)) return true;
   if (entry.universal === true) return true;
   return false;
-}
-
-function isCustomSpecUniversal(spec) {
-  if (!spec || spec === "random") return true;
-  const found = (S.checkpoints || []).find((c) => c.spec === spec);
-  if (found && typeof found.universal === "boolean") return found.universal;
-  return /univ/i.test(spec);
-}
-
-function isSelectedSearchable() {
-  const search = S.cfg && S.cfg.search;
-  if (!search) return false;
-  if (S.setup.customSpec) {
-    const found = (S.checkpoints || []).find((c) => c.spec === S.setup.customSpec);
-    if (found && typeof found.searchable === "boolean") return found.searchable;
-    if (isCustomSpecUniversal(S.setup.customSpec)) return false;
-    if (isNpzSpec(S.setup.customSpec) && !search.supports_npz) return false;
-    return true;
-  }
-  const activeGroup = selectedModelGroup();
-  if (!activeGroup || activeGroup.anchor) return false;
-  if (activeGroup.search) return true;
-  if (activeGroup.raw && typeof activeGroup.raw.searchable === "boolean") {
-    return activeGroup.raw.searchable;
-  }
-  return !isUniversalOpponent(activeGroup.raw);
-}
-
-function pickBestUniversalOpponent() {
-  const opps = (S.cfg && S.cfg.opponents) || [];
-  const uOpps = opps.filter((o) => isUniversalOpponent(o) && isSpecPlayable(o.spec, o.anchor));
-  if (uOpps.length) {
-    return uOpps.reduce((best, cur) => (Number(cur.mu || 0) > Number(best.mu || 0) ? cur : best), uOpps[0]);
-  }
-  const uLocal = (S.checkpoints || []).find((c) => c.universal && isSpecPlayable(c.spec, false));
-  return uLocal || opps.find((o) => isRandomSpec(o.spec)) || opps[0] || null;
 }
 
 function formatDeltaBadge(delta) {
@@ -235,20 +175,6 @@ function toast(message, ok) {
 
 function round2(value) { return Math.round(Number(value)); }
 
-function defaultSearch(search) {
-  const out = {};
-  const options = (search && search.options) || {};
-  Object.keys(options).forEach((key) => { out[key] = options[key].default; });
-  return out;
-}
-
-function baseCkptPath(spec) {
-  if (!spec) return null;
-  if (spec.startsWith("ckpt:")) return spec.slice(5);
-  if (spec.startsWith("rolloutt:")) return spec.slice(9);
-  return null;
-}
-
 function oppLabel(entryOrId) {
   if (!entryOrId) return "";
   if (typeof entryOrId === "object") {
@@ -260,126 +186,10 @@ function oppLabel(entryOrId) {
   return (found && found.label) || id;
 }
 
-function unifiedLadderModels() {
-  const opps = (S.cfg && S.cfg.opponents) || [];
-  const byKey = new Map();
-  const order = [];
-  opps.forEach((entry) => {
-    const spec = entry.spec || "";
-    const isSearch = spec.startsWith("rolloutt:");
-    const ckpt = baseCkptPath(spec);
-    // If a search rung has its own explicit player-facing label (e.g. "Lv.7 地狱"),
-    // render it as its own top-level difficulty card instead of merging it
-    // under the raw model's card.
-    const standaloneLabelledSearch = isSearch && Boolean(entry.label);
-    const key = ckpt && !standaloneLabelledSearch ? `ckpt:${ckpt}` : `id:${entry.id}`;
-    let group = byKey.get(key);
-    if (!group) {
-      group = {
-        key,
-        id: entry.id,
-        label: entry.label || entry.id,
-        raw: null,
-        search: null,
-        anchor: Boolean(entry.anchor),
-      };
-      byKey.set(key, group);
-      order.push(group);
-    }
-    if (isSearch) {
-      // Keep the highest-mu search variant if multiple exist for the same ckpt.
-      if (!group.search || Number(entry.mu || 0) >= Number(group.search.mu || 0)) {
-        group.search = entry;
-        if (!group.raw) {
-          group.label = entry.label || entry.id.replace(/^search_/, "");
-        }
-      }
-    } else {
-      group.raw = entry;
-      group.id = entry.id;
-      group.label = entry.label || entry.id;
-      if (entry.anchor) group.anchor = true;
-    }
-  });
-  order.forEach((g) => {
-    if (!g.raw && g.search) {
-      g.id = g.search.id.replace(/^search_/, "");
-      g.label = g.search.label || g.id;
-    }
-    g.maxMu = Math.max(
-      g.raw ? Number(g.raw.mu || 0) : -Infinity,
-      g.search ? Number(g.search.mu || 0) : -Infinity,
-      0
-    );
-  });
-  order.sort((a, b) => b.maxMu - a.maxMu);
-  return order;
-}
-
-function selectedModelGroup() {
-  if (S.setup.customSpec) return null;
-  const groups = unifiedLadderModels();
-  return groups.find(
-    (g) =>
-      (g.raw && g.raw.id === S.setup.opponent) ||
-      (g.search && g.search.id === S.setup.opponent)
-  ) || null;
-}
-
-function applyPinnedSearch(opponentId) {
-  const search = S.cfg && S.cfg.search;
-  if (!search) return;
-  const groups = unifiedLadderModels();
-  const group = groups.find(
-    (g) =>
-      (g.raw && g.raw.id === opponentId) ||
-      (g.search && g.search.id === opponentId)
-  );
-  const pinned =
-    (group && group.search && group.search.search_config) ||
-    ((S.cfg.opponents || []).find((entry) => entry.id === opponentId) || {}).search_config;
-  if (!pinned) return;
-  const options = search.options || {};
-  const next = { ...(S.setup.search || defaultSearch(search)) };
-  ["trunc_ply", "rollout_k", "outcome_blend"].forEach((key) => {
-    if (pinned[key] != null && options[key]) next[key] = Number(pinned[key]);
-  });
-  S.setup.search = next;
-}
-
-function sameSearch(a, b) {
-  if (!a || !b) return false;
-  const keys = Object.keys(a).filter((key) => typeof a[key] === "number");
-  if (!keys.length) return false;
-  return keys.every((key) => Number(a[key]) === Number(b[key]));
-}
-
-function searchLabel(search) {
-  if (!search) return "";
-  const t = Number(search.trunc_ply) === 0 ? "全量" : `t=${search.trunc_ply}`;
-  const beta = Number(search.outcome_blend) > 0 ? ` · β=${search.outcome_blend}` : "";
-  const endgame = Number(search.endgame) > 0 ? " · 终局精确" : "";
-  return `${t} · K=${search.rollout_k}${beta}${endgame}`;
-}
-
 function fmtSigned(value, digits) {
   if (value == null || Number.isNaN(Number(value))) return "—";
   const number = Number(value);
   return (number > 0 ? "+" : "") + number.toFixed(digits == null ? 1 : digits);
-}
-
-function signCounts(sign) {
-  if (!sign) return "—";
-  return `好 ${sign.improved || 0} / 平 ${sign.same || 0} / 差 ${sign.worsened || 0}`;
-}
-
-function fmtCi(interval) {
-  if (!interval) return "";
-  return `[${fmtSigned(interval[0])}, ${fmtSigned(interval[1])}]`;
-}
-
-function resultZh(result) {
-  return result === "win" ? "胜" : result === "loss" ? "负" : "平";
 }
 
 function isNpzSpec(spec) {
@@ -395,14 +205,6 @@ function isSpecPlayable(spec, anchor) {
   if (isNpzSpec(spec)) return Boolean(S.cfg && S.cfg.npnet);
   if (anchor && !spec) return true;
   return Boolean(S.cfg && S.cfg.torch);
-}
-
-function bestLocalChampion() {
-  const list = (S.checkpoints || []).filter((c) => Boolean(c.universal) && isSpecPlayable(c.spec, false));
-  if (!list.length) return null;
-  const preferred = list.find((c) => /univ_core_final_150m/i.test(c.id))
-    || list[0];
-  return preferred || null;
 }
 
 function bestManifestOpponent() {
@@ -462,9 +264,8 @@ function handHTML(cards, highlight, extraClass) {
   const ordered = sortHandCards(cards);
   const hl = new Set(highlight || []);
   const sel = new Set(S.selected || []);
-  const denseCls = ordered.length >= 16 ? "hand-ultra" : ordered.length >= 10 ? "hand-dense" : "";
   return (
-    `<div class="hand ${denseCls} ${extraClass || ""}">` +
+    `<div class="hand ${extraClass || ""}">` +
     ordered
       .map((card) =>
         cardHTML(card, {
@@ -579,16 +380,11 @@ function modeBar(snap) {
   const oppBadge = opp
     ? `<span class="badge">${esc(oppLabel(opp))}</span>`
     : "";
-  const searchBadge =
-    snap.search
-      ? `<span class="badge sky">Search · ${esc(searchLabel(snap.search))}</span>`
-      : "";
   return (
     `<div class="modebar">` +
     `<span class="badge gold">${modeLabel}</span>` +
     tableBadge +
     oppBadge +
-    searchBadge +
     `<span class="spacer"></span>` +
     raceMeter(snap) +
     `<button class="btn sm ghost" data-nav="toggle-rules" title="规则与快捷键 (?)">? 规则</button>` +
@@ -605,22 +401,22 @@ function relativeSeatRole(rel, n) {
   return `顺位+${rel}`;
 }
 
-function seatBox(snap, seat, modeCls, roleTag) {
+function seatBox(snap, seat, compact, roleTag) {
   const count = (snap.hand_counts || [])[seat] || 0;
   const last = lastPlayOf(snap, seat);
-  const backsCount = modeCls === "micro" ? 0 : Math.min(count, modeCls === "compact" ? 3 : 7);
+  const backsCount = Math.min(count, compact ? 3 : 7);
   const backs = Array.from({ length: backsCount }, () => `<div class="card back"></div>`).join("");
   const isTurn = snap.current === seat && snap.phase === "human";
   return (
-    `<div class="seat-box ${modeCls || ""} ${isTurn ? "active-turn" : ""}">` +
+    `<div class="seat-box ${compact ? "compact" : ""} ${isTurn ? "active-turn" : ""}">` +
     `<div class="seat-score"><b>${snap.scores[seat]}</b><small>分</small></div>` +
     `<div style="min-width:0">` +
     `<div class="who">${esc(snap.names[seat] || "座位" + seat)}${roleTag ? ` <span class="badge" style="padding:0 5px;font-size:10px">${roleTag}</span>` : ""}</div>` +
     `<div class="meta">余 ${count} 张` +
-    (last && modeCls !== "micro" ? ` · ${esc(last.label)}` : "") +
+    (last ? ` · ${esc(last.label)}` : "") +
     `</div>` +
     `</div>` +
-    (modeCls === "micro" ? "" : revealSlot(snap, seat)) +
+    revealSlot(snap, seat) +
     (backs ? `<div class="oppo-cards">${backs}</div>` : "") +
     `</div>`
   );
@@ -630,16 +426,14 @@ function renderOpponentsBar(snap) {
   const n = Number(snap.num_players || 2);
   const h = Number(snap.human_seat || 0);
   if (n <= 2) {
-    return seatBox(snap, 1 - h, "", "");
+    return seatBox(snap, 1 - h, false, "");
   }
-  const modeCls = n >= 6 ? "micro" : "compact";
-  const stripCls = n >= 6 ? "opp-strip crowd" : "opp-strip";
   const items = [];
   for (let rel = 1; rel < n; rel++) {
     const sIdx = (h + rel) % n;
-    items.push(seatBox(snap, sIdx, modeCls, relativeSeatRole(rel, n)));
+    items.push(seatBox(snap, sIdx, true, relativeSeatRole(rel, n)));
   }
-  return `<div class="${stripCls}">${items.join("")}</div>`;
+  return `<div class="opp-strip">${items.join("")}</div>`;
 }
 
 function drawPile(snap) {
@@ -1283,50 +1077,17 @@ function showcaseFan() {
   return `<div class="hero-fan" aria-hidden="true">${cards.map((c) => cardHTML(c, { size: "small" })).join("")}</div>`;
 }
 
-function searchControls(search) {
-  const options = search.options || {};
-  const t = options.trunc_ply || {};
-  const k = options.rollout_k || {};
-  const blend = options.outcome_blend || null;
-  const endgame = options.endgame || null;
-  const current = S.setup.search || defaultSearch(search);
-  const presets = (search.presets || [])
-    .map((preset, index) =>
-      `<button data-search-preset="${index}" class="${sameSearch(preset, current) ? "on" : ""}">${esc(preset.label)}</button>`
-    )
-    .join("");
-  const blendPresets = (search.blend_presets || [])
-    .map((preset) =>
-      `<button data-search-blend="${esc(preset.outcome_blend)}" class="${blend && Number(current.outcome_blend) === Number(preset.outcome_blend) ? "on" : ""}">${esc(preset.label)}</button>`
-    )
-    .join("");
-  return (
-    `<div class="field"><label>搜索深度（逐局可选）</label>` +
-    `<div class="search-row">` +
-    `<input type="number" id="search-t" min="${t.min}" max="${t.max}" value="${esc(current.trunc_ply)}" title="截断 t（0 = 全量）">` +
-    `<input type="number" id="search-k" min="${k.min}" max="${k.max}" value="${esc(current.rollout_k)}" title="K 个隐藏世界">` +
-    (blend
-      ? `<input type="number" id="search-beta" min="${blend.min}" max="${blend.max}" step="${blend.step || 0.25}" value="${esc(current.outcome_blend)}" title="β：outcome 头拌进截断叶值（0 = 只用 critic）">`
-      : "") +
-    (endgame
-      ? `<label style="display:inline-flex;align-items:center;gap:4px;font-size:12px" title="${esc(endgame.note || "")}"><input type="checkbox" id="search-endgame" ${Number(current.endgame) ? "checked" : ""}> 终局精确解</label>`
-      : "") +
-    `</div>` +
-    (presets ? `<div class="seg" style="margin-right:8px">${presets}</div>` : "") +
-    (blend && blendPresets ? `<div class="seg">${blendPresets}</div>` : "") +
-    `<small>左 = t（${esc(t.note || "")}），中 = K（${esc(k.note || "")}）` +
-    (blend ? `，右 = β（${esc(blend.note || "")}）` : "") + `。</small></div>`
-  );
-}
-
 function renderCareerBanner() {
   const prof = S.profile;
   if (!prof) return "";
   const cr = prof.current_rank;
   const stats = prof.stats || {};
   const activeUser = S.accountState && S.accountState.active_account;
-  const achTotal = (prof.achievement_catalog || []).length || 10;
-  const achDone = Object.keys(prof.achievements || {}).length;
+  const catalog = prof.achievement_catalog || [];
+  const achTotal = catalog.length || 8;
+  const achDone = catalog.length
+    ? catalog.filter((a) => Boolean((prof.achievements || {})[a.id])).length
+    : Object.keys(prof.achievements || {}).length;
   const winRate = stats.games_played ? Math.round((100 * (stats.wins || 0)) / stats.games_played) : 0;
   const tier = (cr && cr.tier) || { icon: "🎯", label: "尚未定级", color: "#ffe28a" };
   const summaryParts = [];
@@ -1357,7 +1118,6 @@ function renderCareerBanner() {
 }
 
 function renderHome() {
-  const plugin = S.cfg && S.cfg.plugin;
   return (
     `<div class="screen"><div class="wrap">` +
     topNav("7鬼523", false) +
@@ -1373,9 +1133,6 @@ function renderHome() {
     `</div>` +
     showcaseFan() +
     `</section>` +
-    (plugin && plugin.error
-      ? `<div class="hint-note bad" style="margin-bottom:16px">插件加载失败，已回退 raw-only：${esc(plugin.error)}</div>`
-      : "") +
     `<div class="mode-cards">` +
     `<button class="mode-card" data-nav="free_setup">` +
     `<div class="mode-head"><h2>自由对战</h2></div>` +
@@ -1399,63 +1156,42 @@ function renderHome() {
 
 function renderFreeSetup() {
   const s = S.setup;
-  const allGroups = unifiedLadderModels();
-  const univGroups = allGroups.filter(
-    (g) => Boolean(g.raw && (isRandomSpec(g.raw.spec) || isUniversalOpponent(g.raw)))
+  const allOpps = ((S.cfg && S.cfg.opponents) || []).slice();
+  const univOpps = allOpps.filter((o) => isUniversalOpponent(o));
+  const opps = (univOpps.length ? univOpps : allOpps).sort(
+    (a, b) => Number(b.mu || 0) - Number(a.mu || 0)
   );
-  const groups = univGroups.length ? univGroups : allGroups;
-  const search = S.cfg && S.cfg.search;
   const nP = Math.max(2, Math.min(4, Number(s.numPlayers || 2)));
   const hS = Math.max(5, Math.min(9, Number(s.handSize || 7)));
-  const isClassic = isClassicTable(nP, hS);
-  const maxMu = Math.max(200, ...groups.map((g) => Number(g.maxMu || 0)));
+  const maxMu = Math.max(200, ...opps.map((o) => Number(o.mu || 0)));
   let hasUnavailableLadder = false;
 
-  const ladderCards = groups
-    .map((group) => {
-      const groupIsRandom = Boolean(
-        !group.search && group.raw && isRandomSpec(group.raw.spec)
-      );
-      const rawPlayable = Boolean(group.raw && isSpecPlayable(group.raw.spec, group.anchor));
-      const searchPlayable = Boolean(group.search && isSpecPlayable(group.search.spec, group.anchor));
-      const groupIsUniv = Boolean(
-        groupIsRandom || (group.raw && isUniversalOpponent(group.raw))
-      );
-      const tableBlocked = !isClassic && !groupIsUniv;
-      const unavailable = (!groupIsRandom && !rawPlayable && !searchPlayable) || tableBlocked;
-      if (!groupIsRandom && !rawPlayable && !searchPlayable) hasUnavailableLadder = true;
-      const primaryId = (group.raw && group.raw.id) || (group.search && group.search.id) || group.id;
-      const selected =
-        !s.customSpec &&
-        ((group.raw && s.opponent === group.raw.id) ||
-          (group.search && s.opponent === group.search.id));
-      const ratingText = groupIsRandom ? "基准" : `评分 ${round2(group.maxMu)}`;
-      const warnText = tableBlocked
-        ? `仅支持 2×7`
-        : unavailable
-          ? "需要安装运行环境"
-          : "";
-      const pct = Math.max(6, Math.min(100, Math.round((100 * Math.max(0, group.maxMu)) / maxMu)));
-      const isTop = group.maxMu >= 260;
+  const ladderCards = opps
+    .map((opp) => {
+      const oppIsRandom = isRandomSpec(opp.spec);
+      const playable = isSpecPlayable(opp.spec, opp.anchor);
+      const unavailable = !oppIsRandom && !playable;
+      if (unavailable) hasUnavailableLadder = true;
+      const selected = s.opponent === opp.id;
+      const mu = Number(opp.mu || 0);
+      const ratingText = oppIsRandom ? "基准" : `评分 ${round2(mu)}`;
+      const pct = Math.max(6, Math.min(100, Math.round((100 * Math.max(0, mu)) / maxMu)));
+      const isTop = mu >= 260;
+      const label = oppLabel(opp);
       return (
-        `<button class="opp-card ${isTop ? "featured" : ""} ${selected ? "selected" : ""}" data-opp="${esc(primaryId)}" title="${esc(group.label || group.id)}" ${unavailable ? "disabled" : ""}>` +
+        `<button class="opp-card ${isTop ? "featured" : ""} ${selected ? "selected" : ""}" data-opp="${esc(opp.id)}" title="${esc(label)}" ${unavailable ? "disabled" : ""}>` +
         `<div class="opp-card-head">` +
-        `<span class="id">${esc(group.label || group.id)}</span>` +
+        `<span class="id">${esc(label)}</span>` +
         `<span class="opp-mu">${ratingText}</span>` +
         `</div>` +
-        (warnText ? `<div class="tag">${warnText}</div>` : "") +
+        (unavailable ? `<div class="tag">需要安装运行环境</div>` : "") +
         `<div class="mu-bar"><i style="width:${pct}%"></i></div>` +
         `</button>`
       );
     })
     .join("");
 
-  const activeGroup = selectedModelGroup();
-  const isAnchorSelected = !s.customSpec && Boolean(activeGroup && activeGroup.raw && isRandomSpec(activeGroup.raw.spec));
-  const canSearch = Boolean(search && isClassic && !isAnchorSelected && isSelectedSearchable());
-  const currentSelectionLabel = s.customSpec
-    ? (s.customLabel || s.customSpec)
-    : (activeGroup ? (activeGroup.label || activeGroup.id) : oppLabel(s.opponent));
+  const currentSelectionLabel = oppLabel(s.opponent);
   const seatButtons = [`<button data-seat="-1" class="${s.seat === -1 ? "on" : ""}">随机</button>`]
     .concat(
       Array.from({ length: nP }, (_, i) =>
@@ -1478,22 +1214,14 @@ function renderFreeSetup() {
     `<button data-estimate="1" class="${s.estimate ? "on" : ""}">开启</button>` +
     `</div><small>对局右侧显示预估得分与胜率参考。</small></div>` +
     `<div class="field"><label>发牌种子（可选）</label>` +
-    `<input type="text" id="seed-input" value="${esc(s.seed)}" placeholder="留空则随机，如 42"></div>` +
-    (canSearch
-      ? `<div class="field"><label>搜索增强（仅 2×7）</label>` +
-        `<div class="seg">` +
-        `<button data-use-search="0" class="${s.useSearch ? "" : "on"}">关闭</button>` +
-        `<button data-use-search="1" class="${s.useSearch ? "on" : ""}">开启</button>` +
-        `</div></div>` +
-        (s.useSearch ? searchControls(search) : "")
-      : "");
+    `<input type="text" id="seed-input" value="${esc(s.seed)}" placeholder="留空则随机，如 42"></div>`;
 
   return (
     `<div class="screen"><div class="wrap">` +
     topNav("自由对战", true) +
     `<div class="setup-grid">` +
     `<div class="setup-card">` +
-    `<div class="section-label"><span>选择对手</span><span class="badge">${groups.length} 档难度</span></div>` +
+    `<div class="section-label"><span>选择对手</span><span class="badge">${opps.length} 档难度</span></div>` +
     `<div class="opp-grid">${ladderCards}</div>` +
     (hasUnavailableLadder ? `<div class="hint-note bad">部分模型需要 PyTorch 运行时，或使用导出的 <code>.npz</code> 模型。</div>` : "") +
     `</div>` +
@@ -1532,21 +1260,60 @@ function renderPlaceSetup() {
     `<input type="text" id="seed-input" value="${esc(s.seed)}" placeholder="留空则随机"></div>`;
 
   const tier = (cr && cr.tier) || {};
+  const stats = (prof && prof.stats) || {};
+  let lobbyHTML = "";
+  if (cr) {
+    const hist = Array.isArray(cr.history) ? cr.history : [];
+    const lastDelta = hist.length >= 2
+      ? Number(hist[hist.length - 1].mu) - Number(hist[hist.length - 2].mu)
+      : null;
+    const allTiers = (S.cfg && S.cfg.rank_tiers) || [];
+    const nextTier = tier.next_mu != null
+      ? allTiers.find((t) => Number(t.min_mu) === Number(tier.next_mu))
+      : null;
+    const gap = tier.next_mu != null ? Math.max(0, Number(tier.next_mu) - Number(cr.mu)) : 0;
+    const progressCap = tier.next_mu != null
+      ? `距离 ${nextTier ? `${esc(nextTier.icon || "")} ${esc(nextTier.label)}` : "下一段位"} 还差 ${gap.toFixed(1)} 分`
+      : "已达最高段位";
+    const peakVal = prof && prof.peak_mu != null ? fmt(prof.peak_mu) : fmt(cr.mu);
+    lobbyHTML =
+      `<div class="rank-lobby">` +
+      `<div class="rank-lobby-head">` +
+      `<div class="tier-crest lg">${esc(tier.icon || "🏅")}</div>` +
+      `<div class="rank-lobby-info">` +
+      `<div class="rank-tier-name" style="color:${esc(tier.color || "#ffe28a")}">${esc(tier.label || "已定级")}</div>` +
+      `<div class="rank-score-row">` +
+      `<span class="rank-score-big">${fmt(cr.mu)}</span>` +
+      `<span class="rank-score-ci">± ${fmt(cr.ci_half_width)}</span>` +
+      (lastDelta != null ? formatDeltaBadge(lastDelta) : "") +
+      `</div></div></div>` +
+      `<div class="rank-progress-wrap">` +
+      `<div class="bar"><i style="width:${Number(tier.progress_pct || 0)}%"></i></div>` +
+      `<div class="rank-progress-cap">${progressCap}</div>` +
+      `</div>` +
+      `<div class="rank-lobby-stats">` +
+      `<div class="career-stat-box"><b>${cr.games_played || 0}</b><span>排位局数</span></div>` +
+      `<div class="career-stat-box"><b>${peakVal}</b><span>历史峰值</span></div>` +
+      `<div class="career-stat-box"><b>${stats.current_streak || 0}</b><span>当前连胜</span></div>` +
+      `</div></div>`;
+  } else {
+    lobbyHTML =
+      `<div class="rank-lobby unranked">` +
+      `<div class="rank-lobby-head">` +
+      `<div class="tier-crest lg">🎯</div>` +
+      `<div class="rank-lobby-info">` +
+      `<div class="rank-tier-name">尚未定级</div>` +
+      `<div class="rank-score-row"><span class="rank-score-big muted">—</span></div>` +
+      `</div></div>` +
+      `<p class="result-meta" style="margin:6px 0 0">完成 1 局即可获得排位分与段位，每局结束自动保存。</p>` +
+      `</div>`;
+  }
   return (
     `<div class="screen"><div class="wrap wrap-narrow">` +
     topNav("排位赛", true) +
     `<div class="setup-card">` +
-    (cr
-      ? `<div class="rank-inline-status">` +
-        `<div class="tier-crest">${esc(tier.icon || "🏅")}</div>` +
-        `<div style="flex:1;min-width:0">` +
-        `<div class="career-title"><span style="color:${esc(tier.color || "#ffe28a")}">${esc(tier.label || "已定级")}</span>` +
-        `<span class="badge gold">排位分 ${fmt(cr.mu)} ± ${fmt(cr.ci_half_width)}</span></div>` +
-        `<div class="career-meta">已打 ${cr.games_played || 0} 局 · 每局结束自动保存</div>` +
-        `</div></div>`
-      : `<div class="section-label"><span>排位赛</span><span class="badge sky">自动匹配对手</span></div>`) +
-    `<p class="result-meta" style="margin:0 0 18px">系统会根据你的表现自动匹配对手，每局结束自动保存段位与排位分，随时可停、随时续打。</p>` +
-    `<button class="btn lg primary btn-block" data-nav="start_ranking" ${S.busy ? "disabled" : ""}>` +
+    lobbyHTML +
+    `<button class="btn lg primary btn-block" data-nav="start_ranking" ${S.busy ? "disabled" : ""} style="margin-top:18px">` +
     `${cr && !s.rankContinue ? "重新定级" : "开始排位"}</button>` +
     advToggleHTML("rank", "高级选项", rankAdvBody) +
     `</div>` +
@@ -1583,7 +1350,6 @@ function renderResult() {
     `<dl class="kv">` +
     `<dt>你的座位</dt><dd>${snap.human_seat} 号位</dd>` +
     `<dt>发牌种子</dt><dd>${snap.seed == null ? "—" : snap.seed}</dd>` +
-    (snap.search ? `<dt>搜索配置</dt><dd>${esc(searchLabel(snap.search))}</dd>` : "") +
     (result.steps ? `<dt>总步数</dt><dd>${result.steps}</dd>` : "") +
     (result.trace_path || snap.trace_path ? `<dt>回放文件</dt><dd><code>${esc(result.trace_path || snap.trace_path)}</code></dd>` : "") +
     `</dl>`;
@@ -1641,10 +1407,6 @@ function renderRankingRound() {
     `</div>` +
     `</div></div></div>`
   );
-}
-
-function renderRound() {
-  return renderRankingRound();
 }
 
 function renderError() {
@@ -1743,7 +1505,7 @@ function renderAccountScreen() {
             (a.has_password ? `<span class="badge gold">🔒</span>` : "") +
             `</div>` +
             `<div class="career-meta">` +
-            `${cr ? esc(tier.label) : "未定级"} · ${a.games_played || 0} 局 (${wr}% 胜) · 成就 ${a.achievements_count || 0}/10` +
+            `${cr ? esc(tier.label) : "未定级"} · ${a.games_played || 0} 局 (${wr}% 胜) · 成就 ${a.achievements_count || 0}/${(prof.achievement_catalog || []).length || 8}` +
             `</div>` +
             `</div>` +
             `<div class="account-card-actions">` +
@@ -1968,7 +1730,7 @@ function screenHTML() {
     case "account": return renderAccountScreen();
     case "game": return renderTable(snap);
     case "result": return renderResult();
-    case "round": return renderRound();
+    case "round": return renderRankingRound();
     case "ranking_summary": return renderRankingSummary();
     case "error": return renderError();
     default: return renderHome();
@@ -2046,21 +1808,9 @@ async function playAction(actionId, suit) {
 async function startFree() {
   const s = S.setup;
   const seed = s.seed === "" ? null : s.seed;
-  const nP = Number(s.numPlayers || 2);
-  const hS = Math.min(maxHandForPlayers(nP), Math.max(5, Number(s.handSize || 7)));
-  const isClassic = isClassicTable(nP, hS);
-  const activeGroup = selectedModelGroup();
-  const canSearch = Boolean(
-    isClassic && S.cfg && S.cfg.search && !(activeGroup && activeGroup.anchor) && isSelectedSearchable()
-  );
-  const useSearch = Boolean(canSearch && s.useSearch);
-  // When playing a unified manifest model, pick the matching raw or search subject id.
-  let opponentId = s.opponent;
-  if (!s.customSpec && activeGroup) {
-    opponentId = useSearch
-      ? (activeGroup.search ? activeGroup.search.id : activeGroup.raw.id)
-      : (activeGroup.raw ? activeGroup.raw.id : activeGroup.search.id);
-  }
+  const nP = Math.max(2, Math.min(4, Number(s.numPlayers || 2)));
+  const hS = Math.max(5, Math.min(9, Number(s.handSize || 7)));
+  const opponentId = s.opponent;
   S.busy = true;
   render();
   try {
@@ -2073,29 +1823,15 @@ async function startFree() {
       seed,
       estimate: Boolean(s.estimate),
     };
-    if (s.customSpec) {
-      payload.custom_spec = s.customSpec;
-      if (s.customLabel) payload.custom_label = s.customLabel;
-    }
-    if (isClassic && S.cfg && S.cfg.search) {
-      payload.use_search = useSearch;
-      if (useSearch && s.search) payload.search = s.search;
-    } else if (!isClassic) {
-      payload.use_search = false;
-    }
     apply(await api("/api/start", payload));
     S.lastStart = {
       mode: "free",
       opponent_id: opponentId,
-      customSpec: s.customSpec,
-      customLabel: s.customLabel,
       numPlayers: nP,
       handSize: hS,
       seat: s.seat,
       seed,
       estimate: s.estimate,
-      useSearch,
-      search: s.search,
     };
   } catch (error) {
     toast(error.message);
@@ -2290,20 +2026,13 @@ function setUniversalTable(nextN, nextH) {
   S.setup.numPlayers = n;
   S.setup.handSize = h;
   if (S.setup.seat >= n) S.setup.seat = -1;
-  if (!isClassicTable(n, h)) {
-    S.setup.useSearch = false;
-  }
 }
 
 async function quickPlay() {
   const top = bestManifestOpponent();
   if (top) {
-    S.setup.customSpec = "";
-    S.setup.customLabel = "";
     S.setup.opponent = top.id;
-    S.setup.useSearch = Boolean(top.spec && top.spec.startsWith("rolloutt:"));
     S.setup.seed = "";
-    applyPinnedSearch(top.id);
     await startFree();
     return;
   }
@@ -2381,28 +2110,9 @@ function bindEvents() {
       render();
       return;
     }
-    const ckptEl = event.target.closest("[data-custom-ckpt]");
-    if (ckptEl) {
-      S.setup.customSpec = ckptEl.dataset.customCkpt;
-      S.setup.customLabel = ckptEl.dataset.customLabel || "";
-      S.setup.customInput = S.setup.customSpec.replace(/^ckpt:/, "");
-      if (!isSelectedSearchable()) S.setup.useSearch = false;
-      render();
-      return;
-    }
     const oppEl = event.target.closest("[data-opp]");
     if (oppEl) {
-      S.setup.customSpec = "";
-      S.setup.customLabel = "";
       S.setup.opponent = oppEl.dataset.opp;
-      const pickedGroup = selectedModelGroup();
-      if (pickedGroup && !pickedGroup.raw && pickedGroup.search) {
-        S.setup.useSearch = true;
-      } else if (pickedGroup && pickedGroup.raw && !pickedGroup.search) {
-        S.setup.useSearch = false;
-      }
-      if (!isSelectedSearchable()) S.setup.useSearch = false;
-      applyPinnedSearch(S.setup.opponent);
       render();
       return;
     }
@@ -2412,33 +2122,9 @@ function bindEvents() {
       render();
       return;
     }
-    const useSearchEl = event.target.closest("[data-use-search]");
-    if (useSearchEl) {
-      S.setup.useSearch = useSearchEl.dataset.useSearch === "1";
-      if (S.setup.useSearch && !S.setup.customSpec) applyPinnedSearch(S.setup.opponent);
-      render();
-      return;
-    }
     const estimateEl = event.target.closest("[data-estimate]");
     if (estimateEl) {
       S.setup.estimate = estimateEl.dataset.estimate === "1";
-      render();
-      return;
-    }
-    const presetEl = event.target.closest("[data-search-preset]");
-    if (presetEl && S.cfg && S.cfg.search) {
-      const preset = (S.cfg.search.presets || [])[Number(presetEl.dataset.searchPreset)] || {};
-      const current = S.setup.search || {};
-      const next = { trunc_ply: preset.trunc_ply, rollout_k: preset.rollout_k };
-      if (preset.outcome_blend != null) next.outcome_blend = preset.outcome_blend;
-      else if (current.outcome_blend != null) next.outcome_blend = current.outcome_blend;
-      S.setup.search = next;
-      render();
-      return;
-    }
-    const blendEl = event.target.closest("[data-search-blend]");
-    if (blendEl && S.cfg && S.cfg.search) {
-      S.setup.search = { ...(S.setup.search || {}), outcome_blend: Number(blendEl.dataset.searchBlend) };
       render();
       return;
     }
@@ -2536,7 +2222,6 @@ function bindEvents() {
 
   app.addEventListener("input", (event) => {
     if (event.target.id === "seed-input") S.setup.seed = event.target.value;
-    if (event.target.id === "custom-ckpt-input") S.setup.customInput = event.target.value;
     if (event.target.id === "player-name-input") S.setup.playerNameDraft = event.target.value;
     if (event.target.id === "acct-username") S.accountUI.username = event.target.value;
     if (event.target.id === "acct-password") S.accountUI.password = event.target.value;
@@ -2544,28 +2229,6 @@ function bindEvents() {
     if (event.target.id === "acct-cur-pw") S.accountUI.curPassword = event.target.value;
     if (event.target.id === "acct-new-pw") S.accountUI.newPassword = event.target.value;
     if (event.target.id === "acct-import-guest") S.accountUI.importGuest = Boolean(event.target.checked);
-    if (event.target.id === "univ-n-slider") {
-      setUniversalTable(Number(event.target.value), S.setup.handSize);
-      render();
-    }
-    if (event.target.id === "univ-h-slider") {
-      setUniversalTable(S.setup.numPlayers, Number(event.target.value));
-      render();
-    }
-    if (S.cfg && S.cfg.search && S.setup.search) {
-      if (event.target.id === "search-t" && event.target.value !== "") {
-        S.setup.search.trunc_ply = Number(event.target.value);
-      }
-      if (event.target.id === "search-k" && event.target.value !== "") {
-        S.setup.search.rollout_k = Number(event.target.value);
-      }
-      if (event.target.id === "search-beta" && event.target.value !== "") {
-        S.setup.search.outcome_blend = Number(event.target.value);
-      }
-      if (event.target.id === "search-endgame") {
-        S.setup.search.endgame = event.target.checked ? 1 : 0;
-      }
-    }
   });
 
   document.addEventListener("keydown", (event) => {
@@ -2702,30 +2365,12 @@ function onNav(nav) {
     case "reset-profile":
       resetProfile();
       break;
-    case "apply-custom-ckpt": {
-      const raw = (S.setup.customInput || "").trim();
-      if (!raw) {
-        toast("请输入 checkpoint 路径，例如 runs/innov_exp/.../agent.pt");
-        return;
-      }
-      S.setup.customSpec = raw.startsWith("ckpt:") ? raw : `ckpt:${raw}`;
-      const clean = S.setup.customSpec.replace(/^ckpt:/, "").split("/").slice(-2, -1)[0] || "custom";
-      S.setup.customLabel = clean.split("__", 1)[0];
-      if (!isSelectedSearchable()) S.setup.useSearch = false;
-      toast(`已选中自定义模型：${S.setup.customLabel}`, true);
-      render();
-      break;
-    }
     case "rematch":
       if (S.lastStart) {
         S.setup.opponent = S.lastStart.opponent_id;
-        S.setup.customSpec = S.lastStart.customSpec || "";
-        S.setup.customLabel = S.lastStart.customLabel || "";
         S.setup.numPlayers = S.lastStart.numPlayers || 2;
         S.setup.handSize = S.lastStart.handSize || 7;
         S.setup.seat = S.lastStart.seat;
-        S.setup.useSearch = Boolean(S.lastStart.useSearch);
-        if (S.lastStart.search) S.setup.search = { ...S.lastStart.search };
       }
       startFree();
       break;
@@ -2776,12 +2421,6 @@ async function boot() {
   } catch (error) {
     toast("无法连接牌桌服务器：" + error.message);
   }
-  try {
-    const ck = await api("/api/checkpoints");
-    S.checkpoints = Array.isArray(ck.checkpoints) ? ck.checkpoints : [];
-  } catch (_err) {
-    S.checkpoints = [];
-  }
   if (S.cfg) {
     if (S.cfg.account_state) {
       S.accountState = S.cfg.account_state;
@@ -2807,26 +2446,14 @@ async function boot() {
     if (S.profile && S.profile.current_rank) {
       S.setup.rankContinue = true;
     }
-    if (Number(S.cfg.proto_version || 0) < 2) {
-      toast("服务端进程较旧（缺 tricks_completed）：请重启 7g523-web；已启用兼容模式");
-    }
-    if (S.cfg.plugin && Number(S.cfg.proto_version || 0) < 6) {
-      S.cfg.plugin = null;
-      toast("服务端进程较旧（无 v6 插件能力）：请重启 7g523-web；已隐藏插件信息");
-    }
     const top = bestManifestOpponent();
     if (top) {
       S.setup.opponent = top.id;
-      S.setup.customSpec = "";
-      S.setup.customLabel = "";
-      S.setup.useSearch = Boolean(top.spec && top.spec.startsWith("rolloutt:"));
     } else {
       const first = (S.cfg.opponents || [])[0];
       S.setup.opponent = first ? first.id : "lv1";
-      S.setup.useSearch = false;
     }
     S.setup.usePrior = Boolean(S.cfg.prior);
-    if (S.cfg.search) S.setup.search = defaultSearch(S.cfg.search);
   }
   render();
 }

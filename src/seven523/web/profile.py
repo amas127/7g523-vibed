@@ -39,25 +39,18 @@ _PBKDF2_ITERS = 120_000
 
 ACHIEVEMENTS: tuple[dict[str, str], ...] = (
     {"id": "first_win", "title": "初露锋芒", "icon": "✨", "desc": "赢得第 1 场对局"},
-    {"id": "ranked_placed", "title": "金榜题名", "icon": "🏅", "desc": "完成首次排位定级"},
-    {"id": "streak_3", "title": "三连胜", "icon": "🔥", "desc": "达成 3 连胜"},
-    {"id": "streak_5", "title": "势不可挡", "icon": "⚡", "desc": "达成 5 连胜"},
-    {"id": "high_score_80", "title": "席卷分牌", "icon": "💰", "desc": "单局得分 ≥ 80 分"},
-    {"id": "beat_master", "title": "力克大师", "icon": "👑", "desc": "击败 μ ≥ 250 的大师级 AI"},
+    {"id": "streak_5", "title": "五连胜", "icon": "🔥", "desc": "达成 5 连胜"},
+    {"id": "streak_10", "title": "势不可挡", "icon": "⚡", "desc": "达成 10 连胜"},
+    {"id": "high_score_100", "title": "席卷分牌", "icon": "💰", "desc": "单局得分 100 分"},
     {
         "id": "beat_universal_150m",
         "title": "弑神者",
         "icon": "🌟",
-        "desc": "击败 Lv.6 万象宗师 / Universal 150M",
+        "desc": "击败 Lv.6 万象宗师",
     },
-    {"id": "multiplayer_win", "title": "多人称王", "icon": "🎲", "desc": "在 3 人及以上牌桌夺冠"},
-    {
-        "id": "ood_explorer",
-        "title": "万象行者",
-        "icon": "🧭",
-        "desc": "在零样本 OOD 牌桌（N ≥ 5 或 H ≥ 10）获胜",
-    },
-    {"id": "tier_diamond", "title": "高段牌手", "icon": "💎", "desc": "排位分突破 μ ≥ 215（钻石及以上）"},
+    {"id": "multiplayer_win", "title": "多人称王", "icon": "🎲", "desc": "在 4 人牌桌夺冠"},
+    {"id": "tier_immortal", "title": "不朽牌手", "icon": "💎", "desc": "排位分突破 250"},
+    {"id": "tier_legend", "title": "传说牌圣", "icon": "⚡", "desc": "排位达到传说牌圣（≥ 275）"},
 )
 
 _ACH_BY_ID = {a["id"]: a for a in ACHIEVEMENTS}
@@ -248,6 +241,9 @@ class ProfileStore:
     def to_dict(self) -> dict[str, Any]:
         with self._lock:
             out = json.loads(json.dumps(self._doc, ensure_ascii=False))
+            out["achievements"] = {
+                k: v for k, v in (out.get("achievements") or {}).items() if k in _ACH_BY_ID
+            }
             out["achievement_catalog"] = list(ACHIEVEMENTS)
             return out
 
@@ -368,25 +364,17 @@ class ProfileStore:
                     st["best_opponent_mu"] = round(float(opponent_mu), 2)
                     st["best_opponent_id"] = str(opponent_id)
                 self._unlock("first_win", newly)
-                if int(st["current_streak"]) >= 3:
-                    self._unlock("streak_3", newly)
                 if int(st["current_streak"]) >= 5:
                     self._unlock("streak_5", newly)
-                if score_val >= 80:
-                    self._unlock("high_score_80", newly)
-                if float(opponent_mu) >= 250.0:
-                    self._unlock("beat_master", newly)
+                if int(st["current_streak"]) >= 10:
+                    self._unlock("streak_10", newly)
+                if score_val >= 100:
+                    self._unlock("high_score_100", newly)
                 opp_l = str(opponent_id).lower()
-                if (
-                    opp_l in ("lv6", "lv8")
-                    or "150m" in opp_l
-                    or (opponent_is_universal and float(opponent_mu) >= 265.0)
-                ):
+                if opp_l == "lv6" or "lv.6" in str(opponent_label or "").lower():
                     self._unlock("beat_universal_150m", newly)
-                if int(num_players) >= 3:
+                if int(num_players) == 4:
                     self._unlock("multiplayer_win", newly)
-                if int(num_players) >= 5 or int(hand_size) >= 10:
-                    self._unlock("ood_explorer", newly)
             elif draw:
                 st["draws"] = int(st["draws"]) + 1
                 t_row["draws"] = int(t_row["draws"]) + 1
@@ -479,9 +467,10 @@ class ProfileStore:
             }
             if self._doc["peak_mu"] is None or mu_f > float(self._doc["peak_mu"]):
                 self._doc["peak_mu"] = mu_f
-            self._unlock("ranked_placed", newly)
-            if mu_f >= 215.0:
-                self._unlock("tier_diamond", newly)
+            if mu_f >= 250.0:
+                self._unlock("tier_immortal", newly)
+            if mu_f >= 275.0:
+                self._unlock("tier_legend", newly)
             self._save()
             return newly
 
@@ -677,7 +666,9 @@ class AccountManager:
             "best_streak": int(stats.get("best_streak") or 0),
             "peak_mu": doc.get("peak_mu"),
             "current_rank": cr,
-            "achievements_count": len(doc.get("achievements") or {}),
+            "achievements_count": sum(
+                1 for k in (doc.get("achievements") or {}) if k in _ACH_BY_ID
+            ),
             "traces_count": len(doc.get("recent_traces") or []),
         }
 
