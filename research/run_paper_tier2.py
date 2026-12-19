@@ -6,7 +6,7 @@ Covers the 4 targeted 20M control arms registered in ``run_paper_ablations.py``:
   - ``C3_combo_only_no_res``: isolates static combo embeddings from post-play residual lookahead
   - ``C4_legal_lambda1``: isolates ``gae_lambda=1.0`` from privileged oracle critic in ``B2``
 
-Training is intended for multi-GPU cloud execution (see ``tools/cloud_run_tier2.sh``);
+Training is intended for multi-GPU cloud execution (see ``research/cloud_run_tier2.sh``);
 paired H2H evaluation and factorial aggregation run locally on CPU.
 """
 
@@ -28,7 +28,7 @@ for _p in (str(_REPO_ROOT), str(_REPO_ROOT / "src")):
 
 from seven523.duel import combine_duel_seeds
 
-from tools.run_paper_ablations import (
+from research.run_paper_ablations import (
     ALL_ARMS,
     E2_ARMS,
     TIER2_ARM_ORDER,
@@ -359,7 +359,7 @@ def run_tier2_eval(
                 per_seed_tel.append(read_metrics_summary(ckpt.parent))
         telemetry[arm_id] = per_seed_tel
 
-    from tools.run_paper_ablations import TIER2_ARMS as _T2_ARMS
+    from research.run_paper_ablations import TIER2_ARMS as _T2_ARMS
 
     arm_set = set(arm_ids)
     bridge_duels: dict[str, Any] = {}

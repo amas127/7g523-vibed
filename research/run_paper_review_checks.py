@@ -54,14 +54,14 @@ from seven523.networks import load_agent
 from seven523.ppo import compute_gae
 from seven523.rules import DEFAULT_RULES
 
-from tools.run_paper_ablations import (
+from research.run_paper_ablations import (
     ALL_ARMS,
     E2_ARMS,
     find_run_checkpoint,
     flatten_h2h_for_train_seed_combine,
 )
-from tools.run_paper_search_study import run_paired_duel_inprocess
-from tools.run_paper_tier2 import student_t_95_ci
+from research.run_paper_search_study import run_paired_duel_inprocess
+from research.run_paper_tier2 import student_t_95_ci
 
 CURVE_METRICS: tuple[str, ...] = (
     "entropy",
@@ -1517,8 +1517,8 @@ def _f1_multiseed_search_replication(
     pairs: int = 80,
 ) -> dict[str, Any]:
     """Replicate rollout + win_first endgame search across the 3 independent F1_full 20M seeds."""
-    from tools.run_paper_search_study import run_paired_duel_inprocess
-    from tools.run_paper_tier2 import student_t_95_ci
+    from research.run_paper_search_study import run_paired_duel_inprocess
+    from research.run_paper_tier2 import student_t_95_ci
 
     deal_seeds = deal_seeds or [0, 1, 2]
     device = torch.device(device_str)
@@ -1862,7 +1862,7 @@ def _second_env_inert_ratio_masking(*, num_seeds: int = 10) -> dict[str, Any]:
     """10-seed PPO validation on KeyDoorParamEnv isolating inert ratio masking."""
     import multiprocessing as mp
     from concurrent.futures import ProcessPoolExecutor
-    from tools.run_paper_tier2 import student_t_95_ci
+    from research.run_paper_tier2 import student_t_95_ci
 
     arms_cfg = (
         ("unmasked_ppo", False, False),
@@ -2281,6 +2281,18 @@ def main(argv: list[str] | None = None) -> int:
             f"[path1_v2_controls] e2e_inv={e2e['exact_episodes']}/{e2e['total_episodes']} | "
             f"done -> {args.out_dir / 'path1_v2_controls.md'}"
         )
+
+    if "path1_v3_polish" in checks:
+        p1v3 = run_path1_v3_polish(
+            run_dir=args.run_dir,
+            out_dir=args.out_dir,
+            steps=args.steps,
+        )
+        print(f"[path1_v3_polish] done -> {args.out_dir / 'path1_v3_polish.md'}")
+
+    if "path1_curves" in checks:
+        run_path1_curves(out_dir=args.out_dir)
+        print(f"[path1_curves] done -> {args.out_dir / 'path1_curves.json'}")
     return 0
 
 
@@ -2842,7 +2854,7 @@ def _direct_search_variant_duels(
     ckpt_path: Path, *, device_str: str = "cuda", deal_seeds: list[int] | None = None, pairs: int = 80
 ) -> dict[str, Any]:
     """Direct paired variant-vs-variant duels on F1_40m (240 common deals)."""
-    from tools.run_paper_search_study import run_paired_duel_inprocess
+    from research.run_paper_search_study import run_paired_duel_inprocess
 
     deal_seeds = deal_seeds or [0, 1, 2]
     device = torch.device(device_str)
@@ -2889,7 +2901,7 @@ def run_path1_experiments(
 ) -> dict[str, Any]:
     import multiprocessing as mp
     from concurrent.futures import ProcessPoolExecutor
-    from tools.run_paper_tier2 import student_t_95_ci
+    from research.run_paper_tier2 import student_t_95_ci
 
     out_dir.mkdir(parents=True, exist_ok=True)
     num_seeds = 10
@@ -4126,7 +4138,7 @@ def run_path1_v2_controls(
 ) -> dict[str, Any]:
     import multiprocessing as mp
     from concurrent.futures import ProcessPoolExecutor
-    from tools.run_paper_tier2 import student_t_95_ci
+    from research.run_paper_tier2 import student_t_95_ci
 
     out_dir.mkdir(parents=True, exist_ok=True)
     ctx = mp.get_context("spawn")
@@ -4323,6 +4335,1112 @@ def run_path1_v2_controls(
         f"## 5. End-to-End 7g523 Pipeline Invariance: {e2e['exact_episodes']}/{e2e['total_episodes']} ({100*e2e['parity_rate']:.2f}%, {e2e['total_inert_steps_diverged_suit0_vs_suit3']} inert steps diverged)",
     ]
     (out_dir / "path1_v2_controls.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return doc
+
+
+# ==============================================================================
+# Path 1 v3 Polish Controls (final review round)
+# ==============================================================================
+
+
+def _frozen_batch_resampled_enum(
+    run_dir: Path, *, steps: int = 20_000_000, n_resamples: int = 32
+) -> dict[str, Any]:
+    """Held-out fresh batch + M=32 conditional inert resamples + shared ||g_exec||_2 denom."""
+    from torch.distributions import Categorical
+    from seven523.networks import _build_card_action_tables
+
+    tables = _build_card_action_tables()
+    act_tr = tables["act_top_rank"].numpy()
+    act_elig = tables["act_suit_eligible"].numpy()
+    game = Game(DEFAULT_RULES)
+
+    def _collect_7g523_batch(agent: Any, rng_seed: int, n_steps: int = 512) -> dict[str, torch.Tensor]:
+        rng = random.Random(rng_seed)
+        obs_l, mask_l, a0_l, a1_l, lp0_l, lp1_l, adv_l, inert_l = [], [], [], [], [], [], [], []
+        obs_buf = np.zeros(OBS_DIM, dtype=np.float32)
+        st = game.new(rng)
+        while len(obs_l) < n_steps:
+            if st.done:
+                st = game.new(rng)
+            seat = st.current
+            view = game.view(st, seat)
+            encode_observation_into(view, DEFAULT_RULES, obs_buf)
+            lids = legal_ids(int(view.mask))
+            obs_t = torch.from_numpy(obs_buf).unsqueeze(0)
+            with torch.no_grad():
+                logits = agent.policy_logits(obs_t)[0]
+                m_bool = torch.zeros(NUM_ACTIONS, dtype=torch.bool)
+                for lid in lids:
+                    m_bool[lid] = True
+                act_l = logits[:NUM_ACTIONS].masked_fill(~m_bool, -1e9)
+                d0 = Categorical(logits=act_l)
+                d1 = Categorical(logits=logits[NUM_ACTIONS:])
+                a0 = int(d0.sample().item())
+                a1 = int(d1.sample().item())
+                lp0 = float(d0.log_prob(torch.tensor(a0)).item())
+                lp1 = float(d1.log_prob(torch.tensor(a1)).item())
+            rc = [0] * 15
+            for c in st.hands[seat]:
+                rc[int(c.rank)] += 1
+            is_inert = float((not act_elig[a0]) or rc[int(act_tr[a0])] < 2)
+            nxt, _ = game.step(st, a0, suit=a1)
+            with torch.no_grad():
+                vc = float(agent.get_value(obs_t).squeeze(-1).item())
+                if nxt.done:
+                    vn = 1.0 if nxt.scores[seat] > nxt.scores[1 - seat] else (-1.0 if nxt.scores[seat] < nxt.scores[1 - seat] else 0.0)
+                else:
+                    nb = np.zeros(OBS_DIM, dtype=np.float32)
+                    encode_observation_into(game.view(nxt, nxt.current), DEFAULT_RULES, nb)
+                    vr = float(agent.get_value(torch.from_numpy(nb).unsqueeze(0)).squeeze(-1).item())
+                    vn = vr if nxt.current == seat else -vr
+            obs_l.append(obs_buf.copy())
+            mask_l.append(m_bool)
+            a0_l.append(a0)
+            a1_l.append(a1)
+            lp0_l.append(lp0)
+            lp1_l.append(lp1)
+            adv_l.append(vn - vc)
+            inert_l.append(is_inert)
+            st = nxt
+        b_adv = torch.tensor(adv_l, dtype=torch.float32)
+        b_adv = (b_adv - b_adv.mean()) / (b_adv.std() + 1e-8)
+        return {
+            "obs": torch.from_numpy(np.stack(obs_l)),
+            "mask": torch.stack(mask_l),
+            "a0": torch.tensor(a0_l, dtype=torch.long),
+            "a1": torch.tensor(a1_l, dtype=torch.long),
+            "lp0": torch.tensor(lp0_l, dtype=torch.float32),
+            "lp1": torch.tensor(lp1_l, dtype=torch.float32),
+            "adv": b_adv,
+            "inert": torch.tensor(inert_l, dtype=torch.float32),
+        }
+
+    s7_rows: list[dict[str, float]] = []
+    for seed in (1, 2, 3):
+        ckpt = find_run_checkpoint(run_dir, "A3_no_suitmask", steps, seed)
+        if ckpt is None:
+            continue
+        agent, _ = load_agent(str(ckpt), device="cpu")
+        agent.train()
+        # Separate step batch (updates params) and held-out eval batch (measures discrepancies)
+        sb = _collect_7g523_batch(agent, 61000 + seed, 512)
+        eb = _collect_7g523_batch(agent, 62000 + seed, 512)
+        with torch.no_grad():
+            old_l = agent.policy_logits(eb["obs"])
+            old_p1 = torch.softmax(old_l[:, NUM_ACTIONS:], dim=-1)
+            old_lp1_all = torch.log_softmax(old_l[:, NUM_ACTIONS:], dim=-1)
+
+        actor_params = [p for p in agent.parameters() if p.requires_grad]
+        opt = torch.optim.Adam(actor_params, lr=3e-4, eps=1e-5)
+        clip_eps = 0.2
+        opt.zero_grad()
+        ls = agent.policy_logits(sb["obs"])
+        als = ls[:, :NUM_ACTIONS].masked_fill(~sb["mask"], -1e9)
+        d0s = Categorical(logits=als)
+        d1s = Categorical(logits=ls[:, NUM_ACTIONS:])
+        rs = torch.exp((d0s.log_prob(sb["a0"]) - sb["lp0"]) + (d1s.log_prob(sb["a1"]) - sb["lp1"]))
+        torch.max(-sb["adv"] * rs, -sb["adv"] * torch.clamp(rs, 1.0 - clip_eps, 1.0 + clip_eps)).mean().backward()
+        opt.step()
+
+        # Evaluate on held-out batch eb with shared ||g_exec||_2 denominator & M=32 conditional resamples
+        eval_params = [p for n, p in agent.named_parameters() if p.requires_grad and "critic" not in n and "value" not in n]
+        lc = agent.policy_logits(eb["obs"])
+        alc = lc[:, :NUM_ACTIONS].masked_fill(~eb["mask"], -1e9)
+        lp0_c = torch.log_softmax(alc, dim=-1).gather(1, eb["a0"][:, None]).squeeze(1)
+        lp1_all_c = torch.log_softmax(lc[:, NUM_ACTIONS:], dim=-1)
+        lr0 = lp0_c - eb["lp0"]
+        lr1_all = lp1_all_c - old_lp1_all
+        b_adv = eb["adv"]
+        b_inert = eb["inert"]
+        b_act = 1.0 - b_inert
+        im = b_inert > 0.5
+
+        r_exec = torch.exp(lr0 + b_act * lr1_all.gather(1, eb["a1"][:, None]).squeeze(1))
+        loss_exec_v = torch.max(-b_adv * r_exec, -b_adv * torch.clamp(r_exec, 1.0 - clip_eps, 1.0 + clip_eps))
+        r_all = torch.exp(lr0[:, None] + lr1_all)
+        loss_all = torch.max(-b_adv[:, None] * r_all, -b_adv[:, None] * torch.clamp(r_all, 1.0 - clip_eps, 1.0 + clip_eps))
+        loss_marg_v = torch.where(im, (old_p1 * loss_all).sum(dim=-1), loss_exec_v)
+        jg = float((loss_marg_v[im] - loss_exec_v[im]).mean().item()) if bool(im.any()) else 0.0
+
+        g_exec = _flat_grad(eval_params, loss_exec_v.mean())
+        g_marg = _flat_grad(eval_params, loss_marg_v.mean())
+        norm_e = max(float(g_exec.norm().item()), 1e-12)
+        cos_me = float(torch.dot(g_exec, g_marg).item() / max(norm_e * float(g_marg.norm().item()), 1e-12))
+        rl2_me = float((g_marg - g_exec).norm().item() / norm_e)
+
+        # Off-init unclipped gradients
+        g_u_exec = _flat_grad(eval_params, (-b_adv * r_exec).mean())
+        norm_ue = max(float(g_u_exec.norm().item()), 1e-12)
+
+        # Exact conditional resampling M=32 over inert suits from old_p1
+        gen = torch.Generator().manual_seed(63000 + seed)
+        sq_clip_errs, sq_unclip_errs = [], []
+        for _m in range(n_resamples):
+            a1_rs = torch.multinomial(old_p1, num_samples=1, generator=gen).squeeze(1)
+            a1_eff = torch.where(im, a1_rs, eb["a1"])
+            lr1_m = lr1_all.gather(1, a1_eff[:, None]).squeeze(1)
+            r_m = torch.exp(lr0 + lr1_m)
+            l_m = torch.max(-b_adv * r_m, -b_adv * torch.clamp(r_m, 1.0 - clip_eps, 1.0 + clip_eps))
+            g_m = _flat_grad(eval_params, l_m.mean())
+            sq_clip_errs.append(float(((g_m - g_marg).norm().item() / norm_e) ** 2))
+            g_um = _flat_grad(eval_params, (-b_adv * r_m).mean())
+            sq_unclip_errs.append(float(((g_um - g_u_exec).norm().item() / norm_ue) ** 2))
+
+        rms_clip = math.sqrt(statistics.mean(sq_clip_errs))
+        rms_unclip = math.sqrt(statistics.mean(sq_unclip_errs))
+        s7_rows.append({
+            "seed": float(seed),
+            "inert_frac": float(b_inert.mean().item()),
+            "jensen_gap": jg,
+            "cos_marg_vs_exec": cos_me,
+            "rel_l2_marg_vs_exec": rl2_me,
+            "rms_samp_vs_marg_over_exec": rms_clip,
+            "rms_unclip_samp_vs_exec": rms_unclip,
+        })
+        print(f"[p1v3-enum] 7g523 A3 s={seed}: jg={jg:+.5f} rl2(m,e)={rl2_me:.3f} rms(s,m)/||ge||={rms_clip:.3f} unclip_rms={rms_unclip:.3f}", flush=True)
+
+    # KeyDoorParamEnv: 5 seeds, 100 updates, held-out fresh eval batch + M=32 resamples
+    import torch.nn as nn
+
+    class _KDNet(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.trunk = nn.Sequential(nn.Linear(32, 64), nn.Tanh(), nn.Linear(64, 64), nn.Tanh())
+            self.head0 = nn.Linear(64, 6)
+            self.head1 = nn.Linear(64, 8)
+            self.val = nn.Linear(64, 1)
+
+        def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            h = self.trunk(x)
+            return self.head0(h), self.head1(h), self.val(h).squeeze(-1)
+
+    kd_rows: list[dict[str, float]] = []
+    for seed in range(5):
+        torch.manual_seed(64100 + seed)
+        np.random.seed(64100 + seed)
+        env = _KeyDoorParamEnv(num_envs=64, seed=64100 + seed)
+        ev_env = _KeyDoorParamEnv(num_envs=64, seed=65100 + seed)
+        net = _KDNet()
+        opt = torch.optim.Adam(net.parameters(), lr=1e-3, eps=1e-5)
+        actor_params = list(net.trunk.parameters()) + list(net.head0.parameters()) + list(net.head1.parameters())
+        obs_np = env.reset_all()
+        num_steps, clip_eps, gamma, gae_lambda = 32, 0.1, 0.99, 0.95
+        per_seed: list[dict[str, float]] = []
+
+        def _rollout_kd(e_obj: _KeyDoorParamEnv, cur_obs: np.ndarray) -> tuple[np.ndarray, dict[str, torch.Tensor]]:
+            ob = torch.zeros(num_steps, 64, 32)
+            a0b = torch.zeros(num_steps, 64, dtype=torch.long)
+            a1b = torch.zeros(num_steps, 64, dtype=torch.long)
+            lp0b = torch.zeros(num_steps, 64)
+            lp1b = torch.zeros(num_steps, 64)
+            p1b = torch.zeros(num_steps, 64, 8)
+            olp1b = torch.zeros(num_steps, 64, 8)
+            rb = torch.zeros(num_steps, 64)
+            db = torch.zeros(num_steps, 64)
+            vb = torch.zeros(num_steps, 64)
+            ab = torch.zeros(num_steps, 64)
+            with torch.no_grad():
+                for t in range(num_steps):
+                    ot = torch.from_numpy(cur_obs)
+                    ob[t] = ot
+                    l0, l1, v = net(ot)
+                    d0, d1 = Categorical(logits=l0), Categorical(logits=l1)
+                    a0, a1 = d0.sample(), d1.sample()
+                    a0b[t], a1b[t] = a0, a1
+                    lp0b[t], lp1b[t] = d0.log_prob(a0), d1.log_prob(a1)
+                    p1b[t] = torch.softmax(l1, dim=-1)
+                    olp1b[t] = torch.log_softmax(l1, dim=-1)
+                    vb[t] = v
+                    ab[t] = (a0 == 5).float()
+                    cur_obs, rn, dn, _ = e_obj.step(a0.numpy(), a1.numpy())
+                    rb[t] = torch.from_numpy(rn)
+                    db[t] = torch.from_numpy(dn.astype(np.float32))
+                nv = net(torch.from_numpy(cur_obs))[-1]
+                adv = torch.zeros_like(rb)
+                lg = torch.zeros(64)
+                for t in reversed(range(num_steps)):
+                    nnt = 1.0 - db[t]
+                    nxtv = nv if t == num_steps - 1 else vb[t + 1]
+                    lg = (rb[t] + gamma * nxtv * nnt - vb[t]) + gamma * gae_lambda * nnt * lg
+                    adv[t] = lg
+                ret = adv + vb
+            return cur_obs, {
+                "obs": ob.reshape(-1, 32), "a0": a0b.reshape(-1), "a1": a1b.reshape(-1),
+                "lp0": lp0b.reshape(-1), "lp1": lp1b.reshape(-1),
+                "old_p1": p1b.reshape(-1, 8), "old_lp1_all": olp1b.reshape(-1, 8),
+                "adv": adv.reshape(-1), "ret": ret.reshape(-1), "act": ab.reshape(-1),
+            }
+
+        for upd in range(100):
+            obs_np, batch = _rollout_kd(env, obs_np)
+            measure = upd in (19, 39, 59, 79, 99)
+            ho_batch = None
+            if measure:
+                ev_obs = ev_env.reset_all()
+                _, ho_batch = _rollout_kd(ev_env, ev_obs)
+            n_b = batch["obs"].shape[0]
+            mb_s = n_b // 4
+            for ep in range(4):
+                if measure and ep in (1, 2, 3) and ho_batch is not None:
+                    hb = ho_batch
+                    ma = (hb["adv"] - hb["adv"].mean()) / (hb["adv"].std() + 1e-8)
+                    l0c, l1c, _ = net(hb["obs"])
+                    lp0c = torch.log_softmax(l0c, dim=-1).gather(1, hb["a0"][:, None]).squeeze(1)
+                    lp1ac = torch.log_softmax(l1c, dim=-1)
+                    lr0 = lp0c - hb["lp0"]
+                    lr1a = lp1ac - hb["old_lp1_all"]
+                    im = hb["act"] < 0.5
+                    r_e = torch.exp(lr0 + hb["act"] * lr1a.gather(1, hb["a1"][:, None]).squeeze(1))
+                    l_e = torch.max(-ma * r_e, -ma * torch.clamp(r_e, 1.0 - clip_eps, 1.0 + clip_eps))
+                    r_a = torch.exp(lr0[:, None] + lr1a)
+                    l_a = torch.max(-ma[:, None] * r_a, -ma[:, None] * torch.clamp(r_a, 1.0 - clip_eps, 1.0 + clip_eps))
+                    l_m = torch.where(im, (hb["old_p1"] * l_a).sum(dim=-1), l_e)
+                    jg = float((l_m[im] - l_e[im]).mean().item()) if bool(im.any()) else 0.0
+                    ge = _flat_grad(actor_params, l_e.mean())
+                    gm = _flat_grad(actor_params, l_m.mean())
+                    ne = max(float(ge.norm().item()), 1e-12)
+                    c_me = float(torch.dot(ge, gm).item() / max(ne * float(gm.norm().item()), 1e-12))
+                    r_me = float((gm - ge).norm().item() / ne)
+                    gue = _flat_grad(actor_params, (-ma * r_e).mean())
+                    nue = max(float(gue.norm().item()), 1e-12)
+                    gen = torch.Generator().manual_seed(66000 + seed * 1000 + upd * 10 + ep)
+                    sqc, squ = [], []
+                    for _m in range(n_resamples):
+                        a1r = torch.multinomial(hb["old_p1"], 1, generator=gen).squeeze(1)
+                        a1f = torch.where(im, a1r, hb["a1"])
+                        rm = torch.exp(lr0 + lr1a.gather(1, a1f[:, None]).squeeze(1))
+                        lm = torch.max(-ma * rm, -ma * torch.clamp(rm, 1.0 - clip_eps, 1.0 + clip_eps))
+                        gmm = _flat_grad(actor_params, lm.mean())
+                        sqc.append(float(((gmm - gm).norm().item() / ne) ** 2))
+                        gum = _flat_grad(actor_params, (-ma * rm).mean())
+                        squ.append(float(((gum - gue).norm().item() / nue) ** 2))
+                    per_seed.append({
+                        "jensen_gap": jg,
+                        "cos_marg_vs_exec": c_me,
+                        "rel_l2_marg_vs_exec": r_me,
+                        "rms_samp_vs_marg_over_exec": math.sqrt(statistics.mean(sqc)),
+                        "rms_unclip_samp_vs_exec": math.sqrt(statistics.mean(squ)),
+                    })
+                perm = torch.randperm(n_b)
+                for st_i in range(0, n_b, mb_s):
+                    idx = perm[st_i : st_i + mb_s]
+                    ma = batch["adv"][idx]
+                    ma = (ma - ma.mean()) / (ma.std() + 1e-8)
+                    l0, l1, v = net(batch["obs"][idx])
+                    d0, d1 = Categorical(logits=l0), Categorical(logits=l1)
+                    rt = torch.exp((d0.log_prob(batch["a0"][idx]) - batch["lp0"][idx]) + (d1.log_prob(batch["a1"][idx]) - batch["lp1"][idx]))
+                    pg = torch.max(-ma * rt, -ma * torch.clamp(rt, 1.0 - clip_eps, 1.0 + clip_eps)).mean()
+                    loss = pg - 0.02 * (d0.entropy() + d1.entropy()).mean() + 0.5 * 0.5 * ((v - batch["ret"][idx]) ** 2).mean()
+                    opt.zero_grad()
+                    loss.backward()
+                    nn.utils.clip_grad_norm_(net.parameters(), 0.5)
+                    opt.step()
+        kd_rows.append({"seed": float(seed), **{k: statistics.mean(r[k] for r in per_seed) for k in per_seed[0]}})
+
+    def _ms(rows: list[dict[str, float]]) -> dict[str, dict[str, float]]:
+        keys = [k for k in rows[0] if k != "seed"]
+        return {
+            k: {"mean": statistics.mean(r[k] for r in rows), "sd": statistics.stdev(r[k] for r in rows) if len(rows) > 1 else 0.0}
+            for k in keys
+        }
+
+    kdm = _ms(kd_rows)
+    print(f"[p1v3-enum] KeyDoor held-out (M={n_resamples}): jg={kdm['jensen_gap']['mean']:+.5f} rl2(m,e)={kdm['rel_l2_marg_vs_exec']['mean']:.3f} rms(s,m)/||ge||={kdm['rms_samp_vs_marg_over_exec']['mean']:.3f} unclip_rms={kdm['rms_unclip_samp_vs_exec']['mean']:.3f}", flush=True)
+    return {
+        "n_resamples": n_resamples,
+        "seven523_a3": {"per_seed": s7_rows, "summary": _ms(s7_rows)},
+        "keydoor": {"per_seed": kd_rows, "summary": kdm},
+    }
+
+
+def _run_one_kd_factored_reg(task: tuple[str, int]) -> tuple[str, dict[str, float]]:
+    """Same factored two-head policy (identical ratio_mask_only) comparing exact quotient ent vs bal_kl."""
+    import torch.nn as nn
+    from torch.distributions import Categorical
+
+    torch.set_num_threads(1)
+    arm_name, seed = task
+    use_bal = arm_name == "factored_bal_kl"
+    log8 = math.log(8.0)
+
+    class _FactoredNet(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.trunk = nn.Sequential(nn.Linear(32, 64), nn.Tanh(), nn.Linear(64, 64), nn.Tanh())
+            self.head0 = nn.Linear(64, 6)
+            self.head1 = nn.Linear(64, 8)
+            self.val = nn.Linear(64, 1)
+
+        def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            h = self.trunk(x)
+            return self.head0(h), self.head1(h), self.val(h).squeeze(-1)
+
+    num_envs, num_steps, num_updates = 64, 32, 350
+    gamma, gae_lambda, clip_coef, ent_coef, vf_coef = 0.99, 0.95, 0.1, 0.02, 0.5
+    torch.manual_seed(7200 + seed)
+    np.random.seed(7200 + seed)
+    env = _KeyDoorParamEnv(num_envs=num_envs, seed=7200 + seed)
+    net = _FactoredNet()
+    opt = torch.optim.Adam(net.parameters(), lr=1e-3, eps=1e-5)
+
+    obs_np = env.reset_all()
+    obs_buf = torch.zeros(num_steps, num_envs, 32)
+    a0_buf = torch.zeros(num_steps, num_envs, dtype=torch.long)
+    a1_buf = torch.zeros(num_steps, num_envs, dtype=torch.long)
+    lp0_buf = torch.zeros(num_steps, num_envs)
+    lp1_buf = torch.zeros(num_steps, num_envs)
+    rew_buf = torch.zeros(num_steps, num_envs)
+    done_buf = torch.zeros(num_steps, num_envs)
+    val_buf = torch.zeros(num_steps, num_envs)
+    act_buf = torch.zeros(num_steps, num_envs)
+
+    for _ in range(num_updates):
+        with torch.no_grad():
+            for t in range(num_steps):
+                ot = torch.from_numpy(obs_np)
+                obs_buf[t] = ot
+                l0, l1, v = net(ot)
+                d0, d1 = Categorical(logits=l0), Categorical(logits=l1)
+                a0, a1 = d0.sample(), d1.sample()
+                a0_buf[t], a1_buf[t] = a0, a1
+                lp0_buf[t], lp1_buf[t] = d0.log_prob(a0), d1.log_prob(a1)
+                val_buf[t] = v
+                act_buf[t] = (a0 == 5).float()
+                obs_np, rn, dn, _ = env.step(a0.numpy(), a1.numpy())
+                rew_buf[t] = torch.from_numpy(rn)
+                done_buf[t] = torch.from_numpy(dn.astype(np.float32))
+            nv = net(torch.from_numpy(obs_np))[-1]
+            adv = torch.zeros_like(rew_buf)
+            lg = torch.zeros(num_envs)
+            for t in reversed(range(num_steps)):
+                nnt = 1.0 - done_buf[t]
+                nxtv = nv if t == num_steps - 1 else val_buf[t + 1]
+                lg = (rew_buf[t] + gamma * nxtv * nnt - val_buf[t]) + gamma * gae_lambda * nnt * lg
+                adv[t] = lg
+            ret = adv + val_buf
+
+        b_obs = obs_buf.reshape(-1, 32)
+        b_a0, b_a1 = a0_buf.reshape(-1), a1_buf.reshape(-1)
+        b_lp0, b_lp1 = lp0_buf.reshape(-1), lp1_buf.reshape(-1)
+        b_adv, b_ret, b_act = adv.reshape(-1), ret.reshape(-1), act_buf.reshape(-1)
+        n_b = b_obs.shape[0]
+        mb_s = n_b // 4
+        for _ep in range(4):
+            perm = torch.randperm(n_b)
+            for start in range(0, n_b, mb_s):
+                idx = perm[start : start + mb_s]
+                ma = b_adv[idx]
+                ma = (ma - ma.mean()) / (ma.std() + 1e-8)
+                l0, l1, v = net(b_obs[idx])
+                d0, d1 = Categorical(logits=l0), Categorical(logits=l1)
+                ratio = torch.exp((d0.log_prob(b_a0[idx]) - b_lp0[idx]) + b_act[idx] * (d1.log_prob(b_a1[idx]) - b_lp1[idx]))
+                p0_act = torch.softmax(l0, dim=-1)[:, 5]
+                # Exact current-policy expectation differentiating through p0_act
+                ent = d0.entropy() + p0_act * (d1.entropy() - log8 if use_bal else d1.entropy())
+                pg = torch.max(-ma * ratio, -ma * torch.clamp(ratio, 1.0 - clip_coef, 1.0 + clip_coef)).mean()
+                vl = 0.5 * ((v - b_ret[idx]) ** 2).mean()
+                loss = pg - ent_coef * ent.mean() + vf_coef * vl
+                opt.zero_grad()
+                loss.backward()
+                nn.utils.clip_grad_norm_(net.parameters(), 0.5)
+                opt.step()
+
+    eval_env = _KeyDoorParamEnv(num_envs=256, seed=9600 + seed)
+    eo = eval_env.reset_all()
+    ep_ret = np.zeros(256, dtype=np.float64)
+    ep_sol = np.zeros(256, dtype=np.float64)
+    alive = np.ones(256, dtype=np.bool_)
+    with torch.no_grad():
+        for _t in range(eval_env.MAX_STEPS):
+            l0, l1, _ = net(torch.from_numpy(eo))
+            eo, r, d, sol = eval_env.step(l0.argmax(dim=-1).numpy(), l1.argmax(dim=-1).numpy())
+            ep_ret[alive] += r[alive]
+            ep_sol[alive & sol] = 1.0
+            alive &= ~d
+    return arm_name, {"seed": float(seed), "mean_return": float(ep_ret.mean()), "solve_rate": float(ep_sol.mean())}
+
+
+class _PlatformHardEnv:
+    """Non-saturating discrete-continuous PAMDP: 6 skills, 6 Gaussian params (5 inert/step), 3 tight gates."""
+
+    OBS_DIM = 14
+    MAX_STEPS = 28
+    GOAL = 12.0
+
+    def __init__(self, num_envs: int, seed: int = 0) -> None:
+        self.num_envs = int(num_envs)
+        self.rng = np.random.default_rng(seed)
+        self.x = np.zeros(self.num_envs, dtype=np.float32)
+        self.steps = np.zeros(self.num_envs, dtype=np.int64)
+        self.gates = np.zeros((self.num_envs, 3), dtype=np.float32)
+        self.req_skill = np.zeros((self.num_envs, 3), dtype=np.int64)
+        self.req_param = np.zeros((self.num_envs, 3), dtype=np.float32)
+        self.reset_all()
+
+    def _reset_indices(self, idx: np.ndarray) -> None:
+        n = len(idx)
+        self.x[idx] = 0.0
+        self.steps[idx] = 0
+        self.gates[idx, 0] = self.rng.uniform(2.5, 3.8, size=n).astype(np.float32)
+        self.gates[idx, 1] = self.rng.uniform(6.0, 7.3, size=n).astype(np.float32)
+        self.gates[idx, 2] = self.rng.uniform(9.2, 10.6, size=n).astype(np.float32)
+        self.req_skill[idx] = self.rng.integers(0, 6, size=(n, 3))
+        self.req_param[idx] = self.rng.uniform(-0.7, 0.7, size=(n, 3)).astype(np.float32)
+
+    def reset_all(self) -> np.ndarray:
+        self._reset_indices(np.arange(self.num_envs))
+        return self._obs()
+
+    def _obs(self) -> np.ndarray:
+        obs = np.zeros((self.num_envs, self.OBS_DIM), dtype=np.float32)
+        obs[:, 0] = self.x / self.GOAL
+        obs[:, 1] = self.steps / float(self.MAX_STEPS)
+        # Find next upcoming gate
+        g_idx = np.zeros(self.num_envs, dtype=np.int64)
+        g_idx = np.where(self.x >= self.gates[:, 0], 1, g_idx)
+        g_idx = np.where(self.x >= self.gates[:, 1], 2, g_idx)
+        ar = np.arange(self.num_envs)
+        g_pos = self.gates[ar, g_idx]
+        g_sk = self.req_skill[ar, g_idx]
+        g_pr = self.req_param[ar, g_idx]
+        obs[:, 2] = (g_pos - self.x) / self.GOAL
+        obs[:, 3] = g_pr
+        obs[ar, 4 + g_sk] = 1.0
+        obs[:, 10] = (self.gates[:, 0] - self.x) / self.GOAL
+        obs[:, 11] = (self.gates[:, 1] - self.x) / self.GOAL
+        obs[:, 12] = (self.gates[:, 2] - self.x) / self.GOAL
+        obs[:, 13] = (self.GOAL - self.x) / self.GOAL
+        return obs
+
+    def step(self, a0: np.ndarray, p: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        self.steps += 1
+        old_x = self.x.copy()
+        rew = np.full(self.num_envs, -0.02, dtype=np.float32)
+        done = np.zeros(self.num_envs, dtype=np.bool_)
+        goal = np.zeros(self.num_envs, dtype=np.bool_)
+        ar = np.arange(self.num_envs)
+        p_sel = np.clip(p[ar, a0], -1.0, 1.0)
+        self.x += 0.9 + 0.15 * np.abs(p_sel)
+        rew += 0.08 * (self.x - old_x)
+
+        for k in range(3):
+            crossed = (old_x < self.gates[:, k]) & (self.x >= self.gates[:, k])
+            if np.any(crossed):
+                ok = crossed & (a0 == self.req_skill[:, k]) & (np.abs(p_sel - self.req_param[:, k]) <= 0.12)
+                bad = crossed & (~ok)
+                rew[ok] += 0.8
+                rew[bad] -= 0.5
+                done |= bad
+
+        reached = (self.x >= self.GOAL) & (~done)
+        rew[reached] += 2.0
+        goal |= reached
+        done |= reached | (self.steps >= self.MAX_STEPS)
+        if np.any(done):
+            self._reset_indices(np.where(done)[0])
+        return self._obs(), rew, done, goal
+
+
+def _run_one_platform_hard(task: tuple[str, int]) -> tuple[str, dict[str, float]]:
+    import torch.nn as nn
+    from torch.distributions import Categorical, Normal
+
+    torch.set_num_threads(1)
+    arm_name, seed = task  # unmasked_hybrid_ppo | executed_ratio_hybrid_ppo | selected_param_only_ppo
+
+    class _HardNet(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.trunk = nn.Sequential(nn.Linear(14, 64), nn.Tanh(), nn.Linear(64, 64), nn.Tanh())
+            self.head0 = nn.Linear(64, 6)
+            self.mu = nn.Linear(64, 6)
+            self.log_std = nn.Parameter(torch.full((6,), -0.5))
+            self.val = nn.Linear(64, 1)
+
+        def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+            h = self.trunk(x)
+            return self.head0(h), torch.tanh(self.mu(h)), self.log_std.expand(h.shape[0], 6).exp(), self.val(h).squeeze(-1)
+
+    num_envs, num_steps, num_updates = 64, 32, 120
+    gamma, gae_lambda, clip_coef, ent_coef, vf_coef = 0.99, 0.95, 0.1, 0.01, 0.5
+    torch.manual_seed(8500 + seed)
+    np.random.seed(8500 + seed)
+    env = _PlatformHardEnv(num_envs=num_envs, seed=8500 + seed)
+    net = _HardNet()
+    opt = torch.optim.Adam(net.parameters(), lr=1e-3, eps=1e-5)
+
+    obs_np = env.reset_all()
+    obs_buf = torch.zeros(num_steps, num_envs, 14)
+    a0_buf = torch.zeros(num_steps, num_envs, dtype=torch.long)
+    p_buf = torch.zeros(num_steps, num_envs, 6)
+    lp0_buf = torch.zeros(num_steps, num_envs)
+    lpp_buf = torch.zeros(num_steps, num_envs, 6)
+    rew_buf = torch.zeros(num_steps, num_envs)
+    done_buf = torch.zeros(num_steps, num_envs)
+    val_buf = torch.zeros(num_steps, num_envs)
+    clipfracs, spur_clips = [], []
+
+    for _ in range(num_updates):
+        with torch.no_grad():
+            for t in range(num_steps):
+                ot = torch.from_numpy(obs_np)
+                obs_buf[t] = ot
+                l0, mu, std, v = net(ot)
+                d0, dp = Categorical(logits=l0), Normal(mu, std)
+                a0, p = d0.sample(), dp.sample()
+                a0_buf[t], p_buf[t] = a0, p
+                lp0_buf[t], lpp_buf[t] = d0.log_prob(a0), dp.log_prob(p)
+                val_buf[t] = v
+                obs_np, rn, dn, _ = env.step(a0.numpy(), p.numpy())
+                rew_buf[t] = torch.from_numpy(rn)
+                done_buf[t] = torch.from_numpy(dn.astype(np.float32))
+            nv = net(torch.from_numpy(obs_np))[-1]
+            adv = torch.zeros_like(rew_buf)
+            lg = torch.zeros(num_envs)
+            for t in reversed(range(num_steps)):
+                nnt = 1.0 - done_buf[t]
+                nxtv = nv if t == num_steps - 1 else val_buf[t + 1]
+                lg = (rew_buf[t] + gamma * nxtv * nnt - val_buf[t]) + gamma * gae_lambda * nnt * lg
+                adv[t] = lg
+            ret = adv + val_buf
+
+        b_obs = obs_buf.reshape(-1, 14)
+        b_a0, b_p = a0_buf.reshape(-1), p_buf.reshape(-1, 6)
+        b_lp0, b_lpp = lp0_buf.reshape(-1), lpp_buf.reshape(-1, 6)
+        b_adv, b_ret = adv.reshape(-1), ret.reshape(-1)
+        n_b = b_obs.shape[0]
+        mb_s = n_b // 4
+        for _ep in range(4):
+            perm = torch.randperm(n_b)
+            for start in range(0, n_b, mb_s):
+                idx = perm[start : start + mb_s]
+                ma = b_adv[idx]
+                ma = (ma - ma.mean()) / (ma.std() + 1e-8)
+                l0, mu, std, v = net(b_obs[idx])
+                d0, dp = Categorical(logits=l0), Normal(mu, std)
+                lr0 = d0.log_prob(b_a0[idx]) - b_lp0[idx]
+                lrp_all = dp.log_prob(b_p[idx]) - b_lpp[idx]
+                lrp_act = lrp_all.gather(1, b_a0[idx, None]).squeeze(1)
+                r_exec = torch.exp(lr0 + lrp_act)
+                r_prop = torch.exp(lr0 + lrp_all.sum(dim=-1))
+                if arm_name == "unmasked_hybrid_ppo":
+                    ratio = r_prop
+                    ent = d0.entropy() + dp.entropy().sum(dim=-1)
+                elif arm_name == "executed_ratio_hybrid_ppo":
+                    ratio = r_exec
+                    ent = d0.entropy() + dp.entropy().sum(dim=-1)
+                else:
+                    ratio = r_exec
+                    p0 = torch.softmax(l0, dim=-1)
+                    ent = d0.entropy() + (p0 * dp.entropy()).sum(dim=-1)
+                with torch.no_grad():
+                    clipfracs.append(((ratio - 1.0).abs() > clip_coef).float().mean().item())
+                    if arm_name == "unmasked_hybrid_ppo":
+                        pos_sp = (ma > 0) & (r_exec <= 1.0 + clip_coef) & (r_prop > 1.0 + clip_coef)
+                        neg_sp = (ma < 0) & (r_exec >= 1.0 - clip_coef) & (r_prop < 1.0 - clip_coef)
+                        spur_clips.append((pos_sp | neg_sp).float().mean().item())
+                    else:
+                        spur_clips.append(0.0)
+                pg = torch.max(-ma * ratio, -ma * torch.clamp(ratio, 1.0 - clip_coef, 1.0 + clip_coef)).mean()
+                vl = 0.5 * ((v - b_ret[idx]) ** 2).mean()
+                loss = pg - ent_coef * ent.mean() + vf_coef * vl
+                opt.zero_grad()
+                loss.backward()
+                nn.utils.clip_grad_norm_(net.parameters(), 0.5)
+                opt.step()
+
+    eval_env = _PlatformHardEnv(num_envs=256, seed=9700 + seed)
+    eo = eval_env.reset_all()
+    ep_ret = np.zeros(256, dtype=np.float64)
+    ep_goal = np.zeros(256, dtype=np.float64)
+    alive = np.ones(256, dtype=np.bool_)
+    with torch.no_grad():
+        for _t in range(eval_env.MAX_STEPS):
+            l0, mu, _, _ = net(torch.from_numpy(eo))
+            eo, r, d, g = eval_env.step(l0.argmax(dim=-1).numpy(), mu.numpy())
+            ep_ret[alive] += r[alive]
+            ep_goal[alive & g] = 1.0
+            alive &= ~d
+    return arm_name, {
+        "seed": float(seed),
+        "mean_return": float(ep_ret.mean()),
+        "goal_rate": float(ep_goal.mean()),
+        "clipfrac": float(statistics.mean(clipfracs)),
+        "spurious_inert_clipfrac": float(statistics.mean(spur_clips)),
+    }
+
+
+def _pool_two_10seed_blocks(b1: dict[str, Any], b2: dict[str, Any]) -> dict[str, float]:
+    """Exact pooled mean, SD, SE, and df=19 Student-t 95% CI from two independent n=10 blocks."""
+    m1, s1 = float(b1["mean"]), float(b1["sd"])
+    m2, s2 = float(b2["mean"]), float(b2["sd"])
+    mean = 0.5 * (m1 + m2)
+    ss_tot = 9.0 * s1 * s1 + 9.0 * s2 * s2 + 5.0 * (m1 - m2) ** 2
+    sd = math.sqrt(ss_tot / 19.0)
+    se = sd / math.sqrt(20.0)
+    t_crit = 2.093024054408263  # two-sided 95% Student-t df=19
+    return {
+        "n": 20, "df": 19, "mean": mean, "sd": sd, "se": se,
+        "t_crit": t_crit, "ci_low": mean - t_crit * se, "ci_high": mean + t_crit * se,
+    }
+
+
+def run_path1_v3_polish(
+    *, run_dir: Path, out_dir: Path, steps: int = 20_000_000
+) -> dict[str, Any]:
+    import multiprocessing as mp
+    from concurrent.futures import ProcessPoolExecutor
+    from research.run_paper_tier2 import student_t_95_ci
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    ctx = mp.get_context("spawn")
+    num_seeds = 10
+
+    # (a) Held-out fresh batch + M=32 conditional inert resamples + shared ||g_exec||_2 denom
+    c_en = out_dir / "_cache_p1v3_enum.json"
+    if c_en.is_file():
+        en_doc = json.loads(c_en.read_text(encoding="utf-8"))
+    else:
+        en_doc = _frozen_batch_resampled_enum(run_dir, steps=steps, n_resamples=32)
+        c_en.write_text(json.dumps(en_doc, indent=2) + "\n", encoding="utf-8")
+
+    # (b) Same-architecture factored bal_kl vs factored exact quotient entropy
+    c_fr = out_dir / "_cache_p1v3_factored_reg.json"
+    if c_fr.is_file():
+        fr_doc = json.loads(c_fr.read_text(encoding="utf-8"))
+    else:
+        tasks = [(arm, s) for arm in ("factored_flat_ent", "factored_bal_kl") for s in range(num_seeds)]
+        raw: dict[str, list[dict[str, float]]] = {}
+        with ProcessPoolExecutor(max_workers=4, mp_context=ctx) as ex:
+            for arm, row in ex.map(_run_one_kd_factored_reg, tasks):
+                raw.setdefault(arm, []).append(row)
+        for rows in raw.values():
+            rows.sort(key=lambda r: r["seed"])
+        fr_doc = {
+            "arms": {
+                arm: {
+                    "return_t95": student_t_95_ci([r["mean_return"] for r in rows]),
+                    "solve_t95": student_t_95_ci([r["solve_rate"] for r in rows]),
+                }
+                for arm, rows in raw.items()
+            },
+            "bal_kl_minus_flat_ent_return": student_t_95_ci([b["mean_return"] - f["mean_return"] for b, f in zip(raw["factored_bal_kl"], raw["factored_flat_ent"])]),
+            "bal_kl_minus_flat_ent_solve": student_t_95_ci([b["solve_rate"] - f["solve_rate"] for b, f in zip(raw["factored_bal_kl"], raw["factored_flat_ent"])]),
+        }
+        c_fr.write_text(json.dumps(fr_doc, indent=2) + "\n", encoding="utf-8")
+        print("[p1v3] factored_bal_kl vs factored_flat_ent 20 runs complete.", flush=True)
+
+    # (c) Non-saturating PlatformHardEnv 3-arm comparison
+    c_ph = out_dir / "_cache_p1v3_platform_hard.json"
+    if c_ph.is_file():
+        ph_doc = json.loads(c_ph.read_text(encoding="utf-8"))
+    else:
+        tasks = [(arm, s) for arm in ("unmasked_hybrid_ppo", "executed_ratio_hybrid_ppo", "selected_param_only_ppo") for s in range(num_seeds)]
+        raw = {}
+        with ProcessPoolExecutor(max_workers=4, mp_context=ctx) as ex:
+            for arm, row in ex.map(_run_one_platform_hard, tasks):
+                raw.setdefault(arm, []).append(row)
+        for rows in raw.values():
+            rows.sort(key=lambda r: r["seed"])
+        ph_doc = {
+            "arms": {
+                arm: {
+                    "return_t95": student_t_95_ci([r["mean_return"] for r in rows]),
+                    "goal_t95": student_t_95_ci([r["goal_rate"] for r in rows]),
+                    "clipfrac_mean": statistics.mean(r["clipfrac"] for r in rows),
+                    "spurious_inert_clipfrac_mean": statistics.mean(r["spurious_inert_clipfrac"] for r in rows),
+                }
+                for arm, rows in raw.items()
+            },
+            "exec_minus_unmasked_return": student_t_95_ci([e["mean_return"] - u["mean_return"] for e, u in zip(raw["executed_ratio_hybrid_ppo"], raw["unmasked_hybrid_ppo"])]),
+            "exec_minus_unmasked_goal": student_t_95_ci([e["goal_rate"] - u["goal_rate"] for e, u in zip(raw["executed_ratio_hybrid_ppo"], raw["unmasked_hybrid_ppo"])]),
+            "selected_only_minus_unmasked_return": student_t_95_ci([s["mean_return"] - u["mean_return"] for s, u in zip(raw["selected_param_only_ppo"], raw["unmasked_hybrid_ppo"])]),
+            "selected_only_minus_unmasked_goal": student_t_95_ci([s["goal_rate"] - u["goal_rate"] for s, u in zip(raw["selected_param_only_ppo"], raw["unmasked_hybrid_ppo"])]),
+            "exec_minus_selected_only_return": student_t_95_ci([e["mean_return"] - s["mean_return"] for e, s in zip(raw["executed_ratio_hybrid_ppo"], raw["selected_param_only_ppo"])]),
+            "exec_minus_selected_only_goal": student_t_95_ci([e["goal_rate"] - s["goal_rate"] for e, s in zip(raw["executed_ratio_hybrid_ppo"], raw["selected_param_only_ppo"])]),
+        }
+        c_ph.write_text(json.dumps(ph_doc, indent=2) + "\n", encoding="utf-8")
+        print("[p1v3] PlatformHardEnv 30 runs complete.", flush=True)
+
+    # (d) Exact pooled 20-seed KeyDoor eps=0.1 clipped ratio-only contrast
+    p1_kd = json.loads((out_dir / "_cache_p1_kd.json").read_text(encoding="utf-8"))["ppo_eps_0.1"]["paired_contrasts"]
+    p2_ck = json.loads((out_dir / "_cache_p1v2_clip_vs_kl.json").read_text(encoding="utf-8"))["paired_contrasts"]
+    pooled_kd = {
+        "block_2000_return": p1_kd["ratio_mask_only_minus_unmasked_return"],
+        "block_2000_solve": p1_kd["ratio_mask_only_minus_unmasked_solve"],
+        "block_5100_return": p2_ck["clipped_exec_minus_prop_return"],
+        "block_5100_solve": p2_ck["clipped_exec_minus_prop_solve"],
+        "pooled_20seed_return": _pool_two_10seed_blocks(p1_kd["ratio_mask_only_minus_unmasked_return"], p2_ck["clipped_exec_minus_prop_return"]),
+        "pooled_20seed_solve": _pool_two_10seed_blocks(p1_kd["ratio_mask_only_minus_unmasked_solve"], p2_ck["clipped_exec_minus_prop_solve"]),
+    }
+
+    doc = {
+        "frozen_batch_resampled_enum": en_doc,
+        "factored_bal_kl_vs_flat_ent": fr_doc,
+        "platform_hard_3arm": ph_doc,
+        "pooled_20seed_keydoor_eps01": pooled_kd,
+    }
+    (out_dir / "path1_v3_polish.json").write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+
+    s7 = en_doc["seven523_a3"]["summary"]
+    kd = en_doc["keydoor"]["summary"]
+    p20s = pooled_kd["pooled_20seed_solve"]
+    p20r = pooled_kd["pooled_20seed_return"]
+    lines = [
+        "# Path 1 v3 Polish Summary",
+        "",
+        "## 1. Held-Out Frozen-Batch Enumeration (M=32 resamples, shared ||g_exec||_2 denom)",
+        f"- 7g523 A3: Jensen={s7['jensen_gap']['mean']:+.5f}±{s7['jensen_gap']['sd']:.5f}, relL2(m,e)={s7['rel_l2_marg_vs_exec']['mean']:.3f}±{s7['rel_l2_marg_vs_exec']['sd']:.3f}, RMS(s,m)/||ge||={s7['rms_samp_vs_marg_over_exec']['mean']:.3f}±{s7['rms_samp_vs_marg_over_exec']['sd']:.3f}, unclip_RMS={s7['rms_unclip_samp_vs_exec']['mean']:.3f}",
+        f"- KeyDoor: Jensen={kd['jensen_gap']['mean']:+.5f}±{kd['jensen_gap']['sd']:.5f}, relL2(m,e)={kd['rel_l2_marg_vs_exec']['mean']:.3f}±{kd['rel_l2_marg_vs_exec']['sd']:.3f}, RMS(s,m)/||ge||={kd['rms_samp_vs_marg_over_exec']['mean']:.3f}±{kd['rms_samp_vs_marg_over_exec']['sd']:.3f}, unclip_RMS={kd['rms_unclip_samp_vs_exec']['mean']:.3f}",
+        "",
+        "## 2. Same-Architecture Factored bal_kl vs. Exact Quotient Entropy (KeyDoor, 10 seeds)",
+        f"- bal_kl - flat_ent: ret={fr_doc['bal_kl_minus_flat_ent_return']['mean']:+.3f} [{fr_doc['bal_kl_minus_flat_ent_return']['ci_low']:+.3f}, {fr_doc['bal_kl_minus_flat_ent_return']['ci_high']:+.3f}], solve={100*fr_doc['bal_kl_minus_flat_ent_solve']['mean']:+.1f} pp [{100*fr_doc['bal_kl_minus_flat_ent_solve']['ci_low']:+.1f}, {100*fr_doc['bal_kl_minus_flat_ent_solve']['ci_high']:+.1f}]",
+        "",
+        "## 3. Non-Saturating PlatformHardEnv 3-Arm (10 seeds)",
+        f"- unmasked goal={100*ph_doc['arms']['unmasked_hybrid_ppo']['goal_t95']['mean']:.1f}%, exec goal={100*ph_doc['arms']['executed_ratio_hybrid_ppo']['goal_t95']['mean']:.1f}%, selected_only goal={100*ph_doc['arms']['selected_param_only_ppo']['goal_t95']['mean']:.1f}%",
+        f"- exec - unmasked: ret={ph_doc['exec_minus_unmasked_return']['mean']:+.3f} [{ph_doc['exec_minus_unmasked_return']['ci_low']:+.3f}, {ph_doc['exec_minus_unmasked_return']['ci_high']:+.3f}], goal={100*ph_doc['exec_minus_unmasked_goal']['mean']:+.1f} pp",
+        f"- selected_only - unmasked: ret={ph_doc['selected_only_minus_unmasked_return']['mean']:+.3f} [{ph_doc['selected_only_minus_unmasked_return']['ci_low']:+.3f}, {ph_doc['selected_only_minus_unmasked_return']['ci_high']:+.3f}], goal={100*ph_doc['selected_only_minus_unmasked_goal']['mean']:+.1f} pp",
+        "",
+        "## 4. Exact Pooled 20-Seed KeyDoor eps=0.1 Clipped Ratio-Only Contrast (df=19)",
+        f"- ret={p20r['mean']:+.3f} [{p20r['ci_low']:+.3f}, {p20r['ci_high']:+.3f}], solve={100*p20s['mean']:+.1f} pp [{100*p20s['ci_low']:+.1f}, {100*p20s['ci_high']:+.1f}]",
+    ]
+    (out_dir / "path1_v3_polish.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return doc
+
+
+# ==============================================================================
+# Per-Update Learning Curves for Control Benchmarks (Appendix G)
+# ==============================================================================
+
+
+def _run_one_platform_hard_curve(task: tuple[str, int]) -> tuple[str, list[dict[str, float]]]:
+    import torch.nn as nn
+    from torch.distributions import Categorical, Normal
+
+    torch.set_num_threads(1)
+    arm_name, seed = task
+
+    class _HardNet(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.trunk = nn.Sequential(nn.Linear(14, 64), nn.Tanh(), nn.Linear(64, 64), nn.Tanh())
+            self.head0 = nn.Linear(64, 6)
+            self.mu = nn.Linear(64, 6)
+            self.log_std = nn.Parameter(torch.full((6,), -0.5))
+            self.val = nn.Linear(64, 1)
+
+        def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+            h = self.trunk(x)
+            return self.head0(h), torch.tanh(self.mu(h)), self.log_std.expand(h.shape[0], 6).exp(), self.val(h).squeeze(-1)
+
+    num_envs, num_steps, num_updates = 64, 32, 120
+    gamma, gae_lambda, clip_coef, ent_coef, vf_coef = 0.99, 0.95, 0.1, 0.01, 0.5
+    torch.manual_seed(8500 + seed)
+    np.random.seed(8500 + seed)
+    env = _PlatformHardEnv(num_envs=num_envs, seed=8500 + seed)
+    net = _HardNet()
+    opt = torch.optim.Adam(net.parameters(), lr=1e-3, eps=1e-5)
+
+    def _eval(upd: int) -> dict[str, float]:
+        ev = _PlatformHardEnv(num_envs=128, seed=9700 + seed)
+        eo = ev.reset_all()
+        ep_ret = np.zeros(128, dtype=np.float64)
+        ep_goal = np.zeros(128, dtype=np.float64)
+        alive = np.ones(128, dtype=np.bool_)
+        with torch.no_grad():
+            for _t in range(ev.MAX_STEPS):
+                l0, mu, _, _ = net(torch.from_numpy(eo))
+                eo, r, d, g = ev.step(l0.argmax(dim=-1).numpy(), mu.numpy())
+                ep_ret[alive] += r[alive]
+                ep_goal[alive & g] = 1.0
+                alive &= ~d
+        return {"update": float(upd), "mean_return": float(ep_ret.mean()), "goal_rate": float(ep_goal.mean())}
+
+    pts = [_eval(0)]
+    obs_np = env.reset_all()
+    obs_buf = torch.zeros(num_steps, num_envs, 14)
+    a0_buf = torch.zeros(num_steps, num_envs, dtype=torch.long)
+    p_buf = torch.zeros(num_steps, num_envs, 6)
+    lp0_buf = torch.zeros(num_steps, num_envs)
+    lpp_buf = torch.zeros(num_steps, num_envs, 6)
+    rew_buf = torch.zeros(num_steps, num_envs)
+    done_buf = torch.zeros(num_steps, num_envs)
+    val_buf = torch.zeros(num_steps, num_envs)
+
+    for upd in range(1, num_updates + 1):
+        with torch.no_grad():
+            for t in range(num_steps):
+                ot = torch.from_numpy(obs_np)
+                obs_buf[t] = ot
+                l0, mu, std, v = net(ot)
+                d0, dp = Categorical(logits=l0), Normal(mu, std)
+                a0, p = d0.sample(), dp.sample()
+                a0_buf[t], p_buf[t] = a0, p
+                lp0_buf[t], lpp_buf[t] = d0.log_prob(a0), dp.log_prob(p)
+                val_buf[t] = v
+                obs_np, rn, dn, _ = env.step(a0.numpy(), p.numpy())
+                rew_buf[t] = torch.from_numpy(rn)
+                done_buf[t] = torch.from_numpy(dn.astype(np.float32))
+            nv = net(torch.from_numpy(obs_np))[-1]
+            adv = torch.zeros_like(rew_buf)
+            lg = torch.zeros(num_envs)
+            for t in reversed(range(num_steps)):
+                nnt = 1.0 - done_buf[t]
+                nxtv = nv if t == num_steps - 1 else val_buf[t + 1]
+                lg = (rew_buf[t] + gamma * nxtv * nnt - val_buf[t]) + gamma * gae_lambda * nnt * lg
+                adv[t] = lg
+            ret = adv + val_buf
+
+        b_obs = obs_buf.reshape(-1, 14)
+        b_a0, b_p = a0_buf.reshape(-1), p_buf.reshape(-1, 6)
+        b_lp0, b_lpp = lp0_buf.reshape(-1), lpp_buf.reshape(-1, 6)
+        b_adv, b_ret = adv.reshape(-1), ret.reshape(-1)
+        n_b = b_obs.shape[0]
+        mb_s = n_b // 4
+        for _ep in range(4):
+            perm = torch.randperm(n_b)
+            for start in range(0, n_b, mb_s):
+                idx = perm[start : start + mb_s]
+                ma = b_adv[idx]
+                ma = (ma - ma.mean()) / (ma.std() + 1e-8)
+                l0, mu, std, v = net(b_obs[idx])
+                d0, dp = Categorical(logits=l0), Normal(mu, std)
+                lr0 = d0.log_prob(b_a0[idx]) - b_lp0[idx]
+                lrp_all = dp.log_prob(b_p[idx]) - b_lpp[idx]
+                lrp_act = lrp_all.gather(1, b_a0[idx, None]).squeeze(1)
+                if arm_name == "unmasked_hybrid_ppo":
+                    ratio = torch.exp(lr0 + lrp_all.sum(dim=-1))
+                    ent = d0.entropy() + dp.entropy().sum(dim=-1)
+                elif arm_name == "executed_ratio_hybrid_ppo":
+                    ratio = torch.exp(lr0 + lrp_act)
+                    ent = d0.entropy() + dp.entropy().sum(dim=-1)
+                else:
+                    ratio = torch.exp(lr0 + lrp_act)
+                    p0 = torch.softmax(l0, dim=-1)
+                    ent = d0.entropy() + (p0 * dp.entropy()).sum(dim=-1)
+                pg = torch.max(-ma * ratio, -ma * torch.clamp(ratio, 1.0 - clip_coef, 1.0 + clip_coef)).mean()
+                vl = 0.5 * ((v - b_ret[idx]) ** 2).mean()
+                loss = pg - ent_coef * ent.mean() + vf_coef * vl
+                opt.zero_grad()
+                loss.backward()
+                nn.utils.clip_grad_norm_(net.parameters(), 0.5)
+                opt.step()
+        if upd % 10 == 0:
+            pts.append(_eval(upd))
+    return arm_name, pts
+
+
+def _run_one_kd_curve(task: tuple[str, int]) -> tuple[str, list[dict[str, float]]]:
+    import torch.nn as nn
+    from torch.distributions import Categorical
+
+    torch.set_num_threads(1)
+    arm_name, seed = task
+    is_quotient = arm_name.startswith("canonical_quotient")
+    log8 = math.log(8.0)
+
+    class _FactoredNet(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.trunk = nn.Sequential(nn.Linear(32, 64), nn.Tanh(), nn.Linear(64, 64), nn.Tanh())
+            self.head0 = nn.Linear(64, 6)
+            self.head1 = nn.Linear(64, 8)
+            self.val = nn.Linear(64, 1)
+
+        def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            h = self.trunk(x)
+            return self.head0(h), self.head1(h), self.val(h).squeeze(-1)
+
+    class _QuotientNet(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.trunk = nn.Sequential(nn.Linear(32, 64), nn.Tanh(), nn.Linear(64, 64), nn.Tanh())
+            self.head_q = nn.Linear(64, 13)
+            self.val = nn.Linear(64, 1)
+
+        def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            h = self.trunk(x)
+            return self.head_q(h), self.val(h).squeeze(-1)
+
+    num_envs, num_steps, num_updates = 64, 32, 350
+    gamma, gae_lambda, clip_coef, ent_coef, vf_coef = 0.99, 0.95, 0.1, 0.02, 0.5
+    torch.manual_seed(2000 + seed)
+    np.random.seed(2000 + seed)
+    env = _KeyDoorParamEnv(num_envs=num_envs, seed=2000 + seed)
+    net = _QuotientNet() if is_quotient else _FactoredNet()
+    opt = torch.optim.Adam(net.parameters(), lr=1e-3, eps=1e-5)
+
+    def _eval(upd: int) -> dict[str, float]:
+        ev = _KeyDoorParamEnv(num_envs=128, seed=9200 + seed)
+        eo = ev.reset_all()
+        ep_ret = np.zeros(128, dtype=np.float64)
+        ep_sol = np.zeros(128, dtype=np.float64)
+        alive = np.ones(128, dtype=np.bool_)
+        with torch.no_grad():
+            for _t in range(ev.MAX_STEPS):
+                if is_quotient:
+                    lq, _ = net(torch.from_numpy(eo))
+                    aq = lq.argmax(dim=-1)
+                    a0 = torch.clamp(aq, max=5).numpy()
+                    a1 = torch.where(aq >= 5, aq - 5, torch.zeros_like(aq)).numpy()
+                else:
+                    l0, l1, _ = net(torch.from_numpy(eo))
+                    a0, a1 = l0.argmax(dim=-1).numpy(), l1.argmax(dim=-1).numpy()
+                eo, r, d, sol = ev.step(a0, a1)
+                ep_ret[alive] += r[alive]
+                ep_sol[alive & sol] = 1.0
+                alive &= ~d
+        return {"update": float(upd), "mean_return": float(ep_ret.mean()), "solve_rate": float(ep_sol.mean())}
+
+    pts = [_eval(0)]
+    obs_np = env.reset_all()
+    obs_buf = torch.zeros(num_steps, num_envs, 32)
+    a0_buf = torch.zeros(num_steps, num_envs, dtype=torch.long)
+    a1_buf = torch.zeros(num_steps, num_envs, dtype=torch.long)
+    aq_buf = torch.zeros(num_steps, num_envs, dtype=torch.long)
+    lp0_buf = torch.zeros(num_steps, num_envs)
+    lp1_buf = torch.zeros(num_steps, num_envs)
+    lpq_buf = torch.zeros(num_steps, num_envs)
+    rew_buf = torch.zeros(num_steps, num_envs)
+    done_buf = torch.zeros(num_steps, num_envs)
+    val_buf = torch.zeros(num_steps, num_envs)
+
+    for upd in range(1, num_updates + 1):
+        with torch.no_grad():
+            for t in range(num_steps):
+                ot = torch.from_numpy(obs_np)
+                obs_buf[t] = ot
+                if is_quotient:
+                    lq, v = net(ot)
+                    dq = Categorical(logits=lq)
+                    aq = dq.sample()
+                    aq_buf[t], lpq_buf[t] = aq, dq.log_prob(aq)
+                    a0 = torch.clamp(aq, max=5)
+                    a1 = torch.where(aq >= 5, aq - 5, torch.zeros_like(aq))
+                else:
+                    l0, l1, v = net(ot)
+                    d0, d1 = Categorical(logits=l0), Categorical(logits=l1)
+                    a0, a1 = d0.sample(), d1.sample()
+                    lp0_buf[t], lp1_buf[t] = d0.log_prob(a0), d1.log_prob(a1)
+                a0_buf[t], a1_buf[t], val_buf[t] = a0, a1, v
+                obs_np, rn, dn, _ = env.step(a0.numpy(), a1.numpy())
+                rew_buf[t] = torch.from_numpy(rn)
+                done_buf[t] = torch.from_numpy(dn.astype(np.float32))
+            nv = net(torch.from_numpy(obs_np))[-1]
+            adv = torch.zeros_like(rew_buf)
+            lg = torch.zeros(num_envs)
+            for t in reversed(range(num_steps)):
+                nnt = 1.0 - done_buf[t]
+                nxtv = nv if t == num_steps - 1 else val_buf[t + 1]
+                lg = (rew_buf[t] + gamma * nxtv * nnt - val_buf[t]) + gamma * gae_lambda * nnt * lg
+                adv[t] = lg
+            ret = adv + val_buf
+
+        b_obs = obs_buf.reshape(-1, 32)
+        b_a0, b_a1, b_aq = a0_buf.reshape(-1), a1_buf.reshape(-1), aq_buf.reshape(-1)
+        b_lp0, b_lp1, b_lpq = lp0_buf.reshape(-1), lp1_buf.reshape(-1), lpq_buf.reshape(-1)
+        b_adv, b_ret = adv.reshape(-1), ret.reshape(-1)
+        n_b = b_obs.shape[0]
+        mb_s = n_b // 4
+        for _ep in range(4):
+            perm = torch.randperm(n_b)
+            for start in range(0, n_b, mb_s):
+                idx = perm[start : start + mb_s]
+                ma = b_adv[idx]
+                ma = (ma - ma.mean()) / (ma.std() + 1e-8)
+                if is_quotient:
+                    lq, v = net(b_obs[idx])
+                    dq = Categorical(logits=lq)
+                    ratio = torch.exp(dq.log_prob(b_aq[idx]) - b_lpq[idx])
+                    probs = torch.softmax(lq, dim=-1)
+                    if arm_name == "canonical_quotient_bal_kl":
+                        ent = dq.entropy() - probs[:, 5:].sum(dim=-1) * log8
+                    elif arm_name == "canonical_quotient_nomult":
+                        p_act = probs[:, 5:].sum(dim=-1, keepdim=True)
+                        p0 = torch.cat([probs[:, :5], p_act], dim=-1).clamp(min=1e-8)
+                        h0 = -(p0 * torch.log(p0)).sum(dim=-1)
+                        p1 = (probs[:, 5:] / p_act.clamp(min=1e-8)).clamp(min=1e-8)
+                        h1 = -(p1 * torch.log(p1)).sum(dim=-1)
+                        ent = h0 + p_act.squeeze(-1).detach() * h1
+                    else:
+                        ent = dq.entropy()
+                else:
+                    l0, l1, v = net(b_obs[idx])
+                    d0, d1 = Categorical(logits=l0), Categorical(logits=l1)
+                    ratio = torch.exp((d0.log_prob(b_a0[idx]) - b_lp0[idx]) + (d1.log_prob(b_a1[idx]) - b_lp1[idx]))
+                    ent = d0.entropy() + d1.entropy()
+                pg = torch.max(-ma * ratio, -ma * torch.clamp(ratio, 1.0 - clip_coef, 1.0 + clip_coef)).mean()
+                vl = 0.5 * ((v - b_ret[idx]) ** 2).mean()
+                loss = pg - ent_coef * ent.mean() + vf_coef * vl
+                opt.zero_grad()
+                loss.backward()
+                nn.utils.clip_grad_norm_(net.parameters(), 0.5)
+                opt.step()
+        if upd % 25 == 0:
+            pts.append(_eval(upd))
+    return arm_name, pts
+
+
+def _agg_curve_series(raw: dict[str, list[list[dict[str, float]]]], metric: str) -> dict[str, list[dict[str, float]]]:
+    out: dict[str, list[dict[str, float]]] = {}
+    for arm, seed_lists in raw.items():
+        n_pts = len(seed_lists[0])
+        n_seeds = len(seed_lists)
+        series = []
+        for i in range(n_pts):
+            upd = int(seed_lists[0][i]["update"])
+            vals = [sl[i][metric] for sl in seed_lists]
+            m = statistics.mean(vals)
+            se = (statistics.stdev(vals) / math.sqrt(n_seeds)) if n_seeds > 1 else 0.0
+            series.append({"update": upd, "mean": m, "se": se})
+        out[arm] = series
+    return out
+
+
+def run_path1_curves(*, out_dir: Path) -> dict[str, Any]:
+    import multiprocessing as mp
+    from concurrent.futures import ProcessPoolExecutor
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    ctx = mp.get_context("spawn")
+    num_seeds = 10
+
+    ph_cache = out_dir / "_cache_p1_curves_ph.json"
+    if ph_cache.is_file():
+        ph_raw = json.loads(ph_cache.read_text(encoding="utf-8"))
+    else:
+        tasks = [(arm, s) for arm in ("unmasked_hybrid_ppo", "executed_ratio_hybrid_ppo", "selected_param_only_ppo") for s in range(num_seeds)]
+        ph_raw: dict[str, list[list[dict[str, float]]]] = {}
+        with ProcessPoolExecutor(max_workers=4, mp_context=ctx) as ex:
+            for arm, pts in ex.map(_run_one_platform_hard_curve, tasks):
+                ph_raw.setdefault(arm, []).append(pts)
+        ph_cache.write_text(json.dumps(ph_raw) + "\n", encoding="utf-8")
+        print("[path1_curves] PlatformHardEnv 30 runs complete.", flush=True)
+
+    kd_cache = out_dir / "_cache_p1_curves_kd.json"
+    if kd_cache.is_file():
+        kd_raw = json.loads(kd_cache.read_text(encoding="utf-8"))
+    else:
+        tasks = [(arm, s) for arm in ("unmasked_ppo", "canonical_quotient_ppo", "canonical_quotient_bal_kl", "canonical_quotient_nomult") for s in range(num_seeds)]
+        kd_raw: dict[str, list[list[dict[str, float]]]] = {}
+        with ProcessPoolExecutor(max_workers=4, mp_context=ctx) as ex:
+            for arm, pts in ex.map(_run_one_kd_curve, tasks):
+                kd_raw.setdefault(arm, []).append(pts)
+        kd_cache.write_text(json.dumps(kd_raw) + "\n", encoding="utf-8")
+        print("[path1_curves] KeyDoorParamEnv 40 runs complete.", flush=True)
+
+    doc = {
+        "platform_hard": {
+            "goal_rate": _agg_curve_series(ph_raw, "goal_rate"),
+            "mean_return": _agg_curve_series(ph_raw, "mean_return"),
+        },
+        "keydoor": {
+            "solve_rate": _agg_curve_series(kd_raw, "solve_rate"),
+            "mean_return": _agg_curve_series(kd_raw, "mean_return"),
+        },
+    }
+    (out_dir / "path1_curves.json").write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
     return doc
 
 

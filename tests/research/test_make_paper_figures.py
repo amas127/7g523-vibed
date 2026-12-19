@@ -1,4 +1,4 @@
-"""Unit tests for `tools/make_paper_figures.py`."""
+"""Unit tests for `research/make_paper_figures.py`."""
 from __future__ import annotations
 
 import importlib.util
@@ -7,7 +7,7 @@ from pathlib import Path
 
 
 def _load_tool():
-    path = Path(__file__).resolve().parents[1] / "tools" / "make_paper_figures.py"
+    path = Path(__file__).resolve().parents[2] / "research" / "make_paper_figures.py"
     spec = importlib.util.spec_from_file_location("make_paper_figures_test", path)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
@@ -35,6 +35,7 @@ def test_make_paper_figures_generates_and_passes_check(tmp_path: Path) -> None:
         "tab_e5_placement.tex",
         "tab_path1_multidomain.tex",
         "tab_path1_v2_controls.tex",
+        "fig_control_curves.tex",
     }
     assert {p.name for p in tmp_path.glob("*.tex")} == expected
     assert mod.main(["--out-dir", str(tmp_path), "--check"]) == 0

@@ -155,3 +155,7 @@ uv run pytest -q -n 4      # 859 passed（2026-09-29）
 - 文档均为中文；代码/数据论断给 `file:line` 或命令。
 - 单一 owner 接缝：`record` 批量录制、`policies` spec 语法、`study` manifest writer、`prior` 核心、`metrics`/`league`、`placement/`（[ADR-0010](docs/adr/0010-single-owner-seams.md)）。
 - 新增实验按 [docs/plans.md](docs/plans.md) 的 T 编号登记；完成后回填实验索引与规范数字表。
+
+## Research & Reproducibility
+
+Paper-specific experiment scripts, reviewer controls, cloud launch scripts, and LaTeX asset generators are cleanly separated from production code under [`research/`](research/) and [`tests/research/`](tests/research/). See [`research/README.md`](research/README.md) for the code boundary and [`research/REPRODUCE.md`](research/REPRODUCE.md) for step-by-step reproduction commands and the artifact-to-PDF provenance map.

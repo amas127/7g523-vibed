@@ -9,7 +9,7 @@ import numpy as np
 
 
 def _load_tool(filename: str, mod_name: str):
-    path = Path(__file__).resolve().parents[1] / "tools" / filename
+    path = Path(__file__).resolve().parents[2] / "research" / filename
     spec = importlib.util.spec_from_file_location(mod_name, path)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)

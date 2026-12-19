@@ -1,11 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Cloud runner for Tier-2 orthogonal control ablations (12 runs: 4 arms x 3 seeds at 20M steps).
+# Cloud runner for Tier-2 C6 representation control (3 seeds x 20M steps).
 # Usage:
-#   bash tools/cloud_run_tier2.sh                # auto-detect GPUs via nvidia-smi
-#   GPUS=0,1,2,3 bash tools/cloud_run_tier2.sh   # explicit GPU list
-#   SEEDS=1,2,3 ARMS=tier2 STEPS=20000000 bash tools/cloud_run_tier2.sh
+#   bash research/cloud_run_c6.sh
+#   GPUS=0,1,2 SLOTS_PER_GPU=1 bash research/cloud_run_c6.sh
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
@@ -32,14 +31,14 @@ if [[ -z "${GPUS:-}" ]]; then
   fi
 fi
 
-ARMS="${ARMS:-tier2}"
+ARMS="${ARMS:-C6_raw_hand_move_res}"
 SEEDS="${SEEDS:-1,2,3}"
 STEPS="${STEPS:-20000000}"
-SLOTS_PER_GPU="${SLOTS_PER_GPU:-2}"
+SLOTS_PER_GPU="${SLOTS_PER_GPU:-3}"
 RUN_DIR="${RUN_DIR:-runs/paper_e2}"
 OUT_DIR="${OUT_DIR:-artifacts/paper/tier2}"
 
-echo "=== Tier-2 Cloud Training ==="
+echo "=== Tier-2 C6 Cloud Training ==="
 echo "PYTHON  : $PYTHON"
 echo "GPUS    : $GPUS"
 echo "SLOTS   : $SLOTS_PER_GPU"
@@ -52,7 +51,7 @@ echo "OUT_DIR : $OUT_DIR"
 export PYTHONPATH="$ROOT_DIR/src:$ROOT_DIR${PYTHONPATH:+:$PYTHONPATH}"
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}"
 
-"$PYTHON" -u tools/run_paper_tier2.py \
+"$PYTHON" -u research/run_paper_tier2.py \
   --stage train \
   --arms "$ARMS" \
   --seeds "$SEEDS" \
@@ -63,6 +62,6 @@ export OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}"
   --slots-per-gpu "$SLOTS_PER_GPU"
 
 echo ""
-echo "=== Tier-2 training complete ==="
-echo "Copy $RUN_DIR/C*_20m__* back to your local workspace, then run locally:"
-echo "  CUDA_VISIBLE_DEVICES=\"\" OMP_NUM_THREADS=1 .venv/bin/python tools/run_paper_tier2.py --stage eval --eval-workers 4"
+echo "=== C6 training complete ==="
+echo "Copy $RUN_DIR/C6_raw_hand_move_res_20m__* back locally, then run:"
+echo "  CUDA_VISIBLE_DEVICES=\"\" OMP_NUM_THREADS=1 .venv/bin/python research/run_paper_tier2.py --stage eval --eval-workers 4"

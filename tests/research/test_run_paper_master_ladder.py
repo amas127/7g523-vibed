@@ -1,4 +1,4 @@
-"""Unit tests for `tools/run_paper_master_ladder.py`."""
+"""Unit tests for `research/run_paper_master_ladder.py`."""
 from __future__ import annotations
 
 import importlib.util
@@ -10,7 +10,7 @@ import pytest
 
 
 def _load_tool():
-    path = Path(__file__).resolve().parents[1] / "tools" / "run_paper_master_ladder.py"
+    path = Path(__file__).resolve().parents[2] / "research" / "run_paper_master_ladder.py"
     spec = importlib.util.spec_from_file_location("run_paper_master_ladder_test", path)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)

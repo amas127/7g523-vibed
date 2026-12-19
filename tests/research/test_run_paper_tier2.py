@@ -7,19 +7,19 @@ import math
 import sys
 from pathlib import Path
 
-_REPO_ROOT = Path(__file__).resolve().parents[1]
+_REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from tools.run_paper_ablations import (
+from research.run_paper_ablations import (
     E2_ARMS,
     TIER2_ARMS,
     arm_param_count,
     build_train_command,
     main as ablations_main,
 )
-from tools.run_paper_review_checks import run_solver_parity
-from tools.run_paper_tier2 import (
+from research.run_paper_review_checks import run_solver_parity
+from research.run_paper_tier2 import (
     _load_e2_vs_f1,
     compute_ctde_2x2,
     compute_factorial_2x2,

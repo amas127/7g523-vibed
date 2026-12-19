@@ -574,7 +574,7 @@ def format_dry_run(manifest: dict[str, Any]) -> str:
             "",
             "```bash",
             "uv sync --group train",
-            ".venv/bin/python -u tools/run_paper_ablations.py --arms all --seeds 1,2,3 --gpus 0,1,2,3 --slots-per-gpu 2 --stage all",
+            ".venv/bin/python -u research/run_paper_ablations.py --arms all --seeds 1,2,3 --gpus 0,1,2,3 --slots-per-gpu 2 --stage all",
             "```",
         ]
     )

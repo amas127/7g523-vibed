@@ -14,7 +14,7 @@ def _load_tool():
     name = "verify_theory_synthetic"
     if name in sys.modules:
         return sys.modules[name]
-    path = Path(__file__).resolve().parents[1] / "tools" / "verify_theory_synthetic.py"
+    path = Path(__file__).resolve().parents[2] / "research" / "verify_theory_synthetic.py"
     spec = importlib.util.spec_from_file_location(name, path)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)

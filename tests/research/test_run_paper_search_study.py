@@ -14,7 +14,7 @@ def _load_tool():
     name = "run_paper_search_study"
     if name in sys.modules:
         return sys.modules[name]
-    path = Path(__file__).resolve().parents[1] / "tools" / "run_paper_search_study.py"
+    path = Path(__file__).resolve().parents[2] / "research" / "run_paper_search_study.py"
     spec = importlib.util.spec_from_file_location(name, path)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)

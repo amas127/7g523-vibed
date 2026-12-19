@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Optional cloud script for Path 1 k=5 seed expansion on 7g523 + C7_canonical_quotient.
 # Usage:
-#   bash tools/cloud_run_path1.sh
+#   bash research/cloud_run_path1.sh
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
@@ -39,7 +39,7 @@ export PYTHONPATH="$ROOT_DIR/src:$ROOT_DIR${PYTHONPATH:+:$PYTHONPATH}"
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}"
 
 echo "=== Path 1 Cloud Run: C7_canonical_quotient (seeds 1..5) ==="
-"$PYTHON" -u tools/run_paper_tier2.py \
+"$PYTHON" -u research/run_paper_tier2.py \
   --stage train \
   --arms C7_canonical_quotient \
   --seeds 1,2,3,4,5 \
@@ -50,7 +50,7 @@ echo "=== Path 1 Cloud Run: C7_canonical_quotient (seeds 1..5) ==="
   --slots-per-gpu "$SLOTS_PER_GPU"
 
 echo "=== Path 1 Cloud Run: Expand primary ratio-masking arms to seeds 4,5 ==="
-"$PYTHON" -u tools/run_paper_tier2.py \
+"$PYTHON" -u research/run_paper_tier2.py \
   --stage train \
   --arms F1_full,A3_no_suitmask,C2_ratio_mask_only \
   --seeds 4,5 \
