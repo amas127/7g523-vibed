@@ -38,11 +38,13 @@ from typing import Any
 
 from ..actions import resolve
 from ..cards import NUM_CARDS, card_key
+from ..combos import ComboKind
 from ..game import Game, GameState, StepResult, View
 from ..match import Match, TurnHook
 from ..placement import (
     FAST_RANK_PRESETS,
     RANK_TIERS,
+    RANK_WINDOW_SIZE,
     FastRankConfig,
     FastRankSession,
     Opponent,
@@ -63,7 +65,7 @@ from ..trace import (
     step_record,
     trace_filename,
 )
-from ..universal import H_MAX, N_MAX, rules_for_table
+from ..universal import rules_for_table
 from .profile import AccountManager, ProfileStore
 from .view import (
     card_json,
@@ -380,6 +382,7 @@ class TableSession:
         self.newly_unlocked: list[dict[str, Any]] = []
         self.turn = 0
         self.tricks_completed = 0
+        self.game_feats: dict[str, Any] = self._empty_game_feats()
         self.game_index = 0
         self.games_total = 0
         self.ranking_driver: _FastRankDriver | None = None
@@ -394,6 +397,8 @@ class TableSession:
         self.free_policy: Policy | None = None
         #: Whether the live free game opted into the model estimate panel.
         self.show_estimate = False
+        #: Whether the live free game opted into the card counter panel.
+        self.show_counter = True
 
     # -- config ------------------------------------------------------------
 
@@ -891,6 +896,9 @@ class TableSession:
         show_estimate = request.get("estimate", False)
         if not isinstance(show_estimate, bool):
             raise WebError(f"estimate 需要是布尔值：{show_estimate!r}")
+        show_counter = request.get("counter", True)
+        if not isinstance(show_counter, bool):
+            raise WebError(f"counter 需要是布尔值：{show_counter!r}")
 
         self.active_rules = active_rules
         raw_spec = opponent.spec or "random"
@@ -938,6 +946,7 @@ class TableSession:
         self.search = search
         self.free_policy = primary_policy
         self.show_estimate = show_estimate
+        self.show_counter = show_counter
         self.names = seat_names(
             seat,
             active_rules.num_players,
@@ -990,6 +999,7 @@ class TableSession:
         continued = False
         last_opponent_id: str | None = None
         last_soft_score: float | None = None
+        initial_obs: list[tuple[float, float]] = []
         if bool(request.get("continue_career", False)):
             prof = self.profile_store.to_dict()
             cr = prof.get("current_rank")
@@ -1002,9 +1012,6 @@ class TableSession:
                 seat_start = prior_games % 2
                 continued = True
             elif isinstance(cr, Mapping) and isinstance(cr.get("mu"), (int, float)):
-                prior_mu = float(cr["mu"])
-                base_sd = float(cr.get("sigma") or 32.0)
-                prior_sigma = max(18.0, min(85.0, base_sd))
                 prior_games = int(cr.get("games_played") or 0)
                 seat_start = prior_games % 2
                 last_opp = cr.get("last_opponent_id")
@@ -1012,8 +1019,29 @@ class TableSession:
                 raw_y = cr.get("last_soft_score")
                 last_soft_score = float(raw_y) if isinstance(raw_y, (int, float)) else None
                 continued = True
+                parsed_obs = [
+                    (float(x["opp_mu"]), float(x["y"]))
+                    for x in (cr.get("recent_obs") or [])
+                    if isinstance(x, Mapping)
+                    and isinstance(x.get("opp_mu"), (int, float))
+                    and isinstance(x.get("y"), (int, float))
+                ][-RANK_WINDOW_SIZE:]
+                if parsed_obs and (
+                    len(parsed_obs) >= prior_games or len(parsed_obs) >= RANK_WINDOW_SIZE
+                ):
+                    # Exact fixed-size sliding window: fit directly on the last
+                    # RANK_WINDOW_SIZE games with the neutral base prior so old
+                    # history ages out cleanly.
+                    prior_mu = 145.0
+                    prior_sigma = 85.0
+                    initial_obs = parsed_obs
+                else:
+                    prior_mu = float(cr["mu"])
+                    base_sd = float(cr.get("sigma") or 32.0)
+                    prior_sigma = max(18.0, min(85.0, base_sd))
 
-        seed = self._seed_from(request)
+        # Rank mode always draws a fresh random seed; user-supplied seeds are ignored.
+        seed = self.rng.randrange(1 << 32)
         config = FastRankConfig.from_preset(
             preset,
             games=games,
@@ -1024,8 +1052,13 @@ class TableSession:
             continued_from_career=continued,
             last_opponent_id=last_opponent_id,
             last_soft_score=last_soft_score,
+            window_size=RANK_WINDOW_SIZE,
+            initial_obs=initial_obs,
         )
         self.mode = "ranking"
+        self.show_estimate = False
+        self.show_counter = False
+        self.free_policy = None
         self.active_rules = self.rules
         self.games_total = config.games
         self.ranking_driver = _FastRankDriver(
@@ -1042,6 +1075,15 @@ class TableSession:
 
     # -- per-game plumbing ---------------------------------------------------
 
+    @staticmethod
+    def _empty_game_feats() -> dict[str, Any]:
+        return {
+            "bombs_played": 0,
+            "decisive_blow": False,
+            "desperate_comeback": False,
+            "missed_big_bomb": False,
+        }
+
     def begin_match(self, match: Match, record: dict[str, Any] | None = None) -> None:
         """Attach a new match and start recording it as a trace."""
         self.match = match
@@ -1052,16 +1094,22 @@ class TableSession:
                 "steps": [],
             }
         self.record = record
+        self.game_feats = self._empty_game_feats()
         match.on_turn = self._make_on_turn(match, record)
         self.tricks_completed = 0
         self.capture(match)
         self.turn += 1
 
     def _make_on_turn(self, match: Match, record: dict[str, Any]) -> TurnHook:
+        prev_human_hand: set[Any] = set(match.state.hands[self.human_seat])
+        trick_small_bomb_ranks: set[Any] = set()
+
         def on_turn(
             seat: int, action_id: int, suit: int | None, view: View, result: StepResult
         ) -> None:
+            nonlocal prev_human_hand
             action = match.game.catalog[action_id]
+            combo = None
             if action.is_pass:
                 text = "过"
             else:
@@ -1078,6 +1126,10 @@ class TableSession:
                 )
             )
             with self.lock:
+                if seat == self.human_seat and combo is not None and combo.is_bomb:
+                    self.game_feats["bombs_played"] = int(self.game_feats["bombs_played"]) + 1
+                    if combo.kind == ComboKind.SMALL_BOMB and len(combo.cards) == 3:
+                        trick_small_bomb_ranks.add(combo.cards[0].rank)
                 kind_key = (
                     "pass" if action.is_pass else action.kind.name.lower()  # type: ignore[union-attr]
                 )
@@ -1092,6 +1144,25 @@ class TableSession:
                     }
                 )
                 if result.trick_over:
+                    if (
+                        result.winner == self.human_seat
+                        and view.scores[self.human_seat] == 0
+                        and result.points_taken > 50
+                    ):
+                        self.game_feats["decisive_blow"] = True
+                    scores_after = match.state.scores
+                    remaining_points = match.game.rules.total_points - sum(scores_after)
+                    if (
+                        not match.state.done
+                        and scores_after[self.human_seat] == 0
+                        and remaining_points <= 55
+                    ):
+                        self.game_feats["desperate_comeback"] = True
+                    if trick_small_bomb_ranks and self.human_seat in result.refilled:
+                        drawn = set(match.state.hands[self.human_seat]) - prev_human_hand
+                        if any(card.rank in trick_small_bomb_ranks for card in drawn):
+                            self.game_feats["missed_big_bomb"] = True
+                    trick_small_bomb_ranks.clear()
                     self.tricks_completed += 1
                     self.log.append(
                         {
@@ -1102,6 +1173,7 @@ class TableSession:
                             "dug": bool(result.dug),
                         }
                     )
+                prev_human_hand = set(match.state.hands[self.human_seat])
                 self.log = self.log[-80:]
 
         return on_turn
@@ -1291,6 +1363,7 @@ class TableSession:
             steps=len(record["steps"]),
             seed=self.seed,
             trace_path=self.trace_path,
+            game_feats=self.game_feats,
         )
         self.newly_unlocked = newly
         self.result = {
@@ -1646,7 +1719,11 @@ class TableSession:
                         "plays": [
                             play_json(play, ar) for play in view.plays
                         ],
-                        "counter": counter_json(view),
+                        "counter": (
+                            counter_json(view)
+                            if (self.mode == "free" and self.show_counter)
+                            else None
+                        ),
                         "legal": (
                             legal_actions(self.game, view)
                             if self.phase == "human"
@@ -1803,6 +1880,7 @@ class _FastRankDriver:
             steps=len(current.record["steps"]),
             seed=scheduled.seed,
             trace_path=str(path),
+            game_feats=table.game_feats,
         )
         rank_newly = table.profile_store.update_career_rank(
             mu=float(rec.mu_after),
@@ -1812,6 +1890,8 @@ class _FastRankDriver:
             preset=str(session.config.preset),
             last_opponent_id=rec.opponent_id,
             last_soft_score=rec.soft_score,
+            latest_obs=(float(scheduled.opponent.mu), float(rec.soft_score)),
+            reset_obs=(not session.config.continued_from_career and len(session.records) == 1),
         )
         seen_ids = {a["id"] for a in newly}
         for a in rank_newly:
@@ -1895,6 +1975,8 @@ class _FastRankDriver:
                 preset=str(session.config.preset),
                 last_opponent_id=rec.opponent_id,
                 last_soft_score=rec.soft_score,
+                latest_obs=(float(scheduled.opponent.mu), float(rec.soft_score)),
+                reset_obs=(not session.config.continued_from_career and len(session.records) == 1),
             )
             seen_ids = {a["id"] for a in newly}
             for a in rank_newly:
@@ -1904,9 +1986,6 @@ class _FastRankDriver:
             self._persisted_games = len(session.records)
             table.newly_unlocked = newly
             return rec
-
-    def abandon_current(self, reason: str = "quit") -> None:
-        self.forfeit_current(reason=reason)
 
     def finish(self, reason: str) -> None:
         with self.table.lock:

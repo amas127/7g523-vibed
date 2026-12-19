@@ -1065,7 +1065,6 @@ table.games td { padding: 7px 8px; border-bottom: 1px solid rgba(255, 255, 255, 
   color: var(--gold); font-variant-numeric: tabular-nums;
 }
 .rank-score-big.muted { color: var(--ink-dim); }
-.rank-score-ci { font-size: 13.5px; color: var(--ink-muted); font-variant-numeric: tabular-nums; }
 .rank-progress-wrap { display: flex; flex-direction: column; gap: 4px; }
 .rank-progress-cap { font-size: 12px; color: var(--ink-muted); }
 .rank-lobby-stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
@@ -1150,6 +1149,7 @@ table.games td { padding: 7px 8px; border-bottom: 1px solid rgba(255, 255, 255, 
 .ach-title { font-weight: 700; font-size: 13.5px; color: var(--ink); }
 .ach-card.unlocked .ach-title { color: #ffe28a; }
 .ach-desc { font-size: 11.5px; color: var(--ink-muted); margin-top: 2px; }
+.ach-time { font-size: 11px; color: rgba(255, 226, 138, 0.72); margin-top: 4px; font-variant-numeric: tabular-nums; }
 .career-stats-grid {
   display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 10px; margin: 12px 0;
 }
@@ -1224,12 +1224,6 @@ table.games td { padding: 7px 8px; border-bottom: 1px solid rgba(255, 255, 255, 
   color: var(--ink-muted);
   font-size: 12px;
 }
-.stats-sub-count {
-  margin-left: 8px;
-  font-size: 11.5px;
-  color: var(--ink-muted);
-  font-weight: 400;
-}
 .stats-sub-row td {
   background: rgba(0, 0, 0, 0.18);
   color: var(--ink-soft, rgba(255, 255, 255, 0.86));
@@ -1242,4 +1236,23 @@ table.games td { padding: 7px 8px; border-bottom: 1px solid rgba(255, 255, 255, 
 .stats-sub-indent {
   display: inline-block;
   width: 22px;
+}
+.stats-scroll {
+  max-height: 260px;
+  overflow-y: auto;
+  scrollbar-width: thin;
+}
+.stats-traces-scroll {
+  max-height: 300px;
+  margin-top: 14px;
+}
+.stats-scroll table.games {
+  margin-top: 0;
+}
+.stats-scroll table.games thead th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: rgba(10, 29, 22, 0.96);
+  backdrop-filter: blur(4px);
 }

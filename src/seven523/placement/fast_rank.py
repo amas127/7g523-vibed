@@ -31,6 +31,7 @@ __all__ = [
     "FAST_RANK_REPORT_SCHEMA",
     "FAST_RANK_SCHEMA",
     "RANK_TIERS",
+    "RANK_WINDOW_SIZE",
     "FastRankConfig",
     "FastRankRecord",
     "FastRankSession",
@@ -43,6 +44,10 @@ __all__ = [
 FAST_RANK_SCHEMA = "seven523.fast-rank-session"
 FAST_RANK_REPORT_SCHEMA = "seven523.fast-rank-report"
 VERSION = 1
+
+#: Fixed sliding-window size (in ranked games) for rating estimation so old
+#: history ages out and never holds back an improving player.
+RANK_WINDOW_SIZE = 20
 
 #: Seven display tiers spanning the RandomBot=0 .. Lv.8 (273.2+) scale.
 RANK_TIERS: tuple[dict[str, Any], ...] = (
@@ -213,11 +218,21 @@ def select_fast_opponent(
     *,
     last_soft_score: float | None = None,
     scale: float = 42.0,
+    match_temperature: float = 16.0,
+    rng: random.Random | None = None,
 ) -> Opponent:
-    """Bracketed maximum-information opponent picker with gentle anti-repeat."""
+    """Proximity-weighted probabilistic opponent picker with gentle anti-repeat.
+
+    Uses a tight exponential distance kernel ``exp(-|opp.mu - target_mu| / tau)``
+    so closer opponents are strongly favored while nearby misaligned opponents
+    remain possible, and distant rungs drop to near-zero probability.
+    """
+    del scale  # kept in signature for backward compatibility
     ordered = sorted(opponents, key=lambda o: (o.mu, o.id))
     if not ordered:
         raise ValueError("no opponents available for fast ranking")
+    if len(ordered) == 1:
+        return ordered[0]
 
     if not played_ids:
         # Game 0: start cleanly in the middle near mu_hat (e.g. Lv.3/Lv.4).
@@ -235,22 +250,21 @@ def select_fast_opponent(
     for pid in played_ids:
         counts[pid] = counts.get(pid, 0) + 1
     last_id = played_ids[-1]
-    inv_s = 1.0 / max(10.0, float(scale))
+    tau = max(6.0, float(match_temperature))
 
-    best: Opponent | None = None
-    best_score = -1.0
+    weights: list[float] = []
     for opp in ordered:
-        p = _sigmoid((target_mu - opp.mu) * inv_s)
-        info = p * (1.0 - p)
+        w = math.exp(-abs(opp.mu - target_mu) / tau)
         if opp.id == last_id:
-            info *= 0.55
+            w *= 0.65
         elif counts.get(opp.id, 0) >= 2:
-            info *= 0.80
-        if info > best_score:
-            best = opp
-            best_score = info
-    assert best is not None
-    return best
+            w *= 0.85
+        weights.append(w)
+
+    if rng is None or sum(weights) <= 0.0:
+        best_idx = max(range(len(ordered)), key=lambda i: weights[i])
+        return ordered[best_idx]
+    return rng.choices(ordered, weights=weights, k=1)[0]
 
 
 @dataclass(frozen=True, slots=True)
@@ -272,6 +286,8 @@ class FastRankConfig:
     continued_from_career: bool = False
     last_opponent_id: str | None = None
     last_soft_score: float | None = None
+    window_size: int = RANK_WINDOW_SIZE
+    initial_obs: tuple[tuple[float, float], ...] = ()
 
     def __post_init__(self) -> None:
         if self.games < 1 or self.games > 50:
@@ -288,6 +304,8 @@ class FastRankConfig:
             raise ValueError("prior_sigma must be positive")
         if self.seat_start not in (0, 1):
             raise ValueError("seat_start must be 0 or 1")
+        if self.window_size < 1:
+            raise ValueError("window_size must be positive")
 
     @classmethod
     def from_preset(
@@ -302,6 +320,8 @@ class FastRankConfig:
         continued_from_career: bool = False,
         last_opponent_id: str | None = None,
         last_soft_score: float | None = None,
+        window_size: int = RANK_WINDOW_SIZE,
+        initial_obs: Sequence[tuple[float, float]] = (),
     ) -> "FastRankConfig":
         meta = FAST_RANK_PRESETS.get(preset) or FAST_RANK_PRESETS["single"]
         g = int(games) if games is not None else int(meta["games"])
@@ -319,6 +339,8 @@ class FastRankConfig:
             continued_from_career=continued_from_career,
             last_opponent_id=last_opponent_id,
             last_soft_score=last_soft_score,
+            window_size=max(1, int(window_size)),
+            initial_obs=tuple((float(m), float(y)) for m, y in initial_obs),
         )
 
 
@@ -406,13 +428,24 @@ class FastRankSession:
             (self.config.seat_start + i) % 2 for i in range(self.target_games)
         ]
         self._seeds: list[int] = self._draw_seeds(self.target_games)
-        self._obs: list[tuple[float, float]] = []
+        win_n = int(self.config.window_size)
+        self._obs: list[tuple[float, float]] = [
+            (float(m), float(y)) for m, y in self.config.initial_obs
+        ][-win_n:]
         self._records: list[FastRankRecord] = []
         self._rows: list[tuple[dict[str, Any], float]] = []
         self._trace_mu: float | None = None
         self._trace_sigma: float | None = None
-        self._mu_hat: float = float(self.config.prior_mu)
-        self._sigma_hat: float = float(self.config.prior_sigma)
+        if self._obs:
+            self._mu_hat, self._sigma_hat = fit_fast_rank(
+                self._obs,
+                prior_mu=self.config.prior_mu,
+                prior_sigma=self.config.prior_sigma,
+                scale=self.config.scale,
+            )
+        else:
+            self._mu_hat = float(self.config.prior_mu)
+            self._sigma_hat = float(self.config.prior_sigma)
         self._stopped_reason: str | None = None
         self.prior_off_reason: str | None = None
 
@@ -489,6 +522,7 @@ class FastRankSession:
             played_ids,
             last_soft_score=last_y,
             scale=self.config.scale,
+            rng=self.rng,
         )
         return ScheduledGame(
             index=index,
@@ -569,6 +603,7 @@ class FastRankSession:
             try:
                 row = self.trace_prior.features(dict(trace), verify=False)
                 self._rows.append((row, scheduled.opponent.mu))
+                self._rows = self._rows[-int(self.config.window_size) :]
                 self._trace_mu = session_mean(
                     self.trace_prior.doc,
                     [r for r, _ in self._rows],
@@ -582,6 +617,7 @@ class FastRankSession:
                 self._trace_sigma = None
 
         self._obs.append((float(scheduled.opponent.mu), y))
+        self._obs = self._obs[-int(self.config.window_size) :]
         mu_after, sigma_after = fit_fast_rank(
             self._obs,
             prior_mu=self.config.prior_mu,

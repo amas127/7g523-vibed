@@ -177,6 +177,10 @@ def test_counter_is_public_information(tmp_path):
     for card in snap["your_hand"]:
         assert mine[card["rank"]] >= 1
 
+    # Free play can opt out of the card counter explicitly.
+    table.start({"mode": "free", "opponent_id": "random", "seat": 0, "seed": 7, "counter": False})
+    assert table.snapshot()["counter"] is None
+
 
 def test_snapshot_shapes_are_stable(tmp_path):
     table = _table(tmp_path)
@@ -1489,10 +1493,24 @@ def test_http_account_isolation_rank_and_traces(tmp_path: Path) -> None:
 def test_web_single_game_ranking_persists_per_game_and_resumes(tmp_path: Path) -> None:
     table = _table(tmp_path)
 
-    # Game 1: single-game ranking saves current_rank immediately on completion.
+    # Game 1: single-game ranking disables model_estimate even if previously enabled or requested,
+    # and saves current_rank immediately on completion.
+    table.show_estimate = True
     table.start(
-        {"mode": "ranking", "preset": "single", "games": 1, "use_prior": False, "seed": 11}
+        {
+            "mode": "ranking",
+            "preset": "single",
+            "games": 1,
+            "use_prior": False,
+            "estimate": True,
+            "seed": 11,
+        }
     )
+    assert table.show_estimate is False
+    snap1 = table.snapshot()
+    assert snap1["model_estimate"] is None
+    assert snap1["counter"] is None
+    assert table.seed != 11
     assert table.human_seat == 0
     while table.phase == "human":
         _first_legal(table)
@@ -1660,6 +1678,175 @@ def test_profile_by_players_merges_hand_sizes_and_separates_opponents(tmp_path: 
     assert migrated["3"]["total_score"] == 150
     assert migrated["3"]["by_opponent"]["lv6"]["games"] == 1
     assert migrated["3"]["by_opponent"]["lv6"]["total_score"] == 55
+
+
+def test_new_ingame_achievements_profile_and_tracker(tmp_path: Path) -> None:
+    from seven523.cards import Card, Rank, Suit
+    from seven523.game import Game, GameState, Phase, StepResult
+    from seven523.match import Match
+    from seven523.web.profile import ProfileStore
+
+    # 1. ProfileStore unlock rules:
+    #    - decisive_blow requires >= Lv.4 (even on loss)
+    #    - desperate_comeback requires win + 2P + >= Lv.4
+    #    - bomb_barrage & missed_big_bomb unlock regardless of opponent level / outcome
+    store = ProfileStore(tmp_path / "profile.json")
+    on_loss_low = store.record_game_outcome(
+        won=False,
+        draw=False,
+        human_score=40,
+        num_players=2,
+        hand_size=7,
+        opponent_id="lv3",
+        opponent_mu=200.0,
+        game_feats={
+            "decisive_blow": True,
+            "bombs_played": 4,
+            "desperate_comeback": True,
+            "missed_big_bomb": True,
+        },
+    )
+    assert {a["id"] for a in on_loss_low} == {
+        "bomb_barrage",
+        "missed_big_bomb",
+    }
+
+    on_loss_lv4 = store.record_game_outcome(
+        won=False,
+        draw=False,
+        human_score=40,
+        num_players=2,
+        hand_size=7,
+        opponent_id="lv4",
+        opponent_mu=251.6,
+        game_feats={
+            "decisive_blow": True,
+            "desperate_comeback": True,
+        },
+    )
+    assert {a["id"] for a in on_loss_lv4} == {"decisive_blow"}
+
+    # Winning 3P vs lv4 or 2P vs lv3 must NOT unlock desperate_comeback.
+    on_win_3p = store.record_game_outcome(
+        won=True,
+        draw=False,
+        human_score=60,
+        num_players=3,
+        hand_size=7,
+        opponent_id="lv4",
+        opponent_mu=251.6,
+        game_feats={"desperate_comeback": True},
+    )
+    assert {a["id"] for a in on_win_3p} == {"first_win"}
+
+    on_win_2p_lv3 = store.record_game_outcome(
+        won=True,
+        draw=False,
+        human_score=60,
+        num_players=2,
+        hand_size=7,
+        opponent_id="lv3",
+        opponent_mu=218.0,
+        game_feats={"desperate_comeback": True},
+    )
+    assert on_win_2p_lv3 == []
+
+    on_win_2p_lv4 = store.record_game_outcome(
+        won=True,
+        draw=False,
+        human_score=60,
+        num_players=2,
+        hand_size=7,
+        opponent_id="lv4",
+        opponent_mu=251.6,
+        game_feats={"desperate_comeback": True},
+    )
+    assert {a["id"] for a in on_win_2p_lv4} == {"desperate_comeback"}
+
+    # 2. TableSession._make_on_turn live tracking for missed_big_bomb, bomb_barrage, decisive_blow, desperate_comeback.
+    table = _table(tmp_path)
+    game = Game(DEFAULT_RULES)
+    c9_s = Card(Rank.R9, Suit.SPADE)
+    c9_h = Card(Rank.R9, Suit.HEART)
+    c9_d = Card(Rank.R9, Suit.DIAMOND)
+    c9_c = Card(Rank.R9, Suit.CLUB)
+    c4_s = Card(Rank.R4, Suit.SPADE)
+    c6_s = Card(Rank.R6, Suit.SPADE)
+    c8_s = Card(Rank.R8, Suit.SPADE)
+    c4_h = Card(Rank.R4, Suit.HEART)
+    c6_h = Card(Rank.R6, Suit.HEART)
+
+    bomb_9_id = next(
+        i
+        for i, a in enumerate(game.catalog)
+        if not a.is_pass and a.kind.value == "small_bomb" and a.ranks == (Rank.R9,)
+    )
+    pass_id = next(i for i, a in enumerate(game.catalog) if a.is_pass)
+
+    # Seat 1 has a full 7-card hand so seat 0 draws c9_c on refill right after playing 3x9.
+    opp_full = frozenset(
+        {
+            Card(Rank.R4, Suit.HEART),
+            Card(Rank.R4, Suit.CLUB),
+            Card(Rank.R4, Suit.DIAMOND),
+            Card(Rank.R6, Suit.HEART),
+            Card(Rank.R6, Suit.CLUB),
+            Card(Rank.R6, Suit.DIAMOND),
+            Card(Rank.R8, Suit.HEART),
+        }
+    )
+    init_state2 = GameState(
+        hands=(frozenset({c9_s, c9_h, c9_d, c4_s, c6_s}), opp_full),
+        draw_pile=(c9_c,),
+        scores=(0, 45),
+        trick_points=55,
+        trick_cards=(),
+        revealed=(c4_s, Card(Rank.R4, Suit.HEART)),
+        current=0,
+        incumbent=None,
+        last_player=None,
+        collected=0,
+        phase=Phase.PLAY,
+    )
+    match2 = Match(DEFAULT_RULES, [None, None], state=init_state2)
+    table.human_seat = 0
+    table.begin_match(match2)
+
+    match2.step(bomb_9_id)
+    assert table.game_feats["bombs_played"] == 1
+    match2.step(pass_id)
+    # Seat 0 was at 0 pts and took 55 > 50 pts -> decisive_blow!
+    assert table.game_feats["decisive_blow"] is True
+    # Seat 0 drew c9_c right after playing 3x9 -> missed_big_bomb!
+    assert table.game_feats["missed_big_bomb"] is True
+
+    # Test desperate_comeback trigger: seat 0 at 0 pts, opponent wins trick bringing opp to 45 (remaining = 55).
+    init_state3 = GameState(
+        hands=(frozenset({c4_s, c6_s}), frozenset({c4_h, c6_h})),
+        draw_pile=(c8_s,),
+        scores=(0, 35),
+        trick_points=10,
+        trick_cards=(),
+        revealed=(c4_s, c4_h),
+        current=1,
+        incumbent=None,
+        last_player=None,
+        collected=0,
+        phase=Phase.PLAY,
+    )
+    match3 = Match(DEFAULT_RULES, [None, None], state=init_state3)
+    table.human_seat = 0
+    table.begin_match(match3)
+    single_4_id = next(
+        i
+        for i, a in enumerate(game.catalog)
+        if not a.is_pass and a.kind.value == "single" and a.ranks == (Rank.R4,)
+    )
+    match3.step(single_4_id)
+    match3.step(pass_id)
+    assert match3.state.scores == (0, 45)
+    assert table.game_feats["desperate_comeback"] is True
+
 
 
 

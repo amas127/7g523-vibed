@@ -20,7 +20,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from ..placement.fast_rank import fit_fast_rank, tier_for_mu
+from ..placement.fast_rank import RANK_WINDOW_SIZE, fit_fast_rank, tier_for_mu
 
 __all__ = [
     "ACCOUNTS_SCHEMA",
@@ -38,24 +38,35 @@ _MAX_RECENT_TRACES = 50
 _PBKDF2_ITERS = 120_000
 
 ACHIEVEMENTS: tuple[dict[str, str], ...] = (
-    {"id": "first_win", "title": "初露锋芒", "icon": "✨", "desc": "赢得第 1 场对局"},
-    {"id": "streak_5", "title": "五连胜", "icon": "🔥", "desc": "达成 5 连胜"},
-    {"id": "streak_10", "title": "势不可挡", "icon": "⚡", "desc": "达成 10 连胜"},
-    {"id": "high_score_100", "title": "席卷分牌", "icon": "💰", "desc": "单局得分 100 分"},
+    {"id": "first_win", "title": "初露锋芒", "icon": "✨", "desc": "赢得一场对局"},
+    {"id": "streak_10", "title": "势不可挡", "icon": "⚡", "desc": "在排位赛中达成 10 连胜"},
+    {"id": "high_score_100", "title": "席卷分牌", "icon": "💰", "desc": "对阵 Lv.4 及以上对手单局得分 100 分"},
+    {"id": "decisive_blow", "title": "一锤定音", "icon": "🔨", "desc": "对阵 Lv.4 及以上对手，0 分时单墩斩获超过 50 分"},
+    {"id": "bomb_barrage", "title": "狂轰乱炸", "icon": "💣", "desc": "单局打出至少 4 次炸弹"},
+    {"id": "desperate_comeback", "title": "绝境翻盘", "icon": "⚔️", "desc": "在 2 人牌桌对阵 Lv.4 及以上对手，0 分且剩余分牌 55 分时逆转取胜"},
+    {"id": "missed_big_bomb", "title": "擦肩而过", "icon": "💨", "desc": "打出三张小炸弹后，补牌摸到第 4 张同点数牌"},
     {
         "id": "beat_universal_150m",
         "title": "弑神者",
         "icon": "🌟",
         "desc": "击败 Lv.6 万象宗师",
     },
-    {"id": "multiplayer_win", "title": "多人称王", "icon": "🎲", "desc": "在 4 人牌桌夺冠"},
-    {"id": "tier_immortal", "title": "不朽牌手", "icon": "💎", "desc": "排位分突破 250"},
-    {"id": "tier_legend", "title": "传说牌圣", "icon": "⚡", "desc": "排位达到传说牌圣（≥ 275）"},
+    {"id": "multiplayer_win", "title": "多人称王", "icon": "🎲", "desc": "在 4 人牌桌击败 Lv.4 及以上对手夺冠"},
+    {"id": "tier_legend", "title": "传说牌圣", "icon": "⚡", "desc": "排位等级达到传说牌圣"},
 )
 
 _ACH_BY_ID = {a["id"]: a for a in ACHIEVEMENTS}
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
 _SAFE_ASCII_RE = re.compile(r"[^a-z0-9_-]+")
+_OPP_LEVEL_RE = re.compile(r"lv\.?\s*(\d+)", re.IGNORECASE)
+
+
+def _opponent_level(opponent_id: str, opponent_label: str = "") -> int | None:
+    for text in (opponent_id, opponent_label):
+        m = _OPP_LEVEL_RE.search(str(text or ""))
+        if m:
+            return int(m.group(1))
+    return None
 
 
 def _now_iso() -> str:
@@ -113,6 +124,8 @@ def _empty_doc() -> dict[str, Any]:
             "ranked_games": 0,
             "current_streak": 0,
             "best_streak": 0,
+            "ranked_streak": 0,
+            "best_ranked_streak": 0,
             "best_score": 0,
             "total_score": 0,
             "total_steps": 0,
@@ -237,6 +250,8 @@ class ProfileStore:
             "ranked_games",
             "current_streak",
             "best_streak",
+            "ranked_streak",
+            "best_ranked_streak",
             "best_score",
             "total_score",
             "total_steps",
@@ -436,6 +451,7 @@ class ProfileStore:
         steps: int = 0,
         seed: int | None = None,
         trace_path: str | None = None,
+        game_feats: Mapping[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
         newly: list[dict[str, Any]] = []
         with self._lock:
@@ -497,6 +513,7 @@ class ProfileStore:
             po_row["total_score"] = int(po_row["total_score"]) + score_val
 
             result_str = "win" if won else ("draw" if draw else "loss")
+            opp_level = _opponent_level(opponent_id, opponent_label)
             if won:
                 st["wins"] = int(st["wins"]) + 1
                 t_row["wins"] = int(t_row["wins"]) + 1
@@ -505,6 +522,12 @@ class ProfileStore:
                 po_row["wins"] = int(po_row["wins"]) + 1
                 st["current_streak"] = int(st["current_streak"]) + 1
                 st["best_streak"] = max(int(st["best_streak"]), int(st["current_streak"]))
+                if is_ranked:
+                    st["ranked_streak"] = int(st.get("ranked_streak") or 0) + 1
+                    st["best_ranked_streak"] = max(
+                        int(st.get("best_ranked_streak") or 0),
+                        int(st["ranked_streak"]),
+                    )
                 tw = set(st["tables_won"])
                 tw.add(table_key)
                 st["tables_won"] = sorted(tw)
@@ -512,17 +535,22 @@ class ProfileStore:
                     st["best_opponent_mu"] = round(float(opponent_mu), 2)
                     st["best_opponent_id"] = str(opponent_id)
                 self._unlock("first_win", newly)
-                if int(st["current_streak"]) >= 5:
-                    self._unlock("streak_5", newly)
-                if int(st["current_streak"]) >= 10:
+                if is_ranked and int(st.get("ranked_streak") or 0) >= 10:
                     self._unlock("streak_10", newly)
-                if score_val >= 100:
+                if score_val >= 100 and opp_level is not None and opp_level >= 4:
                     self._unlock("high_score_100", newly)
-                opp_l = str(opponent_id).lower()
-                if opp_l == "lv6" or "lv.6" in str(opponent_label or "").lower():
+                if opp_level == 6:
                     self._unlock("beat_universal_150m", newly)
-                if int(num_players) == 4:
+                if int(num_players) == 4 and opp_level is not None and opp_level >= 4:
                     self._unlock("multiplayer_win", newly)
+                if (
+                    game_feats
+                    and game_feats.get("desperate_comeback")
+                    and int(num_players) == 2
+                    and opp_level is not None
+                    and opp_level >= 4
+                ):
+                    self._unlock("desperate_comeback", newly)
             elif draw:
                 st["draws"] = int(st["draws"]) + 1
                 t_row["draws"] = int(t_row["draws"]) + 1
@@ -536,6 +564,20 @@ class ProfileStore:
                 p_row["losses"] = int(p_row["losses"]) + 1
                 po_row["losses"] = int(po_row["losses"]) + 1
                 st["current_streak"] = 0
+                if is_ranked:
+                    st["ranked_streak"] = 0
+
+            if game_feats:
+                if (
+                    game_feats.get("decisive_blow")
+                    and opp_level is not None
+                    and opp_level >= 4
+                ):
+                    self._unlock("decisive_blow", newly)
+                if int(game_feats.get("bombs_played") or 0) >= 4:
+                    self._unlock("bomb_barrage", newly)
+                if game_feats.get("missed_big_bomb"):
+                    self._unlock("missed_big_bomb", newly)
 
             p_row["by_opponent"][opp_key] = po_row
             by_players[n_key] = p_row
@@ -586,6 +628,8 @@ class ProfileStore:
         preset: str = "quick",
         last_opponent_id: str | None = None,
         last_soft_score: float | None = None,
+        latest_obs: tuple[float, float] | None = None,
+        reset_obs: bool = False,
     ) -> list[dict[str, Any]]:
         newly: list[dict[str, Any]] = []
         with self._lock:
@@ -607,6 +651,27 @@ class ProfileStore:
                 if last_soft_score is not None
                 else prev.get("last_soft_score")
             )
+            if reset_obs:
+                recent_obs: list[dict[str, float]] = []
+            else:
+                recent_obs = [
+                    {
+                        "opp_mu": round(float(x["opp_mu"]), 2),
+                        "y": round(float(x["y"]), 4),
+                    }
+                    for x in (prev.get("recent_obs") or [])
+                    if isinstance(x, Mapping)
+                    and isinstance(x.get("opp_mu"), (int, float))
+                    and isinstance(x.get("y"), (int, float))
+                ]
+            if latest_obs is not None:
+                recent_obs.append(
+                    {
+                        "opp_mu": round(float(latest_obs[0]), 2),
+                        "y": round(float(latest_obs[1]), 4),
+                    }
+                )
+            recent_obs = recent_obs[-RANK_WINDOW_SIZE:]
             self._doc["current_rank"] = {
                 "mu": mu_f,
                 "sigma": sd_f,
@@ -617,13 +682,12 @@ class ProfileStore:
                 "preset": str(preset),
                 "last_opponent_id": eff_last_opp,
                 "last_soft_score": eff_last_y,
+                "recent_obs": recent_obs,
                 "updated_at": _now_iso(),
                 "history": hist,
             }
             if self._doc["peak_mu"] is None or mu_f > float(self._doc["peak_mu"]):
                 self._doc["peak_mu"] = mu_f
-            if mu_f >= 250.0:
-                self._unlock("tier_immortal", newly)
             if mu_f >= 275.0:
                 self._unlock("tier_legend", newly)
             self._save()
@@ -784,6 +848,7 @@ class ProfileStore:
                 preset=preset,
                 last_opponent_id=opp_id,
                 last_soft_score=0.0,
+                latest_obs=(opp_mu, 0.0),
             )
             return {
                 "opponent_id": opp_id,

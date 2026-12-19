@@ -78,7 +78,7 @@ uv run --group train 7g523-eval --checkpoint runs/<run>/agent.pt --episodes 1000
 
 | 命令 | 作用 |
 |---|---|
-| `uv run 7g523-web` | 浏览器牌桌：2–4 人 × 5–9 张自由对战、随打随停单局排位（Just Rank）、本地账号与 8 枚成就徽章；内置纯 NumPy 6 档通用模型，无需 PyTorch（手册：[docs/human-play.md](docs/human-play.md)） |
+| `uv run 7g523-web` | 浏览器牌桌：2–4 人 × 5–9 张自由对战、随打随停单局排位（Just Rank）、本地账号与 10 枚成就徽章；内置纯 NumPy 6 档通用模型，无需 PyTorch（手册：[docs/human-play.md](docs/human-play.md)） |
 | `uv run 7g523-desktop` | 原生桌面窗口（`pywebview` + 内置本地服务，支持 `--browser` / `--smoke-test`；打包指南：[docs/packaging.md](docs/packaging.md)） |
 | `uv run 7g523` | 随机 bot 演示一局 |
 | `uv run 7g523-play` | 终端人机对战；打 `.pt` checkpoint 需 `--group train`（手册：[docs/human-play.md](docs/human-play.md)） |

@@ -11,6 +11,7 @@ from seven523.placement import (
     FastRankSession,
     Opponent,
     fit_fast_rank,
+    select_fast_opponent,
     soft_outcome,
     tier_for_mu,
 )
@@ -142,64 +143,93 @@ def test_fast_rank_extend_and_career_continuation(tmp_path: Path) -> None:
 def test_profile_store_persistence_and_achievements(tmp_path: Path) -> None:
     p = tmp_path / "profile.json"
     store = ProfileStore(p)
-    assert len(ACHIEVEMENTS) == 8
+    assert len(ACHIEVEMENTS) == 10
+    ach_by_id = {a["id"]: a for a in ACHIEVEMENTS}
+    assert "streak_5" not in ach_by_id
+    assert "tier_immortal" not in ach_by_id
+    assert ach_by_id["first_win"]["desc"] == "赢得一场对局"
+    assert ach_by_id["tier_legend"]["desc"] == "排位等级达到传说牌圣"
 
-    # A 3-player 85-point win vs lv5 should only unlock first_win.
-    unlocked_partial = store.record_game_outcome(
-        won=True,
-        draw=False,
-        human_score=85,
-        num_players=3,
-        hand_size=7,
-        opponent_id="lv5",
-        opponent_mu=265.3,
-        opponent_is_universal=True,
-        is_ranked=True,
-    )
-    assert {a["id"] for a in unlocked_partial} == {"first_win"}
-
-    # A 4-player 100-point win vs lv6 unlocks high_score_100, beat_universal_150m, multiplayer_win.
-    unlocked = store.record_game_outcome(
+    # A 4-player 100-point win vs lv3 (< Lv.4) should only unlock first_win.
+    unlocked_low = store.record_game_outcome(
         won=True,
         draw=False,
         human_score=100,
         num_players=4,
         hand_size=7,
+        opponent_id="lv3",
+        opponent_mu=218.0,
+        opponent_is_universal=True,
+        is_ranked=False,
+    )
+    assert {a["id"] for a in unlocked_low} == {"first_win"}
+
+    # A 4-player 100-point win vs lv4 (>= Lv.4) unlocks high_score_100 and multiplayer_win.
+    unlocked_lv4 = store.record_game_outcome(
+        won=True,
+        draw=False,
+        human_score=100,
+        num_players=4,
+        hand_size=7,
+        opponent_id="lv4",
+        opponent_mu=251.6,
+        opponent_is_universal=True,
+        is_ranked=False,
+    )
+    assert {a["id"] for a in unlocked_lv4} == {"high_score_100", "multiplayer_win"}
+
+    # Beating lv6 unlocks beat_universal_150m.
+    unlocked_lv6 = store.record_game_outcome(
+        won=True,
+        draw=False,
+        human_score=60,
+        num_players=2,
+        hand_size=7,
         opponent_id="lv6",
         opponent_mu=274.6,
         opponent_is_universal=True,
-        is_ranked=True,
+        is_ranked=False,
     )
-    ids = {a["id"] for a in unlocked}
-    assert ids == {"high_score_100", "beat_universal_150m", "multiplayer_win"}
+    assert {a["id"] for a in unlocked_lv6} == {"beat_universal_150m"}
 
-    # Streak milestones: 5 wins -> streak_5, 10 wins -> streak_10.
+    # 10 free-play wins in a row must NOT unlock streak_10 (ranked-only).
+    for _ in range(10):
+        res = store.record_game_outcome(
+            won=True, draw=False, human_score=60, num_players=2, hand_size=7,
+            opponent_id="lv3", opponent_mu=218.0, is_ranked=False,
+        )
+        assert res == []
+
+    # 9 ranked wins + 1 ranked loss resets ranked_streak; 10 consecutive ranked wins unlocks streak_10.
+    for _ in range(9):
+        res = store.record_game_outcome(
+            won=True, draw=False, human_score=60, num_players=2, hand_size=7,
+            opponent_id="lv3", opponent_mu=218.0, is_ranked=True,
+        )
+        assert res == []
+    store.record_game_outcome(
+        won=False, draw=False, human_score=40, num_players=2, hand_size=7,
+        opponent_id="lv3", opponent_mu=218.0, is_ranked=True,
+    )
     streak_ids: set[str] = set()
-    for _ in range(3):
+    for _ in range(9):
         res = store.record_game_outcome(
             won=True, draw=False, human_score=60, num_players=2, hand_size=7,
-            opponent_id="lv3", opponent_mu=218.0,
+            opponent_id="lv3", opponent_mu=218.0, is_ranked=True,
         )
         streak_ids.update(a["id"] for a in res)
-    assert streak_ids == {"streak_5"}
-    for _ in range(5):
-        res = store.record_game_outcome(
-            won=True, draw=False, human_score=60, num_players=2, hand_size=7,
-            opponent_id="lv3", opponent_mu=218.0,
-        )
-        streak_ids.update(a["id"] for a in res)
-    assert streak_ids == {"streak_5", "streak_10"}
-
-    # Immortal tier requires mu >= 250.
-    rank_below = store.update_career_rank(
-        mu=240.0, sigma=28.0, ci_half_width=54.9, games_played=4, preset="single"
+    assert streak_ids == set()
+    res_10 = store.record_game_outcome(
+        won=True, draw=False, human_score=60, num_players=2, hand_size=7,
+        opponent_id="lv3", opponent_mu=218.0, is_ranked=True,
     )
-    assert rank_below == []
+    assert {a["id"] for a in res_10} == {"streak_10"}
 
-    rank_immortal = store.update_career_rank(
+    # Only tier_legend remains (tier_immortal removed).
+    rank_mid = store.update_career_rank(
         mu=250.0, sigma=25.0, ci_half_width=49.0, games_played=5, preset="single"
     )
-    assert {a["id"] for a in rank_immortal} == {"tier_immortal"}
+    assert rank_mid == []
 
     rank_legend = store.update_career_rank(
         mu=275.0, sigma=22.0, ci_half_width=43.1, games_played=6, preset="single"
@@ -218,7 +248,14 @@ def test_profile_store_persistence_and_achievements(tmp_path: Path) -> None:
     assert reloaded["player_name"] == "雀圣"
     assert reloaded["current_rank"]["mu"] == pytest.approx(275.0)
     assert len(reloaded["saved_scores"]) == 1
-    assert len(reloaded["achievements"]) == 8
+    assert set(reloaded["achievements"].keys()) == {
+        "first_win",
+        "high_score_100",
+        "multiplayer_win",
+        "beat_universal_150m",
+        "streak_10",
+        "tier_legend",
+    }
 
     # Reset clears cleanly
     empty = store.reset()
@@ -282,3 +319,119 @@ def test_single_game_ranking_and_seamless_checkpoint_continuation(tmp_path: Path
     assert seen_seats == [0, 1, 0, 1]
     assert games_played == 4
     assert seen_sigmas[0] > seen_sigmas[1] > seen_sigmas[2] > seen_sigmas[3]
+
+
+def test_select_fast_opponent_prefers_closer_allows_nearby_mismatch() -> None:
+    ladder = (
+        Opponent("lv1", 83.0, spec="random"),
+        Opponent("lv2", 160.7, spec="random"),
+        Opponent("lv3", 218.0, spec="random"),
+        Opponent("lv4", 251.6, spec="random"),
+        Opponent("lv5", 265.3, spec="random"),
+        Opponent("lv6", 274.6, spec="random"),
+    )
+    rng = random.Random(12345)
+    counts: dict[str, int] = {o.id: 0 for o in ladder}
+    for _ in range(2000):
+        opp = select_fast_opponent(
+            252.0,
+            25.0,
+            ladder,
+            played_ids=["lv3"],
+            rng=rng,
+        )
+        counts[opp.id] += 1
+
+    # Closer opponents are matched much more frequently than farther ones.
+    assert counts["lv4"] > counts["lv5"] > counts["lv6"] > counts["lv3"]
+    # Nearby misaligned opponents remain genuinely possible.
+    assert counts["lv5"] > 200
+    assert counts["lv6"] > 80
+    assert counts["lv3"] > 30
+    # Very distant rungs are effectively excluded.
+    assert counts["lv1"] == 0
+    assert counts["lv2"] < 25
+
+
+def test_fast_rank_sliding_window_drops_old_history(tmp_path: Path) -> None:
+    from seven523.placement import RANK_WINDOW_SIZE
+
+    assert RANK_WINDOW_SIZE == 20
+
+    # Player A starts with 20 losses against lv1 (81.6), then wins 20 games vs lv6 (265.4).
+    old_losses = [(81.6, soft_outcome(20, 80)) for _ in range(RANK_WINDOW_SIZE)]
+    cfg_a = FastRankConfig.from_preset(
+        "single",
+        games=RANK_WINDOW_SIZE,
+        window_size=RANK_WINDOW_SIZE,
+        initial_obs=old_losses,
+    )
+    sess_a = FastRankSession(
+        opponents=(Opponent("lv6", 265.4, spec="random"),),
+        anchors={},
+        directory=tmp_path / "win_a",
+        session_id="win_a",
+        config=cfg_a,
+        rng=random.Random(1),
+    )
+    sess_a.begin()
+    sess_a._allow_early_stop = False
+    for i in range(RANK_WINDOW_SIZE):
+        sched = sess_a.next_game()
+        assert sched is not None
+        scores = (75, 25) if sched.seat == 0 else (25, 75)
+        sess_a.commit_game(
+            sched,
+            scores=scores,
+            trace={"final_scores": list(scores)},
+            trace_path=tmp_path / "win_a" / f"g{i}.json",
+        )
+
+    # Player B has NO old losses and plays the exact same 20 wins vs lv6.
+    cfg_b = FastRankConfig.from_preset(
+        "single",
+        games=RANK_WINDOW_SIZE,
+        window_size=RANK_WINDOW_SIZE,
+    )
+    sess_b = FastRankSession(
+        opponents=(Opponent("lv6", 265.4, spec="random"),),
+        anchors={},
+        directory=tmp_path / "win_b",
+        session_id="win_b",
+        config=cfg_b,
+        rng=random.Random(1),
+    )
+    sess_b.begin()
+    sess_b._allow_early_stop = False
+    for i in range(RANK_WINDOW_SIZE):
+        sched = sess_b.next_game()
+        assert sched is not None
+        scores = (75, 25) if sched.seat == 0 else (25, 75)
+        sess_b.commit_game(
+            sched,
+            scores=scores,
+            trace={"final_scores": list(scores)},
+            trace_path=tmp_path / "win_b" / f"g{i}.json",
+        )
+
+    # Old losses completely aged out: Player A matches Player B's rating!
+    assert sess_a.mu == pytest.approx(sess_b.mu, abs=1e-4)
+    assert sess_a.sigma == pytest.approx(sess_b.sigma, abs=1e-4)
+    assert sess_a.mu > 275.0
+
+    # ProfileStore caps persisted recent_obs to RANK_WINDOW_SIZE.
+    store = ProfileStore(tmp_path / "prof.json")
+    for idx in range(RANK_WINDOW_SIZE + 5):
+        store.update_career_rank(
+            mu=200.0 + idx,
+            sigma=25.0,
+            ci_half_width=49.0,
+            games_played=idx + 1,
+            latest_obs=(200.0 + idx, 0.8),
+        )
+    saved_obs = store.to_dict()["current_rank"]["recent_obs"]
+    assert len(saved_obs) == RANK_WINDOW_SIZE
+    assert saved_obs[0]["opp_mu"] == pytest.approx(205.0)
+    assert saved_obs[-1]["opp_mu"] == pytest.approx(200.0 + RANK_WINDOW_SIZE + 4)
+
+

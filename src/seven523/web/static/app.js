@@ -15,13 +15,14 @@ const S = {
   snap: null,
   screen: "home",
   setup: {
-    opponent: "lv6",
+    opponent: "lv3",
     numPlayers: 2,
     handSize: 7,
     seat: -1, // -1 = random seat
     seed: "",
     usePrior: true,
     estimate: false,
+    counter: true,
     rankContinue: true,
     playerNameDraft: "",
   },
@@ -55,7 +56,6 @@ const S = {
     free: false,
     rank: false,
     acct: false,
-    careerReset: false,
     resultDetails: false,
   },
 };
@@ -208,11 +208,16 @@ function isSpecPlayable(spec, anchor) {
   return Boolean(S.cfg && S.cfg.torch);
 }
 
-function bestManifestOpponent() {
+function defaultManifestOpponent() {
   const opps = (S.cfg && S.cfg.opponents) || [];
   const playable = opps.filter((o) => isSpecPlayable(o.spec, o.anchor));
   if (!playable.length) return null;
-  return playable.reduce((best, cur) => (Number(cur.mu || 0) > Number(best.mu || 0) ? cur : best), playable[0]);
+  const lv3 = playable.find(
+    (o) => String(o.id || "").toLowerCase() === "lv3" || /lv\.?\s*3\b/i.test(String(o.label || ""))
+  );
+  if (lv3) return lv3;
+  const sorted = playable.slice().sort((a, b) => Number(a.mu || 0) - Number(b.mu || 0));
+  return sorted[Math.floor(sorted.length / 2)];
 }
 
 function sortHandCards(cards) {
@@ -530,7 +535,7 @@ function rankingPanel(snap) {
     `<section class="panel progress-panel">` +
     `<h2>排位赛 ${tier.icon ? esc(tier.icon) : ""}</h2>` +
     `<div class="metric"><span>当前段位</span><b style="color:${esc(tier.color || "#ffe28a")}">${esc(tier.label || "定级中")}</b></div>` +
-    `<div class="metric"><span>排位分</span><b>${fmt(est.mu)} ± ${fmt(est.ci_half_width)}</b></div>` +
+    `<div class="metric"><span>排位分</span><b>${fmt(est.mu)}</b></div>` +
     `<div class="bar"><i style="width:${Number(tier.progress_pct || 0)}%"></i></div>` +
     (rows ? `<div class="record-list">${rows}</div>` : `<small>本局结束后自动更新并保存排位分。</small>`) +
     `</section>`
@@ -538,6 +543,7 @@ function rankingPanel(snap) {
 }
 
 function estimatePanel(snap) {
+  if (!snap || snap.mode === "ranking") return "";
   const est = snap.model_estimate;
   if (!est) return "";
   const hasWin = est.win_prob != null;
@@ -573,6 +579,7 @@ function estimatePanel(snap) {
 }
 
 function renderCounter(snap) {
+  if (!snap || snap.mode === "ranking") return "";
   const counter = snap.counter;
   if (!counter) return "";
   const open = Boolean(S.counterOpen);
@@ -1209,6 +1216,11 @@ function renderFreeSetup() {
     .join("");
 
   const freeAdvBody =
+    `<div class="field"><label>记牌器</label>` +
+    `<div class="seg">` +
+    `<button data-counter="0" class="${s.counter ? "" : "on"}">关闭</button>` +
+    `<button data-counter="1" class="${s.counter ? "on" : ""}">开启</button>` +
+    `</div><small>对局右侧显示已出与未见牌统计。</small></div>` +
     `<div class="field"><label>AI 局势提示</label>` +
     `<div class="seg">` +
     `<button data-estimate="0" class="${s.estimate ? "" : "on"}">关闭</button>` +
@@ -1256,9 +1268,7 @@ function renderPlaceSetup() {
     `<div class="seg">` +
     `<button data-prior="1" class="${s.usePrior ? "on" : ""}" ${prior ? "" : "disabled"}>开启（推荐）</button>` +
     `<button data-prior="0" class="${s.usePrior ? "" : "on"}">仅看得分</button>` +
-    `</div></div>` +
-    `<div class="field"><label>随机种子（可选）</label>` +
-    `<input type="text" id="seed-input" value="${esc(s.seed)}" placeholder="留空则随机"></div>`;
+    `</div></div>`;
 
   const tier = (cr && cr.tier) || {};
   const stats = (prof && prof.stats) || {};
@@ -1285,7 +1295,6 @@ function renderPlaceSetup() {
       `<div class="rank-tier-name" style="color:${esc(tier.color || "#ffe28a")}">${esc(tier.label || "已定级")}</div>` +
       `<div class="rank-score-row">` +
       `<span class="rank-score-big">${fmt(cr.mu)}</span>` +
-      `<span class="rank-score-ci">± ${fmt(cr.ci_half_width)}</span>` +
       (lastDelta != null ? formatDeltaBadge(lastDelta) : "") +
       `</div></div></div>` +
       `<div class="rank-progress-wrap">` +
@@ -1398,7 +1407,7 @@ function renderRankingRound() {
     `<div class="tier-crest">${esc(tier.icon || "🏅")}</div>` +
     `<div class="rank-hero-copy">` +
     `<div class="rank-tier-name" style="color:${esc(tier.color || "#ffe28a")}">${esc(tier.label || "定级中")}</div>` +
-    `<div class="career-meta">排位分 <b>${fmt(est.mu)} ± ${fmt(est.ci_half_width)}</b> · 本局变动 ${fmtSigned(last.delta_mu, 1)} · 已自动保存</div>` +
+    `<div class="career-meta">排位分 <b>${fmt(est.mu)}</b> · 本局变动 ${fmtSigned(last.delta_mu, 1)} · 已自动保存</div>` +
     `<div class="bar" style="width:240px;max-width:65vw"><i style="width:${Number(tier.progress_pct || 0)}%"></i></div>` +
     `</div></div>` +
     `<table class="games"><thead><tr><th>局</th><th>对手</th><th>比分</th><th>结果</th><th>分数变化</th></tr></thead><tbody>${rows}</tbody></table>` +
@@ -1457,7 +1466,7 @@ function renderRankingSummary() {
     `<div class="tier-crest lg">${esc(tier.icon || "🏅")}</div>` +
     `<div class="rank-hero-copy">` +
     `<div class="rank-tier-name" style="color:${esc(tier.color || "#ffe28a")}">${esc(tier.label || "已定级")}</div>` +
-    `<div class="ci-big">${fmt(h.mu)} ± ${fmt(h.ci_half_width)} <small>（95% CI · 本轮 ${h.n} 局）</small></div>` +
+    `<div class="ci-big">${fmt(h.mu)} <small>（本轮 ${h.n} 局）</small></div>` +
     `<div class="modebar" style="padding:4px 0">` +
     `<span class="badge green">✓ 进度已自动保存</span>` +
     `<span class="badge gold">战绩 ${h.wins || 0}胜 ${h.losses || 0}负 ${h.draws || 0}平</span>` +
@@ -1470,7 +1479,6 @@ function renderRankingSummary() {
     `<div class="actions">` +
     `<button class="btn lg primary" data-nav="extend-ranking" ${S.busy ? "disabled" : ""}>再来一局</button>` +
     `<button class="btn lg" data-nav="save-rank" ${saved || S.busy ? "disabled" : ""}>${saved ? "✓ 已存为快照" : "保存成绩快照"}</button>` +
-    `<button class="btn lg" data-nav="career">荣誉殿堂</button>` +
     `<button class="btn lg ghost" data-nav="home">返回首页</button>` +
     `</div>` +
     `</div></div></div>`
@@ -1506,7 +1514,7 @@ function renderAccountScreen() {
             (a.has_password ? `<span class="badge gold">🔒</span>` : "") +
             `</div>` +
             `<div class="career-meta">` +
-            `${cr ? esc(tier.label) : "未定级"} · ${a.games_played || 0} 局 (${wr}% 胜) · 成就 ${a.achievements_count || 0}/${(prof.achievement_catalog || []).length || 8}` +
+            `${cr ? esc(tier.label) : "未定级"} · ${a.games_played || 0} 局 (${wr}% 胜) · 成就 ${a.achievements_count || 0}/${(prof.achievement_catalog || []).length || 10}` +
             `</div>` +
             `</div>` +
             `<div class="account-card-actions">` +
@@ -1644,12 +1652,16 @@ function renderCareer() {
 
   const achHTML = catalog
     .map((a) => {
-      const done = Boolean(unlockedMap[a.id]);
+      const rec = unlockedMap[a.id];
+      const done = Boolean(rec);
+      const unlockedAt = rec && rec.unlocked_at ? String(rec.unlocked_at).replace("T", " ") : "";
       return (
         `<div class="ach-card ${done ? "unlocked" : ""}">` +
         `<div class="ach-icon">${esc(a.icon)}</div>` +
         `<div><div class="ach-title">${esc(a.title)} ${done ? "✓" : ""}</div>` +
-        `<div class="ach-desc">${esc(a.desc)}</div></div>` +
+        `<div class="ach-desc">${esc(a.desc)}</div>` +
+        (unlockedAt ? `<div class="ach-time">达成于 ${esc(unlockedAt)}</div>` : "") +
+        `</div>` +
         `</div>`
       );
     })
@@ -1661,7 +1673,7 @@ function renderCareer() {
           (item) =>
             `<tr><td>${esc(item.saved_at || "")}</td>` +
             `<td>${esc((item.tier && item.tier.icon) || "🏅")} ${esc(item.label || "")}</td>` +
-            `<td><b>${fmt(item.mu)}</b> ± ${fmt(item.ci_half_width)}</td>` +
+            `<td><b>${fmt(item.mu)}</b></td>` +
             `<td>${item.games_played || 0} 局 (${item.wins || 0}胜 ${item.losses || 0}负)</td>` +
             `<td><button class="btn sm" data-continue-saved-mu="${esc(item.mu)}" data-continue-saved-sd="${esc(item.sigma || 30)}">继续排位</button></td></tr>`
         )
@@ -1690,10 +1702,9 @@ function renderCareer() {
             return String((subMap[a] || {}).label || a).localeCompare(String((subMap[b] || {}).label || b));
           });
           const isOpen = Boolean(S.statsExpanded && S.statsExpanded[nk]);
-          const oppHint = oppKeys.length ? `<span class="stats-sub-count">${oppKeys.length} 档对手</span>` : "";
           let html =
             `<tr class="stats-group-row ${isOpen ? "open" : ""}" data-toggle-stats-n="${esc(nk)}" role="button" tabindex="0" aria-expanded="${isOpen}">` +
-            `<td><span class="stats-caret">${isOpen ? "▾" : "▸"}</span><b>${esc(nk)}人局</b>${oppHint}</td>` +
+            `<td><span class="stats-caret">${isOpen ? "▾" : "▸"}</span><b>${esc(nk)}人局</b></td>` +
             `<td class="num"><b>${g}</b></td>` +
             `<td class="num">${w}/${l}/${d}</td>` +
             `<td class="num"><b>${wr}%</b></td>` +
@@ -1777,17 +1788,12 @@ function renderCareer() {
     tabBody =
       `<div class="setup-card">` +
       `<div class="table-scroll"><table class="games"><thead><tr><th>保存时间</th><th>段位</th><th>排位分</th><th>局数</th><th>操作</th></tr></thead><tbody>${savedRows}</tbody></table></div>` +
-      advToggleHTML(
-        "careerReset",
-        "管理档案",
-        `<button class="btn sm danger" data-nav="reset-profile">清空当前档案</button>`
-      ) +
       `</div>`;
   } else if (tab === "stats") {
     tabBody =
       `<div class="setup-card">` +
-      `<div class="table-scroll"><table class="games stats-table"><thead><tr><th>牌桌人数 / 对手</th><th class="num">局数</th><th class="num">胜/负/平</th><th class="num">胜率</th><th class="num">均分</th></tr></thead><tbody>${playerStatRows}</tbody></table></div>` +
-      `<div class="table-scroll" style="margin-top:14px"><table class="games"><thead><tr><th>时间</th><th>模式</th><th>牌桌</th><th>对手</th><th>比分</th><th>结果</th></tr></thead><tbody>${traceRows}</tbody></table></div>` +
+      `<div class="table-scroll stats-scroll"><table class="games stats-table"><thead><tr><th>牌桌人数 / 对手</th><th class="num">局数</th><th class="num">胜/负/平</th><th class="num">胜率</th><th class="num">均分</th></tr></thead><tbody>${playerStatRows}</tbody></table></div>` +
+      `<div class="table-scroll stats-scroll stats-traces-scroll"><table class="games"><thead><tr><th>时间</th><th>模式</th><th>牌桌</th><th>对手</th><th>比分</th><th>结果</th></tr></thead><tbody>${traceRows}</tbody></table></div>` +
       `</div>`;
   } else {
     tabBody =
@@ -1806,7 +1812,7 @@ function renderCareer() {
     `<div class="rank-tier-name" style="color:${esc(tier.color || "#ffe28a")}">${esc(prof.player_name || "牌桌挑战者")} · ${esc(tier.label)} ` +
     (activeUser ? `<span class="badge sky">@${esc(activeUser)}</span>` : `<span class="badge">游客</span>`) +
     `</div>` +
-    `<div class="career-meta">${cr ? `排位分 ${fmt(cr.mu)} ± ${fmt(cr.ci_half_width)} · 已打 ${cr.games_played || 0} 局` : "完成排位即可解锁段位徽章"}</div>` +
+    `<div class="career-meta">${cr ? `排位分 ${fmt(cr.mu)} · 已打 ${cr.games_played || 0} 局` : "完成排位即可解锁段位徽章"}</div>` +
     (S.editingName
       ? `<div class="name-row">` +
         `<input type="text" id="player-name-input" maxlength="24" value="${esc(S.setup.playerNameDraft || prof.player_name || "")}" placeholder="输入你的昵称">` +
@@ -1814,9 +1820,9 @@ function renderCareer() {
         `<button class="btn sm ghost" data-nav="toggle-edit-name">取消</button>` +
         `</div>`
       : `<div class="name-row">` +
-        (cr ? `<button class="btn sm primary" data-nav="continue_career">继续排位</button>` : `<button class="btn sm primary" data-nav="place_setup">开始定级</button>`) +
         `<button class="btn sm" data-nav="toggle-edit-name">改名</button>` +
         `<button class="btn sm ghost" data-nav="account">${activeUser ? "管理账号" : "创建账号"}</button>` +
+        `<button class="btn sm danger" data-nav="reset-profile">清空当前档案</button>` +
         `</div>`) +
     `</div></div>` +
     `<div class="career-stats-grid">` +
@@ -1937,6 +1943,7 @@ async function startFree() {
       seat: s.seat,
       seed,
       estimate: Boolean(s.estimate),
+      counter: Boolean(s.counter),
     };
     apply(await api("/api/start", payload));
     S.lastStart = {
@@ -1947,6 +1954,7 @@ async function startFree() {
       seat: s.seat,
       seed,
       estimate: s.estimate,
+      counter: s.counter,
     };
   } catch (error) {
     toast(error.message);
@@ -1962,7 +1970,6 @@ async function startRanking(overrideContinue) {
   _exitBeaconSent = false;
   render();
   try {
-    const seed = s.seed === "" ? null : s.seed;
     const payload = {
       mode: "ranking",
       preset: "single",
@@ -1971,7 +1978,6 @@ async function startRanking(overrideContinue) {
       continue_career: Boolean(
         overrideContinue === true ? true : overrideContinue === false ? false : s.rankContinue
       ),
-      seed,
     };
     if (overrideContinue && typeof overrideContinue === "object") {
       payload.preset = "single";
@@ -2145,9 +2151,9 @@ function setUniversalTable(nextN, nextH) {
 }
 
 async function quickPlay() {
-  const top = bestManifestOpponent();
-  if (top) {
-    S.setup.opponent = top.id;
+  const def = defaultManifestOpponent();
+  if (def) {
+    S.setup.opponent = def.id;
     S.setup.seed = "";
     await startFree();
     return;
@@ -2263,6 +2269,12 @@ function bindEvents() {
     const estimateEl = event.target.closest("[data-estimate]");
     if (estimateEl) {
       S.setup.estimate = estimateEl.dataset.estimate === "1";
+      render();
+      return;
+    }
+    const counterEl = event.target.closest("[data-counter]");
+    if (counterEl) {
+      S.setup.counter = counterEl.dataset.counter === "1";
       render();
       return;
     }
@@ -2413,6 +2425,7 @@ function bindEvents() {
       return;
     }
     if (event.key === "c" || event.key === "C") {
+      if (snap.mode === "ranking" || !snap.counter) return;
       event.preventDefault();
       S.counterOpen = !S.counterOpen;
       render();
@@ -2561,6 +2574,7 @@ function onNav(nav) {
       render();
       break;
     case "toggle-counter-table":
+      if (S.snap && (S.snap.mode === "ranking" || !S.snap.counter)) break;
       S.counterOpen = !S.counterOpen;
       render();
       break;
@@ -2609,9 +2623,9 @@ async function boot() {
     if (S.profile && S.profile.current_rank) {
       S.setup.rankContinue = true;
     }
-    const top = bestManifestOpponent();
-    if (top) {
-      S.setup.opponent = top.id;
+    const def = defaultManifestOpponent();
+    if (def) {
+      S.setup.opponent = def.id;
     } else {
       const first = (S.cfg.opponents || [])[0];
       S.setup.opponent = first ? first.id : "lv1";
