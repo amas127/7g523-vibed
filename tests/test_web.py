@@ -1704,6 +1704,8 @@ def test_new_ingame_achievements_profile_and_tracker(tmp_path: Path) -> None:
             "bombs_played": 4,
             "desperate_comeback": True,
             "missed_big_bomb": True,
+            "big_dig": True,
+            "counter_bomb": True,
         },
     )
     assert {a["id"] for a in on_loss_low} == {
@@ -1722,9 +1724,11 @@ def test_new_ingame_achievements_profile_and_tracker(tmp_path: Path) -> None:
         game_feats={
             "decisive_blow": True,
             "desperate_comeback": True,
+            "big_dig": True,
+            "counter_bomb": True,
         },
     )
-    assert {a["id"] for a in on_loss_lv4} == {"decisive_blow"}
+    assert {a["id"] for a in on_loss_lv4} == {"decisive_blow", "big_dig", "counter_bomb"}
 
     # Winning 3P vs lv4 or 2P vs lv3 must NOT unlock desperate_comeback.
     on_win_3p = store.record_game_outcome(
@@ -1846,6 +1850,47 @@ def test_new_ingame_achievements_profile_and_tracker(tmp_path: Path) -> None:
     match3.step(pass_id)
     assert match3.state.scores == (0, 45)
     assert table.game_feats["desperate_comeback"] is True
+
+    # Test counter_bomb + big_dig: opponent plays 3x4 small bomb, human counters with 3x9 small bomb
+    # and goes out with empty draw pile, digging 30 pts (three Ks) from opponent's hand!
+    bomb_4_id = next(
+        i
+        for i, a in enumerate(game.catalog)
+        if not a.is_pass and a.kind.value == "small_bomb" and a.ranks == (Rank.R4,)
+    )
+    init_state4 = GameState(
+        hands=(
+            frozenset({c9_s, c9_h, c9_d}),
+            frozenset(
+                {
+                    Card(Rank.R4, Suit.HEART),
+                    Card(Rank.R4, Suit.CLUB),
+                    Card(Rank.R4, Suit.DIAMOND),
+                    Card(Rank.RK, Suit.SPADE),
+                    Card(Rank.RK, Suit.HEART),
+                    Card(Rank.RK, Suit.CLUB),
+                }
+            ),
+        ),
+        draw_pile=(),
+        scores=(30, 40),
+        trick_points=0,
+        trick_cards=(),
+        revealed=(c9_s, Card(Rank.R4, Suit.HEART)),
+        current=1,
+        incumbent=None,
+        last_player=None,
+        collected=0,
+        phase=Phase.PLAY,
+    )
+    match4 = Match(DEFAULT_RULES, [None, None], state=init_state4)
+    table.human_seat = 0
+    table.begin_match(match4)
+    match4.step(bomb_4_id)
+    match4.step(bomb_9_id)
+    assert match4.done
+    assert table.game_feats["counter_bomb"] is True
+    assert table.game_feats["big_dig"] is True
 
 
 

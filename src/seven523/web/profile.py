@@ -45,6 +45,8 @@ ACHIEVEMENTS: tuple[dict[str, str], ...] = (
     {"id": "bomb_barrage", "title": "狂轰乱炸", "icon": "💣", "desc": "单局打出至少 4 次炸弹"},
     {"id": "desperate_comeback", "title": "绝境翻盘", "icon": "⚔️", "desc": "在 2 人牌桌对阵 Lv.4 及以上对手，0 分且剩余分牌 55 分时逆转取胜"},
     {"id": "missed_big_bomb", "title": "擦肩而过", "icon": "💨", "desc": "打出三张小炸弹后，补牌摸到第 4 张同点数牌"},
+    {"id": "big_dig", "title": "满载撬底", "icon": "⛏️", "desc": "对阵 Lv.4 及以上对手，通过撬底单次收走 ≥ 30 分"},
+    {"id": "counter_bomb", "title": "炸上加炸", "icon": "💥", "desc": "对阵 Lv.4 及以上对手，用更大的炸弹反压对手的炸弹"},
     {
         "id": "beat_universal_150m",
         "title": "弑神者",
@@ -578,6 +580,18 @@ class ProfileStore:
                     self._unlock("bomb_barrage", newly)
                 if game_feats.get("missed_big_bomb"):
                     self._unlock("missed_big_bomb", newly)
+                if (
+                    game_feats.get("big_dig")
+                    and opp_level is not None
+                    and opp_level >= 4
+                ):
+                    self._unlock("big_dig", newly)
+                if (
+                    game_feats.get("counter_bomb")
+                    and opp_level is not None
+                    and opp_level >= 4
+                ):
+                    self._unlock("counter_bomb", newly)
 
             p_row["by_opponent"][opp_key] = po_row
             by_players[n_key] = p_row

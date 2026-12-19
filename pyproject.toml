@@ -1,6 +1,6 @@
 [project]
 name = "7g523"
-version = "0.1.0"
+version = "0.1.1"
 description = "7鬼523: pure-rules card game core + Gym-shaped RL env"
 authors = [{ name = "amas127", email = "amadeusxu127@gmail.com" }]
 requires-python = ">=3.12,<3.13"

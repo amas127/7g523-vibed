@@ -143,7 +143,7 @@ def test_fast_rank_extend_and_career_continuation(tmp_path: Path) -> None:
 def test_profile_store_persistence_and_achievements(tmp_path: Path) -> None:
     p = tmp_path / "profile.json"
     store = ProfileStore(p)
-    assert len(ACHIEVEMENTS) == 10
+    assert len(ACHIEVEMENTS) == 12
     ach_by_id = {a["id"]: a for a in ACHIEVEMENTS}
     assert "streak_5" not in ach_by_id
     assert "tier_immortal" not in ach_by_id

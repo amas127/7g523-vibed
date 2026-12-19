@@ -37,7 +37,7 @@ from pathlib import Path
 from typing import Any
 
 from ..actions import resolve
-from ..cards import NUM_CARDS, card_key
+from ..cards import NUM_CARDS, card_key, point_value
 from ..combos import ComboKind
 from ..game import Game, GameState, StepResult, View
 from ..match import Match, TurnHook
@@ -1082,6 +1082,8 @@ class TableSession:
             "decisive_blow": False,
             "desperate_comeback": False,
             "missed_big_bomb": False,
+            "big_dig": False,
+            "counter_bomb": False,
         }
 
     def begin_match(self, match: Match, record: dict[str, Any] | None = None) -> None:
@@ -1130,6 +1132,12 @@ class TableSession:
                     self.game_feats["bombs_played"] = int(self.game_feats["bombs_played"]) + 1
                     if combo.kind == ComboKind.SMALL_BOMB and len(combo.cards) == 3:
                         trick_small_bomb_ranks.add(combo.cards[0].rank)
+                    if (
+                        view.incumbent is not None
+                        and view.incumbent.is_bomb
+                        and view.last_player != self.human_seat
+                    ):
+                        self.game_feats["counter_bomb"] = True
                 kind_key = (
                     "pass" if action.is_pass else action.kind.name.lower()  # type: ignore[union-attr]
                 )
@@ -1150,6 +1158,14 @@ class TableSession:
                         and result.points_taken > 50
                     ):
                         self.game_feats["decisive_blow"] = True
+                    if result.dug and result.winner == self.human_seat:
+                        trick_pts = sum(point_value(c) for c in view.trick_cards) + (
+                            sum(point_value(c) for c in combo.cards)
+                            if combo is not None
+                            else 0
+                        )
+                        if (result.points_taken - trick_pts) >= 30:
+                            self.game_feats["big_dig"] = True
                     scores_after = match.state.scores
                     remaining_points = match.game.rules.total_points - sum(scores_after)
                     if (

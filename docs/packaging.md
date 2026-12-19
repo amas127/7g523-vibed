@@ -3,7 +3,7 @@
 本仓库提供 **无 PyTorch、无 C 编译器的纯 NumPy 轻量桌面打包链路**：
 
 - **界面**：复用 `7g523-web` 牌桌前端 + `pywebview` 原生窗口（Windows 10/11 使用系统内置 Edge WebView2，关窗即退出）。
-- **AI 推理**：纯 NumPy 通用 `(N, H)` 推理运行时（[`src/seven523/npnet.py`](../src/seven523/npnet.py)），不打包 PyTorch / SciPy / C99 搜索库。内置 6 档 fp16 量化 `.npz` 通用模型（约 `24 MiB`），支持 `2–4 人 × 5–9 张` 自由对战、单局随打随停排位（Just Rank）、本地账号与 10 枚成就徽章。
+- **AI 推理**：纯 NumPy 通用 `(N, H)` 推理运行时（[`src/seven523/npnet.py`](../src/seven523/npnet.py)），不打包 PyTorch / SciPy / C99 搜索库。内置 6 档 fp16 量化 `.npz` 通用模型（约 `24 MiB`），支持 `2–4 人 × 5–9 张` 自由对战、单局随打随停排位（Just Rank）、本地账号与 12 枚成就徽章。
 - **数据隔离**：安装包只读资源位于 `bundle/`；用户存档（`profile.json`、`accounts.json`、`accounts/<slug>.json`）、对局记录（`traces/`）、WebView2 缓存与日志（`desktop.log`）始终写入 OS 用户数据目录：
   - Windows：`%LOCALAPPDATA%\7g523`
   - Linux：`~/.local/share/7g523`

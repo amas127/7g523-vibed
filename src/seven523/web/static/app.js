@@ -1514,7 +1514,7 @@ function renderAccountScreen() {
             (a.has_password ? `<span class="badge gold">🔒</span>` : "") +
             `</div>` +
             `<div class="career-meta">` +
-            `${cr ? esc(tier.label) : "未定级"} · ${a.games_played || 0} 局 (${wr}% 胜) · 成就 ${a.achievements_count || 0}/${(prof.achievement_catalog || []).length || 10}` +
+            `${cr ? esc(tier.label) : "未定级"} · ${a.games_played || 0} 局 (${wr}% 胜) · 成就 ${a.achievements_count || 0}/${(prof.achievement_catalog || []).length || 12}` +
             `</div>` +
             `</div>` +
             `<div class="account-card-actions">` +
