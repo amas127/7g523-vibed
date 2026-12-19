@@ -54,7 +54,7 @@ try {
         # Install the package (without train/torch/scipy) + packaging tools.
         & $VenvPython -m pip install --no-deps -e .
         if ($LASTEXITCODE -ne 0) { throw "pip install --no-deps -e . failed" }
-        & $VenvPython -m pip install "gymnasium>=1.3.0" "openskill>=6.2" "numpy>=1.26" "pywebview>=5.3" "pyinstaller>=6.10"
+        & $VenvPython -m pip install "numpy>=1.26" "pywebview>=5.3" "pyinstaller>=6.10"
         if ($LASTEXITCODE -ne 0) { throw "Failed to install packaging dependencies" }
     }
 

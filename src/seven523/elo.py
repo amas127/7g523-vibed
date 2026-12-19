@@ -28,9 +28,10 @@ from __future__ import annotations
 import math
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from typing import Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
-from openskill.models import PlackettLuce, PlackettLuceRating
+if TYPE_CHECKING:
+    from openskill.models import PlackettLuce, PlackettLuceRating
 
 __all__ = [
     "DEFAULT_BETA",
@@ -171,6 +172,8 @@ class Fit:
 
 def _model(config: FitConfig) -> PlackettLuce:
     """The openskill model for one fit (``mu``/``sigma`` seed the defaults)."""
+    from openskill.models import PlackettLuce
+
     return PlackettLuce(
         mu=config.prior.mu,
         sigma=config.prior.sigma,

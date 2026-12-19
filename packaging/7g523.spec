@@ -36,24 +36,7 @@ hiddenimports: list[str] = [
     "seven523.web.view",
     "seven523.placement",
     "seven523.placement.fast_rank",
-    "openskill.models.weng_lin.plackett_luce",
 ]
-
-# Collect openskill + its top-level mypyc runtime extension (*__mypyc.<ext>).
-try:
-    os_datas, os_bins, os_hidden = collect_all("openskill")
-    datas += os_datas
-    binaries += os_bins
-    hiddenimports += os_hidden
-    import openskill as _openskill
-
-    _sp_root = Path(_openskill.__file__).resolve().parent.parent
-    for _mypyc in _sp_root.glob("*__mypyc*"):
-        if _mypyc.is_file():
-            binaries.append((str(_mypyc), "."))
-            hiddenimports.append(_mypyc.name.split(".", 1)[0])
-except Exception:
-    pass
 
 # Collect pywebview runtime assets (e.g. WebView2Loader.dll on Windows).
 try:
@@ -64,7 +47,8 @@ try:
 except Exception:
     pass
 
-# Exclude heavy training/dev packages so the installer stays compact (~30-50 MB).
+# Exclude heavy training/dev packages, unused stdlib/NumPy submodules, and
+# non-target pywebview backends so the installer and app stay compact.
 excludes = [
     "torch",
     "torchvision",
@@ -82,6 +66,36 @@ excludes = [
     "notebook",
     "pandas",
     "cv2",
+    "openskill",
+    "gymnasium",
+    "cloudpickle",
+    "farama_notifications",
+    "numpy.testing",
+    "numpy.f2py",
+    "numpy.distutils",
+    "numpy.doc",
+    "unittest",
+    "pydoc",
+    "doctest",
+    "test",
+    "idlelib",
+    "ensurepip",
+    "venv",
+    "sqlite3",
+    "xmlrpc",
+    "ftplib",
+    "imaplib",
+    "poplib",
+    "smtplib",
+    "telnetlib",
+    "curses",
+    "lib2to3",
+    "distutils",
+    "setuptools",
+    "pkg_resources",
+    "webview.platforms.android",
+    "webview.platforms.cef",
+    "webview.platforms.mshtml",
     "seven523.networks",
     "seven523.universal_net",
     "seven523.universal_ppo",
@@ -94,6 +108,22 @@ excludes = [
     "seven523.league",
     "seven523.mcts",
 ]
+if sys.platform == "win32":
+    excludes += [
+        "webview.platforms.cocoa",
+        "webview.platforms.gtk",
+        "webview.platforms.qt",
+        "gi",
+        "PyQt5",
+        "PyQt6",
+        "PySide2",
+        "PySide6",
+    ]
+else:
+    excludes += [
+        "webview.platforms.winforms",
+        "webview.platforms.edgechromium",
+    ]
 
 a = Analysis(
     [str(ENTRY)],

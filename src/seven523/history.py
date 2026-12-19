@@ -15,8 +15,14 @@ from __future__ import annotations
 
 import functools
 
-import gymnasium as gym
 import numpy as np
+
+try:
+    import gymnasium as gym
+except ImportError:  # pragma: no cover - optional in standalone desktop runtime
+    gym = None  # type: ignore[assignment]
+
+_WrapperBase: type = gym.Wrapper if gym is not None else object
 
 from .cards import NUM_CARDS, card_id
 from .combos import ComboKind, classify
@@ -258,7 +264,7 @@ def encode_history(
     return tokens
 
 
-class EventHistoryWrapper(gym.Wrapper):
+class EventHistoryWrapper(_WrapperBase):
     """Expose the current ``View``'s event tensors on every step.
 
     The training loop reads ``last_events`` / ``last_event_seats`` /
@@ -281,6 +287,8 @@ class EventHistoryWrapper(gym.Wrapper):
         blind: bool = False,
         noisy: bool = False,
     ) -> None:
+        if gym is None:
+            raise ImportError("gymnasium is required to instantiate EventHistoryWrapper")
         super().__init__(env)
         self.rules = rules
         self.length = event_length(rules) if length is None else int(length)
@@ -340,7 +348,7 @@ class EventHistoryWrapper(gym.Wrapper):
         return out
 
 
-class HistorySequenceWrapper(gym.Wrapper):
+class HistorySequenceWrapper(_WrapperBase):
     """Expose ``last_seq`` (the current view's token sequence) on every step.
 
     The training loop reads it with ``env.get_wrapper_attr("last_seq")`` right
@@ -351,6 +359,8 @@ class HistorySequenceWrapper(gym.Wrapper):
     def __init__(
         self, env: gym.Env, length: int = HISTORY_LENGTH, order: str = "chrono"
     ) -> None:
+        if gym is None:
+            raise ImportError("gymnasium is required to instantiate EventHistoryWrapper")
         super().__init__(env)
         if order not in ORDERINGS:
             raise ValueError(

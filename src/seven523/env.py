@@ -15,8 +15,14 @@ import random
 from collections.abc import Callable
 from dataclasses import dataclass
 
-import gymnasium as gym
 import numpy as np
+
+try:
+    import gymnasium as gym
+except ImportError:  # pragma: no cover - optional in standalone desktop runtime
+    gym = None  # type: ignore[assignment]
+
+_EnvBase: type = gym.Env if gym is not None else object
 
 from .actions import joint_mask_bits, nvec_for, split_action
 from .cards import (
@@ -423,7 +429,7 @@ def encode_observation(view: View, rules: Rules = DEFAULT_RULES) -> list[float]:
     return obs
 
 
-class Seven523Env(gym.Env):
+class Seven523Env(_EnvBase):
     """Single-agent env: the learner plays ``learner``; opponents auto-advance.
 
     ``step`` applies the learner's action, then plays scripted opponents until
@@ -546,6 +552,8 @@ class Seven523Env(gym.Env):
         self._opponents = opponents
         self._match: Match | None = None
         self.action_mask: list[bool] = [False] * sum(self.nvec)
+        if gym is None:
+            raise ImportError("gymnasium is required to instantiate Seven523Env")
         self.observation_space = gym.spaces.Box(
             low=0.0, high=1.0, shape=(self.obs_dim,), dtype=np.float32
         )
