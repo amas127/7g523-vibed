@@ -8,8 +8,8 @@
   --felt-edge: #073120;
   --rim-wood: #4c2f1b;
   --rim-wood-hi: #6d4528;
-  --glass: rgba(6, 20, 15, 0.66);
-  --glass-strong: rgba(6, 18, 14, 0.86);
+  --glass: rgba(6, 20, 15, 0.82);
+  --glass-strong: rgba(6, 18, 14, 0.94);
   --glass-border: rgba(255, 255, 255, 0.11);
   --glass-border-hi: rgba(244, 197, 83, 0.42);
   --ink: #f5f1e6;
@@ -69,10 +69,6 @@ small { color: var(--ink-muted); }
 @keyframes popIn {
   from { opacity: 0; transform: translateY(8px) scale(0.96); }
   to { opacity: 1; transform: translateY(0) scale(1); }
-}
-@keyframes pulseGold {
-  0%, 100% { box-shadow: 0 0 0 0 rgba(244, 197, 83, 0.45); }
-  50% { box-shadow: 0 0 0 6px rgba(244, 197, 83, 0); }
 }
 @keyframes spin {
   to { transform: rotate(360deg); }
@@ -231,7 +227,7 @@ small { color: var(--ink-muted); }
 .card .card-center {
   position: absolute; top: 52%; left: 50%; transform: translate(-50%, -50%);
   font-size: calc(var(--cw) * 0.48); opacity: 0.92;
-  filter: drop-shadow(0 1px 0 rgba(255, 255, 255, 0.7));
+  text-shadow: 0 1px 0 rgba(255, 255, 255, 0.65);
 }
 .card.joker .card-rank { font-size: calc(var(--cw) * 0.18); letter-spacing: 0; }
 .card.joker .card-center { font-size: calc(var(--cw) * 0.44); }
@@ -312,7 +308,7 @@ small { color: var(--ink-muted); }
 }
 .hand-toolbar .turn-pill.yours {
   background: var(--gold-soft); border-color: rgba(244, 197, 83, 0.58);
-  color: #ffe28a; animation: pulseGold 2.2s infinite;
+  color: #ffe28a; box-shadow: 0 0 0 2px rgba(244, 197, 83, 0.24);
 }
 .hand-toolbar .turn-dot {
   width: 8px; height: 8px; border-radius: 50%; background: var(--gold);
@@ -392,8 +388,8 @@ small { color: var(--ink-muted); }
 .selection-bar, .suit-bar {
   display: flex; align-items: center; justify-content: center; gap: clamp(6px, 0.8vw, 10px); flex-wrap: wrap;
   padding: clamp(4px, 0.7vh, 7px) clamp(10px, 1.2vw, 14px); border-radius: 13px; max-width: 780px; margin: 0 auto;
-  background: var(--glass-strong); backdrop-filter: blur(12px);
-  box-shadow: var(--shadow-md); animation: popIn 0.14s ease;
+  background: var(--glass-strong);
+  box-shadow: var(--shadow-md);
 }
 .selection-bar { border: 1px solid rgba(121, 204, 255, 0.45); }
 .selection-bar .sel-cards { display: flex; }
@@ -434,7 +430,7 @@ small { color: var(--ink-muted); }
   color: #ffe28a; font-size: clamp(10.5px, 1.25vh, 11.5px); font-weight: 700; padding: 2px 8px;
   box-shadow: 0 3px 10px rgba(0, 0, 0, 0.45); white-space: nowrap;
 }
-.trick-cards { display: flex; animation: popIn 0.2s ease; }
+.trick-cards { display: flex; }
 .trick-cards .card.small { --cw: clamp(38px, min(6.4vh, 5vw), 62px); }
 .trick-cards .card.small + .card.small { margin-left: calc(var(--cw) * -0.38); }
 .trick-cards.hero .card { --cw: clamp(44px, min(7.4vh, 5.8vw), 72px); }
@@ -454,7 +450,7 @@ small { color: var(--ink-muted); }
 /* -- main game table layout ----------------------------------------------- */
 .va { display: flex; flex-direction: column; height: 100%; min-height: 0; }
 .va .va-top {
-  background: rgba(5, 16, 12, 0.72); backdrop-filter: blur(10px);
+  background: rgba(5, 16, 12, 0.90);
   border-bottom: 1px solid var(--glass-border);
   z-index: 5; flex: 0 0 auto;
 }
@@ -470,7 +466,7 @@ small { color: var(--ink-muted); }
 .va .seat-box {
   display: flex; align-items: center; gap: clamp(8px, 1.1vw, 14px);
   padding: clamp(5px, 0.9vh, 8px) clamp(10px, 1.4vw, 18px); border-radius: clamp(12px, 1.4vw, 16px);
-  background: var(--glass); backdrop-filter: blur(10px);
+  background: var(--glass);
   border: 1px solid var(--glass-border);
   box-shadow: var(--shadow-md);
   max-width: 100%; min-width: 0;
@@ -523,11 +519,10 @@ small { color: var(--ink-muted); }
   z-index: 3; display: inline-flex; align-items: center; gap: 8px;
   padding: clamp(3px, 0.5vh, 5px) clamp(10px, 1.2vw, 14px); border-radius: 999px;
   font-size: clamp(11px, 1.3vh, 12.5px); font-weight: 500;
-  background: rgba(5, 18, 13, 0.72); backdrop-filter: blur(8px);
+  background: rgba(5, 18, 13, 0.88);
   border: 1px solid rgba(255, 255, 255, 0.14);
   color: var(--ink); max-width: calc(100% - 140px);
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-  animation: popIn 0.2s ease;
 }
 .last-event-banner.trick-win {
   border-color: rgba(244, 197, 83, 0.5);
@@ -567,10 +562,9 @@ small { color: var(--ink-muted); }
   position: absolute; top: clamp(36px, 4.8vh, 46px); right: clamp(8px, 1vw, 12px); bottom: 10px;
   width: clamp(190px, 20vw, 256px); z-index: 4;
   padding: 10px 11px; border-radius: 14px; overflow-y: auto;
-  background: rgba(5, 16, 12, 0.88); backdrop-filter: blur(10px);
+  background: rgba(5, 16, 12, 0.94);
   border: 1px solid var(--glass-border);
   box-shadow: var(--shadow-lg);
-  animation: popIn 0.16s ease;
 }
 .va .felt-title {
   font-size: clamp(11px, 1.3vh, 12px); letter-spacing: 0.04em;
@@ -615,7 +609,7 @@ small { color: var(--ink-muted); }
 .panel {
   border-radius: var(--radius-md);
   padding: clamp(8px, 1.2vh, 12px) clamp(10px, 1.2vw, 14px);
-  background: var(--glass); backdrop-filter: blur(10px);
+  background: var(--glass);
   border: 1px solid var(--glass-border);
   box-shadow: var(--shadow-md);
 }
@@ -875,9 +869,8 @@ table.games td { padding: 7px 8px; border-bottom: 1px solid rgba(255, 255, 255, 
 /* -- rules modal ---------------------------------------------------------- */
 .modal-backdrop {
   position: fixed; inset: 0; z-index: 100;
-  background: rgba(2, 10, 7, 0.72); backdrop-filter: blur(6px);
+  background: rgba(2, 10, 7, 0.82);
   display: flex; align-items: center; justify-content: center; padding: 20px;
-  animation: popIn 0.15s ease;
 }
 .modal-card {
   width: 100%; max-width: 720px; max-height: 86vh; overflow-y: auto;
@@ -980,7 +973,7 @@ table.games td { padding: 7px 8px; border-bottom: 1px solid rgba(255, 255, 255, 
 /* -- busy overlay --------------------------------------------------------- */
 .busy {
   position: fixed; inset: 0; z-index: 90;
-  background: rgba(3, 12, 9, 0.42); backdrop-filter: blur(2px);
+  background: rgba(3, 12, 9, 0.56);
   display: flex; align-items: center; justify-content: center;
 }
 .busy-pill {
@@ -1254,5 +1247,4 @@ table.games td { padding: 7px 8px; border-bottom: 1px solid rgba(255, 255, 255, 
   top: 0;
   z-index: 1;
   background: rgba(10, 29, 22, 0.96);
-  backdrop-filter: blur(4px);
 }
