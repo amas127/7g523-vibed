@@ -1345,6 +1345,40 @@ def test_actcond_raw_hand_move_roundtrip_and_np_parity(tmp_path):
     assert torch.allclose(torch.from_numpy(np_logits), raw.policy_logits(obs), atol=1e-5)
 
 
+def test_canonical_quotient_mask_and_roundtrip(tmp_path):
+    from seven523.env import observation_dim
+
+    obs_dim = observation_dim(2)
+    agent = Agent(
+        obs_dim,
+        NVEC,
+        hidden=32,
+        activation="silu",
+        arch="actcond",
+        canonical_quotient=True,
+    )
+    obs = torch.zeros(4, obs_dim)
+    obs[:, 0] = 1.0  # single card only -> no active suit choices
+    mask = torch.ones(4, sum(NVEC), dtype=torch.bool)
+    action, lp, ent, val = agent.get_action_and_value(obs, mask)
+    assert action.shape == (4, 2)
+    assert (action[:, 1] == 0).all()
+    assert torch.isfinite(lp).all() and torch.isfinite(ent).all() and torch.isfinite(val).all()
+
+    # Inert suit labels must map to canonical slot (tpl, 0) with identical log-prob
+    a_s0 = torch.stack([action[:, 0], torch.zeros_like(action[:, 0])])
+    a_s3 = torch.stack([action[:, 0], torch.full_like(action[:, 0], 3)])
+    _, lp0, _, _ = agent.get_action_and_value(obs, mask, a_s0)
+    _, lp3, _, _ = agent.get_action_and_value(obs, mask, a_s3)
+    assert torch.allclose(lp0, lp3, atol=1e-6)
+
+    pt_path = tmp_path / "canon_q.pt"
+    save_agent(pt_path, agent)
+    loaded, _ = load_agent(pt_path)
+    assert loaded.canonical_quotient is True
+    assert torch.allclose(loaded.policy_logits(obs), agent.policy_logits(obs), atol=1e-6)
+
+
 def test_mask_inert_entropy_decouples_ratio_from_entropy():
     from seven523.env import observation_dim
 

@@ -173,7 +173,6 @@ def test_npz_fp16_export_and_policy_from_spec_torch_free(
         manifest=manifest_path,
         prior=None,
         sessions_dir=tmp_path / "sessions",
-        twins_dir=tmp_path / "twins",
         free_traces_dir=tmp_path / "web",
         seed=0,
     )
@@ -198,8 +197,8 @@ def test_npz_fp16_export_and_policy_from_spec_torch_free(
     assert "margin" in snap["model_estimate"]
     table.quit_session()
 
-    # Placement over a pool containing random + .npz works without torch.
-    table.start({"mode": "placement", "games": 2, "use_prior": False, "seed": 7})
+    # Fast ranking over a pool containing random + .npz works without torch.
+    table.start({"mode": "ranking", "games": 2, "use_prior": False, "seed": 7})
     assert table.phase in ("human", "round_over")
     table.quit_session()
 
@@ -287,33 +286,29 @@ def test_production_bundle_all_eight_opponents_and_placement_torch_free(
     monkeypatch.setattr(table_mod, "torch_available", lambda: False)
     monkeypatch.chdir(bundle_dir)
 
-    factory, search_meta, can_build, plugin_block = build_csearch_plugin(manifest)
     cfg = WebConfig(
         manifest=manifest,
         prior=prior,
         sessions_dir=tmp_path / "sessions",
-        twins_dir=tmp_path / "twins",
         free_traces_dir=tmp_path / "web",
+        profile_path=tmp_path / "profile.json",
         seed=0,
-        policy_factory=factory,
-        search=search_meta,
-        can_build_spec=can_build,
-        plugin=plugin_block,
     )
     table = TableSession.from_config(cfg)
+    assert table.config_document()["search"] is None
+    assert table.config_document()["plugin"] is None
     ids = {o.id for o in table.opponents}
-    expected = {"lv0", "lv1", "lv2", "lv3", "lv4", "lv5", "lv6"}
-    if load_mcts_lib() is not None:
-        expected.add("lv7")
-    assert expected <= ids
+    expected = {"lv1", "lv2", "lv3", "lv4", "lv5", "lv6"}
+    assert ids == expected
 
-    labels = {e["id"]: e.get("label") for e in table.config_document()["opponents"]}
-    assert labels["lv0"] == "Lv.0 随机"
-    assert labels["lv6"] == "Lv.6 大师"
-    if load_mcts_lib() is not None:
-        assert labels["lv7"] == "Lv.7 地狱"
+    opps = {e["id"]: e for e in table.config_document()["opponents"]}
+    assert opps["lv1"]["label"] == "Lv.1 入门"
+    assert opps["lv1"]["anchor"] is True
+    assert opps["lv6"]["label"] == "Lv.6 万象宗师"
+    assert all(e["universal"] is True for e in opps.values())
+    assert all(e["spec"] != "random" for e in opps.values())
 
-    # Live readout on lv5 (bres221_9M, has vf_outcome -> win_prob is not None).
+    # Live readout on lv5 (universal 98M) on 2x7.
     table.start(
         {
             "mode": "free",
@@ -326,14 +321,17 @@ def test_production_bundle_all_eight_opponents_and_placement_torch_free(
     )
     snap = table.snapshot()
     assert snap["phase"] in ("human", "round_over")
-    assert snap["opponent"]["label"] == "Lv.5 高手"
-    assert snap["names"][0] == "Lv.5 高手"
+    assert snap["opponent"]["label"] == "Lv.5 大师"
+    assert snap["names"][0] == "Lv.5 大师"
     assert snap["model_estimate"] is not None
     assert snap["model_estimate"]["win_prob"] is not None
     table.quit_session()
 
-    # Placement with trace prior works across the full 8-level pool without torch.
-    table.start({"mode": "placement", "games": 2, "use_prior": True, "seed": 21})
+    # Fast ranking works across the 6-rung universal pool without torch.
+    table.start({"mode": "ranking", "preset": "quick", "games": 2, "use_prior": False, "seed": 21})
+    assert table.phase in ("human", "round_over")
+    table.quit_session()
+    table.start({"mode": "ranking", "preset": "quick", "games": 2, "use_prior": True, "seed": 21})
     assert table.phase in ("human", "round_over")
     table.quit_session()
 
@@ -448,7 +446,7 @@ def test_universal_npz_export_and_parity_across_nh(tmp_path: Path, fp16: bool) -
             state, _ = game.step(state, pt_act[0], suit=pt_act[1])
 
 
-def test_bundle_lv8_universal_multitable_torch_free(
+def test_bundle_lv6_universal_multitable_torch_free(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from seven523.desktop import build_csearch_plugin
@@ -458,34 +456,31 @@ def test_bundle_lv8_universal_multitable_torch_free(
     manifest = bundle_dir / "manifest.json"
     prior = bundle_dir / "prior.json"
     monkeypatch.setattr(table_mod, "torch_available", lambda: False)
-    monkeypatch.chdir(bundle_dir)
+    # Load from repo root (without chdir into bundle_dir) to verify spec path resolution.
+    monkeypatch.chdir(ROOT)
 
-    factory, search_meta, can_build, plugin_block = build_csearch_plugin(manifest)
     cfg = WebConfig(
         manifest=manifest,
         prior=prior,
         sessions_dir=tmp_path / "sessions",
-        twins_dir=tmp_path / "twins",
         free_traces_dir=tmp_path / "web",
         profile_path=tmp_path / "profile.json",
         seed=0,
-        policy_factory=factory,
-        search=search_meta,
-        can_build_spec=can_build,
-        plugin=plugin_block,
     )
     table = TableSession.from_config(cfg)
+    assert table.config_document()["search"] is None
+    assert table.config_document()["plugin"] is None
     opps = {o["id"]: o for o in table.config_document()["opponents"]}
-    assert "lv8" in opps
-    assert opps["lv8"]["label"] == "Lv.8 万象宗师"
-    assert opps["lv8"]["universal"] is True
+    assert set(opps) == {"lv1", "lv2", "lv3", "lv4", "lv5", "lv6"}
+    assert opps["lv6"]["label"] == "Lv.6 万象宗师"
+    assert opps["lv6"]["universal"] is True
 
-    # Play full 3x7 and 5x7 games torch-free against bundled lv8!
-    for n, h in ((3, 7), (5, 7)):
+    # Play 3x7 and 4x9 games torch-free against bundled lv1 and lv6!
+    for opp_id, n, h in (("lv1", 3, 7), ("lv6", 4, 9)):
         table.start(
             {
                 "mode": "free",
-                "opponent_id": "lv8",
+                "opponent_id": opp_id,
                 "num_players": n,
                 "hand_size": h,
                 "seat": 0,

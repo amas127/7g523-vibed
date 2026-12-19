@@ -51,6 +51,7 @@ class ArmSpec:
     actcond_no_direct: bool = False
     actcond_no_residual: bool = False
     actcond_raw_hand_move: bool = False
+    canonical_quotient: bool = False
     mask_inert_suit: bool = True
     mask_inert_entropy: bool | None = None
     belief_aux_coef: float = 0.15
@@ -185,6 +186,14 @@ TIER2_ARMS: dict[str, ArmSpec] = {
         actcond_raw_hand_move=True,
         hypothesis="Isolates post-play residual representation from dyn_proj capacity/MACs at matched 2.569M MACs",
     ),
+    "C7_canonical_quotient": ArmSpec(
+        arm_id="C7_canonical_quotient",
+        description="Canonical quotient-policy PPO baseline over executed equivalence classes (--canonical-quotient true)",
+        arch="actcond",
+        hidden_size=512,
+        canonical_quotient=True,
+        hypothesis="Compares flat quotient categorical directly against factored executed-action ratio masking",
+    ),
 }
 
 ALL_ARMS: dict[str, ArmSpec] = {**E2_ARMS, **TIER2_ARMS}
@@ -196,6 +205,7 @@ TIER2_ARM_ORDER: tuple[str, ...] = (
     "C4_legal_lambda1",
     "C5_oracle_lambda095",
     "C6_raw_hand_move_res",
+    "C7_canonical_quotient",
 )
 
 CORE_ARM_ORDER: tuple[str, ...] = (
@@ -245,6 +255,7 @@ def arm_param_count(arm: ArmSpec) -> int:
         actcond_no_direct=arm.actcond_no_direct,
         actcond_no_residual=arm.actcond_no_residual,
         actcond_raw_hand_move=arm.actcond_raw_hand_move,
+        canonical_quotient=arm.canonical_quotient,
     )
     return int(sum(p.numel() for p in agent.parameters()))
 
@@ -342,6 +353,8 @@ def build_train_command(
         cmd.extend(["--actcond-no-residual", "true"])
     if arm.actcond_raw_hand_move:
         cmd.extend(["--actcond-raw-hand-move", "true"])
+    if arm.canonical_quotient:
+        cmd.extend(["--canonical-quotient", "true"])
     if arm.mask_inert_entropy is not None:
         cmd.extend(
             ["--mask-inert-entropy", "true" if arm.mask_inert_entropy else "false"]

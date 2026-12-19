@@ -461,6 +461,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--canonical-quotient",
+        type=_bool,
+        default=False,
+        nargs="?",
+        const=True,
+        help=(
+            "canonical quotient-policy PPO baseline: single flat Categorical "
+            "directly over executed equivalence classes (tpl, suit) with inert "
+            "templates mapped to canonical slot (tpl, 0)"
+        ),
+    )
+    parser.add_argument(
         "--actor-out-std",
         type=float,
         default=0.01,
@@ -1337,6 +1349,8 @@ def train(args: argparse.Namespace) -> Path:
         raise SystemExit("--actcond-raw-hand-move requires --arch actcond")
     if args.actcond_raw_hand_move and args.actcond_no_residual:
         raise SystemExit("--actcond-raw-hand-move cannot be combined with --actcond-no-residual")
+    if args.canonical_quotient and args.arch != "actcond":
+        raise SystemExit("--canonical-quotient requires --arch actcond")
     rules = Rules(num_players=args.num_players)
     learner = 0
     obs_dim = observation_dim(rules.num_players)
@@ -1359,6 +1373,7 @@ def train(args: argparse.Namespace) -> Path:
         actcond_no_direct=args.actcond_no_direct,
         actcond_no_residual=args.actcond_no_residual,
         actcond_raw_hand_move=args.actcond_raw_hand_move,
+        canonical_quotient=args.canonical_quotient,
         seq_len=args.seq_len,
         seq_emb=args.seq_emb,
         seq_hidden=args.seq_hidden,

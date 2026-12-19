@@ -19,7 +19,7 @@ import pytest
 
 from seven523.cards import Card, Rank, Suit
 from seven523.combos import classify
-from seven523.placement import TRACE_PRIOR_SCHEMA, Opponent, TracePrior
+from seven523.placement import Opponent
 from seven523.play import replay_trace
 from seven523.policies import RandomBot
 from seven523.rules import DEFAULT_RULES, rules_id
@@ -46,54 +46,11 @@ TWIN_PARAMS = {
     "max_rollout_ply": 400,
     "value_ckpt": "runs/ei2_value_t5/t_leafq/critic.pt",
 }
-TWIN_META = {
-    "label": "deal-twin 测试",
-    "note": "测试用 twin 元数据",
-    "raw": {"id": "critic_raw", "spec": TWIN_BASE_SPEC, "label": "raw"},
-    "search": {
-        "id": "o4lite_t5k32",
-        "base_spec": TWIN_BASE_SPEC,
-        "identity": "rolloutt:runs/ei2_value_t5/t_leafq/critic.pt",
-        "params": dict(TWIN_PARAMS),
-        "value_ckpt": TWIN_PARAMS["value_ckpt"],
-        "label": "搜索 t5·K32·C6",
-    },
-    "pairs_options": [10, 20, 30, 50],
-    "default_pairs": 30,
-    "min_pairs": 30,
-    "bootstrap": 4000,
-    "bootstrap_seed": 523,
-    "confidence": 0.95,
-}
-
-
-def _twin_factory(seen=None):
-    def factory(spec, rules, seed, search):
-        if seen is not None:
-            seen.append((spec, dict(search), seed))
-        return RandomBot(random.Random(seed))
-
-    return factory
-
-
 RATED_SPEC = "rolloutt:runs/ei2_value_t5/t_leafq/critic.pt"
 SEARCH_OPTIONS = {
     "trunc_ply": {"min": 0, "max": 40, "default": 5},
     "rollout_k": {"min": 1, "max": 64, "default": 32},
 }
-
-
-def _minimal_prior() -> TracePrior:
-    """A schema-valid prior whose predictor is never reached by these tests."""
-    return TracePrior(
-        {
-            "schema": TRACE_PRIOR_SCHEMA,
-            "version": 1,
-            "prior": {"mean": 500.0, "sd": 300.0},
-            "sigma_traj": {"1": 90.0, "2": 70.0},
-            "data": {"labels": {}},
-        }
-    )
 
 
 def _patch_no_torch_policy(monkeypatch, calls=None) -> None:
@@ -109,28 +66,6 @@ def _patch_no_torch_policy(monkeypatch, calls=None) -> None:
     monkeypatch.setattr(table_module, "policy_from_spec", fake)
 
 
-def _twin_table(tmp_path: Path, *, factory=None, twin=TWIN_META) -> TableSession:
-    return _table(
-        tmp_path,
-        policy_factory=factory or _twin_factory(),
-        twin=twin,
-    )
-
-
-def _patch_twin(monkeypatch, raw_calls=None) -> None:
-    """Route the raw arm to a scripted bot and pretend torch is installed."""
-    import seven523.twin as twin_module
-    import seven523.web.table as table_module
-
-    def fake(spec, rules=DEFAULT_RULES, seed=None, device="cpu"):
-        if raw_calls is not None:
-            raw_calls.append(spec)
-        return RandomBot(random.Random(seed))
-
-    monkeypatch.setattr(twin_module, "policy_from_spec", fake)
-    monkeypatch.setattr(table_module, "torch_available", lambda: True)
-
-
 def _table(
     tmp_path: Path,
     *,
@@ -138,7 +73,6 @@ def _table(
     prior=None,
     policy_factory=None,
     search=None,
-    twin=None,
     can_build_spec=None,
     plugin=None,
 ) -> TableSession:
@@ -152,12 +86,11 @@ def _table(
         manifest=tmp_path / "manifest.json",
         prior=None,
         sessions_dir=tmp_path / "sessions",
-        twins_dir=tmp_path / "twins",
         free_traces_dir=tmp_path / "web",
+        profile_path=tmp_path / "profile.json",
         seed=0,
         policy_factory=policy_factory,
         search=search,
-        twin=twin,
         can_build_spec=can_build_spec,
         plugin=plugin,
     )
@@ -327,36 +260,15 @@ def test_illegal_action_is_refused(tmp_path):
     assert table.phase == "human"
 
 
-# -- placement ---------------------------------------------------------------
+# -- placement removed -------------------------------------------------------
 
 
-def test_placement_session_runs_to_a_report(tmp_path):
+def test_placement_mode_is_rejected_as_unknown(tmp_path):
     table = _table(tmp_path)
-    table.start({"mode": "placement", "games": 2, "use_prior": False, "seed": 3})
-    guard = 0
-    while table.phase != "session_over":
-        assert table.phase in ("human", "round_over")
-        if table.phase == "round_over":
-            table.continue_placement()
-        else:
-            _first_legal(table)
-        guard += 1
-        assert guard < 400, "placement session did not finish"
-    progress = table.snapshot()["placement"]
-    assert progress["games_played"] == 2
-    report = progress["report"]
-    assert report["games_played"] == 2
-    assert report["human"]["n"] == 2
-    assert report["channels"]["trace"]["enabled"] is False
-    directory = Path(progress["session_dir"])
-    assert (directory / "session.json").is_file()
-    assert (directory / "rungs.json").is_file()
-    assert (directory / "report.json").is_file()
-    session_doc = json.loads((directory / "session.json").read_text())
-    assert len(session_doc["games"]) == 2
-    # Every placement trace replays through the engine.
-    for record in session_doc["games"]:
-        replay_trace(load_trace(directory / record["trace"]), print_fn=SILENT)
+    with pytest.raises(Exception) as excinfo:
+        table.start({"mode": "placement", "games": 2})
+    assert "unknown mode" in str(excinfo.value)
+    assert table.phase == "idle"
 
 
 def test_quit_mid_free_game_marks_it_aborted(tmp_path):
@@ -638,6 +550,75 @@ def test_free_play_estimate_rescales_unified_arcsin_critic_and_clamps(
     assert est2["margin"] == pytest.approx(100.0)
 
 
+def test_free_play_estimate_multiplayer_calibration_and_bounds(tmp_path: Path) -> None:
+    from dataclasses import replace
+    from types import SimpleNamespace
+    from seven523.universal import rules_for_table
+
+    class _UnivReadoutBot(RandomBot):
+        def __init__(self, rng, val: float):
+            super().__init__(rng)
+            self._val = val
+            self.agent = SimpleNamespace(
+                vf_outcome=False, reward_shaping="arcsin_nzs", win_jump=1.0
+            )
+
+        def value_and_outcome(self, view):
+            return self._val, None
+
+    r4 = rules_for_table(4, 7)
+
+    def _run_case(val: float, scores: tuple[int, int, int, int]) -> dict:
+        table = _table(
+            tmp_path,
+            opponents=(Opponent("random", 0.0, spec="random", anchor=True),),
+        )
+        table.active_rules = r4
+        table.mode = "free"
+        table.show_estimate = True
+        table.free_policy = _UnivReadoutBot(random.Random(0), val)
+        from seven523.game import Game
+        g = Game(r4)
+        st = g.new(random.Random(7))
+        st = replace(st, scores=scores)
+        table.view = g.view(st, 0)
+        est = table.free_play_estimate()
+        assert est is not None
+        return est
+
+    # Neutral critic (V=0, all tied at 0): exact 1/4=25% win prob, 25.0 score, 2.5 rank
+    est0 = _run_case(0.0, (0, 0, 0, 0))
+    assert est0["num_players"] == 4
+    assert est0["win_prob"] == pytest.approx(0.25)
+    assert est0["baseline_win_prob"] == pytest.approx(0.25)
+    assert est0["expected_score"] == pytest.approx(25.0)
+    assert est0["expected_rank"] == pytest.approx(2.5)
+
+    # Strong positive critic (V=+1.0)
+    est_pos = _run_case(1.0, (0, 0, 0, 0))
+    assert est_pos["expected_score"] == pytest.approx(50.0)
+    assert est_pos["win_prob"] > 0.70
+    assert est_pos["expected_rank"] < 1.6
+
+    # Strong negative critic (V=-1.0): clamped at own_pts=0
+    est_neg = _run_case(-1.0, (0, 0, 0, 0))
+    assert est_neg["expected_score"] == pytest.approx(0.0)
+    assert est_neg["win_prob"] < 0.05
+    assert est_neg["expected_rank"] > 3.4
+
+    # Mathematically eliminated from 1st (own=10, rem=20, best_opp=40)
+    est_elim = _run_case(1.0, (10, 40, 20, 10))
+    assert est_elim["win_prob"] == 0.0
+    assert est_elim["expected_rank"] >= 2.0
+    assert est_elim["expected_score"] <= 30.0
+
+    # Mathematically clinched sole 1st (own=55, rem=10, best_opp=15)
+    est_clinched = _run_case(-1.0, (55, 15, 10, 10))
+    assert est_clinched["win_prob"] == 1.0
+    assert est_clinched["expected_rank"] == 1.0
+    assert est_clinched["expected_score"] >= 55.0
+
+
 def test_search_request_needs_a_search_launcher(tmp_path):
     table = _table(tmp_path)
     with pytest.raises(Exception) as excinfo:
@@ -687,28 +668,6 @@ def test_free_play_trace_records_the_search_config(tmp_path, monkeypatch):
     assert replay_trace(trace, print_fn=SILENT) is True
 
 
-def test_placement_rejects_the_deleted_search_rung_path(tmp_path):
-    """The rated sub-pool path was deleted; ``search_rung`` is refused.
-
-    Raw placement still never touches the free-play factory: the merged pool
-    routes only non-grammar specs through it.
-    """
-
-    def factory(spec, rules, seed, search):
-        raise AssertionError("raw placement must not use the free-play factory")
-
-    table = _table(tmp_path, policy_factory=factory)
-    with pytest.raises(Exception) as excinfo:
-        table.start({"mode": "placement", "games": 2, "search_rung": "search_leafq"})
-    assert "search_rung 路径已删除" in str(excinfo.value)
-    assert table.phase == "idle"
-    table.start({"mode": "placement", "games": 2, "use_prior": False, "seed": 3})
-    assert table.phase in ("human", "game_over")
-    assert table.snapshot()["search"] is None
-    progress = table.snapshot()["placement"]
-    assert "rated" not in progress and "search_rung" not in progress
-
-
 def _search_manifest(tmp_path: Path, *, search_mu: float = 260.0309697237381) -> Path:
     """The published-shaped manifest: the ``random`` anchor + one search rung."""
     path = tmp_path / "search-manifest.json"
@@ -740,7 +699,6 @@ def _web_config(tmp_path: Path, manifest: Path, **overrides) -> WebConfig:
         "manifest": manifest,
         "prior": None,
         "sessions_dir": tmp_path / "sessions",
-        "twins_dir": tmp_path / "twins",
         "free_traces_dir": tmp_path / "web",
         "seed": 0,
     }
@@ -757,8 +715,8 @@ def test_stock_web_skips_a_manifest_search_rung(tmp_path):
         "search_leafq" in warning and "cannot be built" in warning
         for warning in table.manifest_warnings
     )
-    table.start({"mode": "placement", "games": 2, "use_prior": False, "seed": 3})
-    assert {opponent.id for opponent in table.session.opponents} == {"random"}
+    table.start({"mode": "ranking", "games": 2, "use_prior": False, "seed": 3})
+    assert {opponent.id for opponent in table.ranking_session.opponents} == {"random"}
 
 
 def test_config_exposes_each_opponents_pinned_search_identity(tmp_path):
@@ -865,65 +823,25 @@ def test_manifest_search_rung_is_admitted_with_the_plugin_gate(
         "random",
         "search_leafq",
     }
-    table.start({"mode": "placement", "games": 2, "use_prior": False, "seed": 3})
-    pool = [opponent.id for opponent in table.session.opponents]
+    table.start({"mode": "ranking", "games": 2, "use_prior": False, "seed": 3})
+    pool = [opponent.id for opponent in table.ranking_session.opponents]
     assert sorted(pool) == ["random", "search_leafq"]
     # Deterministically check both branches of the merged-pool adapter: the
     # anchor through the shared grammar, the rung through the factory with an
     # empty request (the plugin's manifest-configured identity applies).
-    anchor = next(opp for opp in table.session.opponents if opp.anchor)
-    search = next(opp for opp in table.session.opponents if not opp.anchor)
-    assert isinstance(table.session.policy_factory(anchor, 99), RandomBot)
+    anchor = next(opp for opp in table.ranking_session.opponents if opp.anchor)
+    search = next(opp for opp in table.ranking_session.opponents if not opp.anchor)
+    assert isinstance(table.ranking_session.policy_factory(anchor, 99), RandomBot)
     assert raw_calls[-1] == "random"
     seen.clear()
-    assert isinstance(table.session.policy_factory(search, 7), RandomBot)
-    assert seen == [(RATED_SPEC, {}, 7)]
-
-
-def test_placement_keeps_the_prior_when_the_pool_contains_a_search_rung(
-    tmp_path, monkeypatch
-):
-    """C3: a search rung in the pool alone must not force the prior off.
-
-    The trace prior stays configured; ``PlacementSession`` scopes exclusion to
-    a search row that is actually played and records provenance there.
-    """
-    seen: list[tuple[str, dict, int]] = []
-
-    def factory(spec, rules, seed, search):
-        seen.append((spec, dict(search), seed))
-        return RandomBot(random.Random(seed))
-
-    _patch_no_torch_policy(monkeypatch)
-    prior = _minimal_prior()
-    table = _table(
-        tmp_path,
-        opponents=(
-            Opponent("random", 0.0, anchor=True),
-            Opponent("search_leafq", 260.0309697237381, 3.855022421173465, RATED_SPEC),
-        ),
-        prior=prior,
-        policy_factory=factory,
-    )
-    table.start({"mode": "placement", "games": 2, "seed": 3})
-    session = table.session
-    assert session.trace_prior is prior
-    assert session.prior_off_reason is None
-    progress = table.snapshot()["placement"]
-    assert progress["use_prior"] is True
-    assert progress["prior_off_reason"] is None
-    # The adapter routes only the non-grammar spec through the injected
-    # factory, with empty per-game overrides (the factory's pinned defaults).
-    search = table.opponent_by_id["search_leafq"]
-    seen.clear()
-    assert isinstance(session.policy_factory(search, 7), RandomBot)
+    assert isinstance(table.ranking_session.policy_factory(search, 7), RandomBot)
     assert seen == [(RATED_SPEC, {}, 7)]
 
 
 def test_config_document_exposes_plugin_capabilities(tmp_path):
     table = _table(
         tmp_path,
-        policy_factory=_twin_factory(),
+        policy_factory=lambda spec, rules, seed, search: RandomBot(random.Random(seed)),
         search={"label": "t/K", "options": SEARCH_OPTIONS},
         plugin={
             "source": "runs/o4lite-search/web_plugin.py",
@@ -949,198 +867,15 @@ def test_config_document_exposes_plugin_capabilities(tmp_path):
     assert stock["search"] is None
 
 
-def _run_placement_to_end(table: TableSession) -> None:
-    guard = 0
-    while table.phase != "session_over":
-        assert table.phase in ("human", "round_over")
-        if table.phase == "round_over":
-            table.continue_placement()
-        else:
-            _first_legal(table)
-        guard += 1
-        assert guard < 400, "placement session did not finish"
+# -- twin removed ------------------------------------------------------------
 
 
-def test_placement_merged_pool_runs_to_a_report(tmp_path, monkeypatch):
-    """One pool: raw rungs and a search rung in the same session schedule."""
-    raw_calls: list[str] = []
-    _patch_no_torch_policy(monkeypatch, raw_calls)
-    seen: list[tuple[str, dict, int]] = []
-
-    def factory(spec, rules, seed, search):
-        seen.append((spec, dict(search), seed))
-        return RandomBot(random.Random(seed))
-
-    _patch_no_torch_policy(monkeypatch)
-    table = _table(
-        tmp_path,
-        opponents=(
-            Opponent("random", 0.0, anchor=True),
-            Opponent("lvl1", 100.0, spec="random"),
-            Opponent("search_leafq", 260.0309697237381, 3.855022421173465, RATED_SPEC),
-        ),
-        policy_factory=factory,
-    )
-    table.start({"mode": "placement", "games": 4, "use_prior": False, "seed": 3})
-    _run_placement_to_end(table)
-    progress = table.snapshot()["placement"]
-    report = progress["report"]
-    assert report["games_played"] == 4
-    assert {entry["id"] for entry in report["rungs"]} == {
-        "random",
-        "lvl1",
-        "search_leafq",
-    }
-    assert set(report["levels"]) == {"random", "lvl1", "search_leafq"}
-    assert report["channels"]["trace"]["enabled"] is False
-    # Whenever the search rung was scheduled it went through the factory with
-    # an empty request: the plugin's manifest-configured identity applies.
-    assert all(params == {} for _spec, params, _seed in seen)
-    assert all(spec == RATED_SPEC for spec, _params, _seed in seen)
-    # Every played game is in the session artifact and replays.
-    directory = Path(progress["session_dir"])
-    session_doc = json.loads((directory / "session.json").read_text())
-    rungs_doc = json.loads((directory / "rungs.json").read_text())
-    assert len(session_doc["games"]) == 4
-    assert {entry["id"] for entry in rungs_doc["opponents"]} == {
-        "random",
-        "lvl1",
-        "search_leafq",
-    }
-    assert "search_rung" not in session_doc
-    assert "rated" not in report
-    for record in session_doc["games"]:
-        replay_trace(load_trace(directory / record["trace"]), print_fn=SILENT)
-
-
-
-
-
-
-# -- twin --------------------------------------------------------------------
-
-
-def test_twin_mode_requires_launcher_metadata(tmp_path):
-    table = _table(tmp_path, policy_factory=_twin_factory())
+def test_twin_mode_is_rejected_as_unknown(tmp_path):
+    table = _table(tmp_path)
     with pytest.raises(Exception) as excinfo:
         table.start({"mode": "twin", "pairs": 2})
-    assert "web_twin.py" in str(excinfo.value)
+    assert "unknown mode" in str(excinfo.value)
     assert table.phase == "idle"
-
-
-def test_twin_start_validates_pairs(tmp_path, monkeypatch):
-    _patch_twin(monkeypatch)
-    table = _twin_table(tmp_path)
-    for bad in ({"pairs": 3}, {"pairs": 200}, {"pairs": 2, "search": {}}):
-        with pytest.raises(Exception):
-            table.start({"mode": "twin", **bad})
-        assert table.phase == "idle"
-    with pytest.raises(Exception) as excinfo:
-        table.start({"mode": "twin", "pairs": 2, "opponent_id": "x"})
-    assert "opponent_id" in str(excinfo.value)
-    table.start({"mode": "twin", "pairs": 2, "seed": 3})
-    assert table.phase == "human"
-    assert table.snapshot()["twin"]["pairs_total"] == 2
-
-
-def test_twin_session_runs_to_report(tmp_path, monkeypatch):
-    _patch_twin(monkeypatch)
-    table = _twin_table(tmp_path)
-    table.start({"mode": "twin", "pairs": 2, "seed": 3})
-    guard = 0
-    while table.phase != "session_over":
-        assert table.phase in ("human", "round_over")
-        if table.phase == "round_over":
-            table.continue_round()
-        else:
-            _first_legal(table)
-        guard += 1
-        assert guard < 400, "twin session did not finish"
-    twin = table.snapshot()["twin"]
-    assert twin["pairs_total"] == 2
-    assert twin["pairs_complete"] == 2
-    assert twin["pairs_incomplete"] == 0
-    assert twin["games_played"] == twin["games_total"] == 4
-    assert twin["current"] is None
-    assert twin["interim"]["margin_points_delta"] is not None
-    report = twin["report"]
-    assert report["schema"] == "seven523.deal-twin-report"
-    assert report["counts"]["pairs_complete"] == 2
-    assert report["bootstrap_seed"] == 523
-    assert report["resolution"]["min_pairs"] == 30
-    assert report["delta"]["per_pair"][0]["order"] == ["raw", "search"]
-    directory = Path(twin["session_dir"])
-    assert (directory / "session.json").is_file()
-    assert (directory / "report.json").is_file()
-    document = json.loads((directory / "session.json").read_text())
-    assert len(document["games"]) == 4
-    for record in document["games"]:
-        replay_trace(load_trace(directory / record["trace"]), print_fn=SILENT)
-
-
-def test_twin_uses_factory_only_for_search_arm(tmp_path, monkeypatch):
-    raw_calls: list[str] = []
-    seen: list[tuple] = []
-    _patch_twin(monkeypatch, raw_calls)
-    table = _twin_table(tmp_path, factory=_twin_factory(seen))
-    table.start({"mode": "twin", "pairs": 2, "seed": 3})
-    guard = 0
-    while table.phase != "session_over":
-        if table.phase == "round_over":
-            table.continue_round()
-        else:
-            _first_legal(table)
-        guard += 1
-        assert guard < 400
-    assert len(seen) == 2  # the search arm's two games
-    assert len(raw_calls) == 2  # the raw arm's two games
-    assert all(spec == TWIN_BASE_SPEC for spec in raw_calls)
-    assert all(search == TWIN_PARAMS for _spec, search, _seed in seen)
-    directory = Path(table.snapshot()["twin"]["session_dir"])
-    for record in json.loads((directory / "session.json").read_text())["games"]:
-        trace = load_trace(directory / record["trace"])
-        if record["arm"] == "search":
-            assert trace["deal_twin"]["search"] == TWIN_PARAMS
-            assert trace["opponent_search"] == TWIN_PARAMS
-        else:
-            assert trace["deal_twin"]["search"] is None
-            assert "opponent_search" not in trace
-
-
-def test_placement_under_twin_launcher_stays_raw_only(tmp_path):
-    def factory(spec, rules, seed, search):
-        raise AssertionError("placement must stay raw-only under the twin launcher")
-
-    table = _table(tmp_path, policy_factory=factory, twin=TWIN_META)
-    table.start({"mode": "placement", "games": 2, "use_prior": False, "seed": 3})
-    assert table.phase in ("human", "game_over")
-    assert table.snapshot()["twin"] is None
-
-
-def test_twin_quit_drops_incomplete_pair(tmp_path, monkeypatch):
-    _patch_twin(monkeypatch)
-    table = _twin_table(tmp_path)
-    table.start({"mode": "twin", "pairs": 2, "seed": 3})
-    while table.phase == "human":
-        _first_legal(table)
-    assert table.phase == "round_over"
-    table.continue_round()
-    assert table.phase == "human"
-    assert table.snapshot()["twin"]["current"]["arm"] == "search"
-    table.quit_session()
-    snap = table.snapshot()
-    assert snap["phase"] == "session_over"
-    twin = snap["twin"]
-    assert twin["pairs_complete"] == 0
-    assert twin["pairs_incomplete"] == 1
-    report = twin["report"]
-    assert report["counts"]["pairs_complete"] == 0
-    assert report["counts"]["pairs_incomplete"] == 1
-    assert report["counts"]["abandoned_games"] == 1
-    assert report["delta"]["margin_points"]["value"] is None
-    assert report["arm_stats"]["raw"]["games"] == 1
-    assert report["arm_stats"]["search"]["games"] == 0
-    assert (Path(twin["session_dir"]) / "report.json").is_file()
 
 
 # -- HTTP --------------------------------------------------------------------
@@ -1211,39 +946,7 @@ def test_http_routes_drive_a_free_game(tmp_path):
         httpd.server_close()
 
 
-def test_http_twin_start_continue_quit(tmp_path, monkeypatch):
-    _patch_twin(monkeypatch)
-    table = _twin_table(tmp_path)
-    httpd, base = _serve(table)
-    try:
-        status, config = _get(base, "/api/config")
-        assert status == 200
-        assert config["proto_version"] == PROTO_VERSION
-        assert config["twin"]["search"]["identity"].startswith("rolloutt:")
-        status, snap = _post(
-            base, "/api/start", {"mode": "twin", "pairs": 2, "seed": 3}
-        )
-        assert status == 200
-        assert snap["twin"]["current"]["arm"] == "raw"
-        while snap["phase"] == "human":
-            status, snap = _post(
-                base, "/api/action", {"action_id": snap["legal"][0]["action_id"]}
-            )
-            assert status == 200
-        assert snap["phase"] == "round_over"
-        status, snap = _post(base, "/api/continue", {})
-        assert status == 200
-        assert snap["phase"] == "human"
-        status, snap = _post(base, "/api/quit", {})
-        assert status == 200
-        assert snap["phase"] == "session_over"
-        assert snap["twin"]["pairs_incomplete"] == 1
-    finally:
-        httpd.shutdown()
-        httpd.server_close()
-
-
-def test_http_placement_merged_pool_smoke(tmp_path, monkeypatch):
+def test_http_ranking_merged_pool_smoke(tmp_path, monkeypatch):
     """Headless HTTP: one merged pool, no rated/unrated payload fields."""
     import seven523.web.table as table_module
 
@@ -1290,11 +993,11 @@ def test_http_placement_merged_pool_smoke(tmp_path, monkeypatch):
             "search_leafq",
         ]
 
-        # Placement over the merged pool: two games, ordinary report.
+        # Ranking over the merged pool: two games, ordinary report.
         status, snap = _post(
             base,
             "/api/start",
-            {"mode": "placement", "games": 2, "use_prior": False, "seed": 3},
+            {"mode": "ranking", "games": 2, "use_prior": False, "seed": 3},
         )
         assert status == 200
         snap = finish_game(snap)
@@ -1303,14 +1006,14 @@ def test_http_placement_merged_pool_smoke(tmp_path, monkeypatch):
         assert status == 200
         snap = finish_game(snap)
         assert snap["phase"] == "session_over"
-        assert snap["placement"]["report"]["games_played"] == 2
-        assert "rated" not in snap["placement"]
+        assert snap["ranking"]["report"]["human"]["n"] == 2
+        assert "placement" not in snap
         assert "series" not in snap
 
         # The deleted request paths are explicit 400s, never silent replays.
         for payload, needle in (
             ({"mode": "unrated", "games": 2}, "unknown mode"),
-            ({"mode": "placement", "games": 2, "search_rung": "x"}, "search_rung"),
+            ({"mode": "placement", "games": 2}, "unknown mode"),
         ):
             status, error = _post(base, "/api/start", payload)
             assert status == 400
@@ -1327,7 +1030,7 @@ def test_http_placement_merged_pool_smoke(tmp_path, monkeypatch):
 
 def test_cli_defaults():
     args = build_parser().parse_args([])
-    assert args.manifest == "traces/pool10/manifest.json"
+    assert args.manifest == "packaging/bundle/manifest.json"
     assert args.prior == "artifacts/human-elo/prior.json"
     assert args.sessions_dir == "traces/sessions"
     assert args.trace_dir == "traces/web"
@@ -1350,6 +1053,11 @@ def test_http_checkpoints_and_custom_spec_free_play(tmp_path, monkeypatch):
     fake_run.mkdir(parents=True)
     ckpt = fake_run / "agent.pt"
     ckpt.write_bytes(b"placeholder")
+    (fake_run / "args.json").write_text('{"nh_tables": "core"}', encoding="utf-8")
+    # Non-universal legacy 2x7 research run (no nh_tables) must be retired from UI/API.
+    legacy_run = tmp_path / "runs" / "exp" / "legacy_2x7__1__1"
+    legacy_run.mkdir(parents=True)
+    (legacy_run / "agent.pt").write_bytes(b"placeholder")
     monkeypatch.chdir(tmp_path)
 
     table = _table(tmp_path)
@@ -1360,6 +1068,7 @@ def test_http_checkpoints_and_custom_spec_free_play(tmp_path, monkeypatch):
         assert len(payload["checkpoints"]) == 1
         entry = payload["checkpoints"][0]
         assert entry["id"] == "demo_model"
+        assert entry["universal"] is True
         assert entry["spec"] == "ckpt:runs/exp/demo_model__1__123/agent.pt"
 
         status, snap = _post(
@@ -1377,6 +1086,15 @@ def test_http_checkpoints_and_custom_spec_free_play(tmp_path, monkeypatch):
         assert snap["phase"] == "human"
         assert snap["opponent"]["id"] == "demo_model"
         assert snap["opponent"]["custom"] is True
+
+        # Non-universal 2x7 research checkpoint must be rejected cleanly.
+        status, err_legacy = _post(
+            base,
+            "/api/start",
+            {"mode": "free", "custom_spec": "ckpt:runs/exp/legacy_2x7__1__1/agent.pt"},
+        )
+        assert status == 400
+        assert "通用" in err_legacy["error"]
 
         # Path traversal outside cwd must be rejected.
         status, err = _post(
@@ -1435,19 +1153,26 @@ def test_web_universal_config_and_multitable_free_play(tmp_path: Path) -> None:
         ),
     )
     cfg = table.config_document()
-    assert cfg["universal_domain"]["n_max"] == 10
-    assert cfg["universal_domain"]["h_max"] == 27
-    assert len(cfg["universal_domain"]["presets"]) == 7
+    assert cfg["universal_domain"]["n_min"] == 2
+    assert cfg["universal_domain"]["n_max"] == 4
+    assert cfg["universal_domain"]["h_min"] == 5
+    assert cfg["universal_domain"]["h_max"] == 9
+    assert len(cfg["universal_domain"]["presets"]) == 3
     assert len(cfg["rank_tiers"]) == 7
     assert len(cfg["ranking_presets"]) == 3
     assert cfg["profile"]["schema"] == "seven523.profile.v1"
+
+    # Reject out-of-range N / H tables (only 2..4 players, 5..9 cards allowed)
+    for bad_n, bad_h in ((5, 7), (2, 12), (1, 7), (3, 4)):
+        with pytest.raises(Exception):
+            table.start({"mode": "free", "opponent_id": "random", "num_players": bad_n, "hand_size": bad_h})
 
     # Reject classic-only opponent on non-2x7 table
     with pytest.raises(Exception):
         table.start({"mode": "free", "opponent_id": "classic_only", "num_players": 3, "hand_size": 7})
 
-    # Play full 3x7, 4x6, and 2x12 games with RandomBot (universal)
-    for n, h in ((3, 7), (4, 6), (2, 12)):
+    # Play full 3x7, 4x6, and 2x9 games with RandomBot (universal)
+    for n, h in ((3, 7), (4, 6), (2, 9)):
         table.start(
             {
                 "mode": "free",
@@ -1510,3 +1235,248 @@ def test_web_fast_ranking_extend_and_save_profile(tmp_path: Path) -> None:
     assert prof["saved_scores"][0]["label"] == "首战定级"
     prof2 = table.save_profile_action({"action": "set_name", "player_name": "测试牌手"})
     assert prof2["player_name"] == "测试牌手"
+
+
+def test_npz_and_universal_bypass_non_fast_engine_search(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression: .npz and universal models must never crash into a PyTorch search factory."""
+    univ_npz = ROOT / "packaging" / "bundle" / "models" / "univ_core_final_150m.npz"
+    if not univ_npz.is_file():
+        pytest.skip("bundled universal .npz model not present")
+    torch = pytest.importorskip("torch")
+    from seven523.actions import nvec_for
+    from seven523.env import observation_dim
+    from seven523.networks import Agent, save_agent
+    from seven523.npnet import export_checkpoint
+
+    models_dir = tmp_path / "models"
+    models_dir.mkdir(parents=True)
+    legacy_pt = tmp_path / "legacy.pt"
+    legacy_npz = models_dir / "legacy.npz"
+    torch.manual_seed(0)
+    save_agent(legacy_pt, Agent(observation_dim(2), nvec_for(DEFAULT_RULES), hidden=16, arch="shared"))
+    export_checkpoint(legacy_pt, legacy_npz, fp16=False)
+    monkeypatch.chdir(tmp_path)
+
+    factory_calls: list[str] = []
+
+    def torch_like_factory(spec, rules, seed, search):
+        factory_calls.append(spec)
+        raise AttributeError("'list' object has no attribute 'tolist'")
+
+    univ_spec = f"ckpt:{univ_npz.as_posix()}"
+    legacy_spec = f"ckpt:models/legacy.npz"
+    table = _table(
+        tmp_path,
+        opponents=(
+            Opponent("random", 0.0, spec="random", anchor=True),
+            Opponent("univ", 274.6, spec=univ_spec),
+            Opponent("legacy_npz", 120.0, spec=legacy_spec),
+        ),
+        policy_factory=torch_like_factory,
+        search={"label": "torch search", "fast_engine": True, "options": SEARCH_OPTIONS},
+    )
+
+    cfg = table.config_document()
+    by_id = {o["id"]: o for o in cfg["opponents"]}
+    assert by_id["random"]["searchable"] is False
+    assert by_id["univ"]["searchable"] is False
+    assert by_id["legacy_npz"]["searchable"] is False
+
+    # Under a supports_npz=True plugin (desktop C99), legacy .npz is searchable while universal is not.
+    c_table = _table(
+        tmp_path,
+        opponents=(
+            Opponent("univ", 274.6, spec=univ_spec),
+            Opponent("legacy_npz", 120.0, spec=legacy_spec),
+        ),
+        policy_factory=torch_like_factory,
+        search={
+            "label": "c99 search",
+            "fast_engine": True,
+            "supports_npz": True,
+            "options": SEARCH_OPTIONS,
+        },
+    )
+    c_by_id = {o["id"]: o for o in c_table.config_document()["opponents"]}
+    assert c_by_id["univ"]["searchable"] is False
+    assert c_by_id["legacy_npz"]["searchable"] is True
+
+    # Even with use_search=True and seat=1 (AI moves first), both .npz models run raw cleanly.
+    for opp_id in ("univ", "legacy_npz"):
+        table.start(
+            {
+                "mode": "free",
+                "opponent_id": opp_id,
+                "use_search": True,
+                "seat": 1,
+                "seed": 11,
+            }
+        )
+        assert table.free_search_enabled is False
+        assert table.snapshot()["search"] is None
+        assert table.phase == "human"
+        aid = table.snapshot()["legal"][0]["action_id"]
+        table.apply_action({"action_id": aid, "suit": None})
+        assert table.phase in ("human", "game_over")
+
+    assert factory_calls == []
+
+
+def test_account_manager_lifecycle_and_privacy(tmp_path: Path) -> None:
+    from seven523.web.profile import AccountManager
+
+    mgr = AccountManager(tmp_path / "profile.json")
+    # Seed guest stats before importing into a new account
+    guest = mgr.active_store()
+    guest.record_game_outcome(
+        won=True,
+        draw=False,
+        human_score=85,
+        num_players=3,
+        hand_size=7,
+        opponent_id="lv6",
+        opponent_label="Lv.6 万象宗师",
+        opponent_mu=274.6,
+        opponent_is_universal=True,
+        mode="free",
+        scores=[85, 10, 5],
+        human_seat=0,
+        steps=18,
+        seed=42,
+        trace_path="traces/web/sample.json",
+    )
+
+    # Register Unicode passwordless account importing guest progress
+    st, s_a = mgr.register("小七", "", import_guest=True)
+    assert st["active_account"] == "小七"
+    assert s_a.to_dict()["stats"]["games_played"] == 1
+    assert s_a.to_dict()["stats"]["total_steps"] == 18
+    assert "3x7" in s_a.to_dict()["stats"]["by_table"]
+    assert len(s_a.to_dict()["recent_traces"]) == 1
+    assert "beat_universal_150m" in s_a.to_dict()["achievements"]
+
+    # Duplicate username rejected (case-insensitive)
+    with pytest.raises(ValueError):
+        mgr.register("小七", "")
+
+    # Register password-protected account without importing guest
+    st_b, s_b = mgr.register("Alice", "secret123", import_guest=False)
+    assert st_b["active_account"] == "Alice"
+    assert s_b.to_dict()["stats"]["games_played"] == 0
+    assert s_b.to_dict()["achievements"] == {}
+
+    # Public account list must never leak password hash or salt
+    for row in mgr.list_accounts():
+        assert "pw_hash" not in row
+        assert "pw_salt" not in row
+
+    # Login checks password properly
+    mgr.logout()
+    assert mgr.active_username is None
+    with pytest.raises(ValueError):
+        mgr.login("Alice", "")
+    with pytest.raises(ValueError):
+        mgr.login("Alice", "wrong")
+    st_ok, _ = mgr.login("alice", "secret123")
+    assert st_ok["active_account"] == "Alice"
+
+    # Update password to empty (remove password protection)
+    st_nopw = mgr.set_password("secret123", "")
+    assert st_nopw["current"]["has_password"] is False
+    mgr.logout()
+    st_relogin, _ = mgr.login("Alice", "")
+    assert st_relogin["active_account"] == "Alice"
+
+    # Delete account returns to guest
+    st_del, _ = mgr.delete_account("Alice", "")
+    assert st_del["active_account"] is None
+    assert [a["username"] for a in st_del["accounts"]] == ["小七"]
+
+
+def test_http_account_isolation_rank_and_traces(tmp_path: Path) -> None:
+    table = _table(
+        tmp_path,
+        opponents=(
+            Opponent("lv1", 83.0, spec="random", anchor=True),
+            Opponent("lv6", 274.6, spec="random"),
+        ),
+    )
+    httpd, base = _serve(table)
+    try:
+        # Register Account A with optional password
+        code, res = _post(
+            base,
+            "/api/account/register",
+            {"username": "PlayerA", "password": "pwA", "import_guest": False},
+        )
+        assert code == 200
+        assert res["account_state"]["active_account"] == "PlayerA"
+
+        # Play 1 free 3x7 game and check mid-game account switch is blocked (409)
+        code, snap = _post(
+            base,
+            "/api/start",
+            {"mode": "free", "opponent_id": "lv1", "num_players": 3, "hand_size": 7, "seed": 1},
+        )
+        assert code == 200
+        if snap["phase"] == "human":
+            c_block, _ = _post(base, "/api/account/logout", {})
+            assert c_block == 409
+        while snap["phase"] == "human":
+            code, snap = _post(
+                base, "/api/action", {"action_id": snap["legal"][0]["action_id"]}
+            )
+            assert code == 200
+        assert snap["phase"] == "game_over"
+        assert snap["account"]["username"] == "PlayerA"
+
+        # Play a 2-game fast ranking session for PlayerA
+        code, snap = _post(
+            base,
+            "/api/start",
+            {"mode": "ranking", "preset": "quick", "games": 2, "use_prior": False, "seed": 5},
+        )
+        assert code == 200
+        for g in range(2):
+            while snap["phase"] == "human":
+                code, snap = _post(
+                    base, "/api/action", {"action_id": snap["legal"][0]["action_id"]}
+                )
+                assert code == 200
+            if g == 0:
+                code, snap = _post(base, "/api/continue", {})
+                assert code == 200
+        assert snap["phase"] == "session_over"
+
+        code, prof_a = _get(base, "/api/profile")
+        assert code == 200
+        assert prof_a["stats"]["games_played"] == 3
+        assert "3x7" in prof_a["stats"]["by_table"]
+        assert "2x7" in prof_a["stats"]["by_table"]
+        assert len(prof_a["recent_traces"]) == 3
+        assert prof_a["current_rank"] is not None
+
+        # Register PlayerB: completely isolated stats and rank
+        code, res_b = _post(
+            base, "/api/account/register", {"username": "PlayerB", "password": ""}
+        )
+        assert code == 200
+        assert res_b["profile"]["stats"]["games_played"] == 0
+        assert res_b["profile"]["current_rank"] is None
+        assert res_b["profile"]["recent_traces"] == []
+
+        # Log back into PlayerA and verify full progress & rank continuation
+        code, res_a2 = _post(
+            base, "/api/account/login", {"username": "PlayerA", "password": "pwA"}
+        )
+        assert code == 200
+        assert res_a2["profile"]["stats"]["games_played"] == 3
+        assert len(res_a2["profile"]["recent_traces"]) == 3
+        assert res_a2["profile"]["current_rank"]["mu"] == prof_a["current_rank"]["mu"]
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+

@@ -27,7 +27,6 @@ binaries: list[tuple[str, str]] = []
 hiddenimports: list[str] = [
     "seven523.npnet",
     "seven523.universal",
-    "seven523.mcts",
     "seven523.desktop",
     "seven523.web",
     "seven523.web.profile",
@@ -35,12 +34,6 @@ hiddenimports: list[str] = [
     "seven523.placement.fast_rank",
     "openskill.models.weng_lin.plackett_luce",
 ]
-
-# Bundle the pre-compiled C99 search library (_fastmcts.dll / .so / .dylib) if present.
-_mcts_ext = ".dll" if sys.platform == "win32" else (".dylib" if sys.platform == "darwin" else ".so")
-_mcts_lib = ROOT / "src" / "seven523" / f"_fastmcts{_mcts_ext}"
-if _mcts_lib.is_file():
-    binaries.append((str(_mcts_lib), "seven523"))
 
 # Collect openskill + its top-level mypyc runtime extension (*__mypyc.<ext>).
 try:

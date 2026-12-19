@@ -5,9 +5,11 @@ The browser table runs the same pool, prior and artifact layout as the
 terminal tool would write: ``traces/sessions/<id>/``.  Free-play traces go to
 ``traces/web/<run-id>/`` and replay with ``7g523-play --replay``.
 """
+
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
@@ -30,8 +32,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--manifest",
-        default="traces/pool10/manifest.json",
-        help="对手 manifest（默认 traces/pool10/manifest.json）",
+        default="packaging/bundle/manifest.json",
+        help="对手 manifest（默认 packaging/bundle/manifest.json）",
     )
     parser.add_argument(
         "--prior",
@@ -47,11 +49,6 @@ def build_parser() -> argparse.ArgumentParser:
         "--sessions-dir",
         default="traces/sessions",
         help="定级会话目录的父目录（默认 traces/sessions）",
-    )
-    parser.add_argument(
-        "--twins-dir",
-        default="traces/twins",
-        help="deal-twin 会话目录的父目录（默认 traces/twins）",
     )
     parser.add_argument(
         "--trace-dir",
@@ -79,7 +76,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--no-plugin",
         action="store_true",
-        help="关闭插件发现，只用 stock raw 池/twin（搜索 rung 会跳过并警告）",
+        help="关闭插件发现，只用 stock raw 池（搜索 rung 会跳过并警告）",
     )
     parser.add_argument("--open", action="store_true", help="启动后自动打开浏览器")
     return parser
@@ -90,28 +87,47 @@ def main(
     *,
     policy_factory: Callable[[str, Any, int, Mapping[str, Any]], Any] | None = None,
     search: Mapping[str, Any] | None = None,
-    twin: Mapping[str, Any] | None = None,
 ) -> int:
-    """Run ``7g523-web``; ``policy_factory`` / ``search`` / ``twin`` are seams.
+    """Run ``7g523-web``; ``policy_factory`` / ``search`` are injection seams.
 
     The run-local search launcher (:file:`runs/o4lite-search/web_search.py`)
-    injects its wrapper factory and display metadata here; the twin launcher
-    (:file:`runs/o4lite-search/web_twin.py`) additionally injects the pinned
-    deal-twin metadata.  All three are inert for the stock CLI (``None``).
+    injects its wrapper factory and display metadata here.  Both are inert for
+    the stock CLI (``None``).
 
-    When all three seams are ``None`` the stock CLI attempts one optional
-    plugin discovery (``--plugin`` > ``SEVEN523_WEB_PLUGIN`` > the cwd default
+    When both seams are ``None`` the stock CLI attempts one optional plugin
+    discovery (``--plugin`` > ``SEVEN523_WEB_PLUGIN`` > the cwd default
     ``runs/o4lite-search/web_plugin.py``): an explicitly named plugin that
     fails exits 1, a broken default candidate degrades to raw-only with a
-    warning, and explicit injection (both launchers) skips discovery entirely.
+    warning, and explicit injection skips discovery entirely.
     """
     args = build_parser().parse_args(list(argv) if argv is not None else None)
     plugin_block: Mapping[str, Any] | None = None
     can_build_spec: Callable[[str | None], bool] | None = None
-    if policy_factory is None and search is None and twin is None:
+    if policy_factory is None and search is None:
+        # Skip auto-loading legacy 2x7-only search plugin for universal-only manifests.
+        skip_auto_plugin = False
+        if (
+            not args.no_plugin
+            and not args.plugin
+            and not os.environ.get("SEVEN523_WEB_PLUGIN")
+        ):
+            try:
+                import json
+
+                doc = json.loads(Path(args.manifest).read_text(encoding="utf-8"))
+                subjects = doc.get("subjects") or []
+                if subjects and all(
+                    isinstance(s, Mapping)
+                    and (s.get("universal") is True or s.get("spec") == "random")
+                    and not str(s.get("spec") or "").startswith("rolloutt:")
+                    for s in subjects
+                ):
+                    skip_auto_plugin = True
+            except Exception:
+                skip_auto_plugin = False
         discovery = discover_plugin(
             plugin=args.plugin,
-            disabled=args.no_plugin,
+            disabled=args.no_plugin or skip_auto_plugin,
             device=args.device,
             manifest=args.manifest,
         )
@@ -136,7 +152,6 @@ def main(
             loaded = discovery.plugin
             policy_factory = loaded.policy_factory
             search = loaded.search
-            twin = loaded.twin
             can_build_spec = loaded.can_build
             plugin_block = {
                 "source": discovery.source,
@@ -150,7 +165,6 @@ def main(
                     key
                     for key, value in (
                         ("free-search", search is not None),
-                        ("twin", twin is not None),
                         ("search-rungs", can_build_spec is not None),
                     )
                     if value
@@ -164,13 +178,11 @@ def main(
         prior=None if args.no_trace_prior else Path(args.prior),
         device=args.device,
         sessions_dir=Path(args.sessions_dir),
-        twins_dir=Path(args.twins_dir),
         free_traces_dir=Path(args.trace_dir),
         profile_path=Path(args.profile),
         seed=args.seed,
         policy_factory=policy_factory,
         search=search,
-        twin=twin,
         can_build_spec=can_build_spec,
         plugin=plugin_block,
     )

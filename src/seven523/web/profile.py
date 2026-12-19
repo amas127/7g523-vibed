@@ -1,26 +1,41 @@
-"""Persistent player career profile, saved scores, and achievements store.
+"""Persistent player career profile, local accounts, trace stats & achievements.
 
-Writes atomically to ``profile.json`` (``<data_dir>/profile.json`` in the
-desktop app, ``traces/profile.json`` in ``7g523-web``) so progress survives
-ephemeral desktop localhost ports and browser restarts.  The frontend mirrors
-the same document into ``localStorage`` (``seven523.profile.v1``).
+Writes atomically to ``profile.json`` (guest profile), ``accounts.json``
+(registry of local accounts with optional PBKDF2-SHA256 password hashes), and
+``accounts/<slug>.json`` (one isolated profile per local account) so progress
+survives ephemeral desktop localhost ports and browser restarts.
+
+Pure stdlib (zero torch / numpy), matching the desktop torch-free contract.
 """
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
+import re
+import secrets
 import threading
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from ..placement.fast_rank import tier_for_mu
 
-__all__ = ["ACHIEVEMENTS", "PROFILE_SCHEMA", "ProfileStore"]
+__all__ = [
+    "ACCOUNTS_SCHEMA",
+    "ACHIEVEMENTS",
+    "AccountManager",
+    "PROFILE_SCHEMA",
+    "ProfileStore",
+]
 
 PROFILE_SCHEMA = "seven523.profile.v1"
+ACCOUNTS_SCHEMA = "seven523.accounts.v1"
 _MAX_SAVED_SCORES = 30
 _MAX_HISTORY = 24
+_MAX_RECENT_TRACES = 50
+_PBKDF2_ITERS = 120_000
 
 ACHIEVEMENTS: tuple[dict[str, str], ...] = (
     {"id": "first_win", "title": "初露锋芒", "icon": "✨", "desc": "赢得第 1 场对局"},
@@ -33,7 +48,7 @@ ACHIEVEMENTS: tuple[dict[str, str], ...] = (
         "id": "beat_universal_150m",
         "title": "弑神者",
         "icon": "🌟",
-        "desc": "击败 Lv.8 万象宗师 / Universal 150M",
+        "desc": "击败 Lv.6 万象宗师 / Universal 150M",
     },
     {"id": "multiplayer_win", "title": "多人称王", "icon": "🎲", "desc": "在 3 人及以上牌桌夺冠"},
     {
@@ -46,10 +61,48 @@ ACHIEVEMENTS: tuple[dict[str, str], ...] = (
 )
 
 _ACH_BY_ID = {a["id"]: a for a in ACHIEVEMENTS}
+_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
+_SAFE_ASCII_RE = re.compile(r"[^a-z0-9_-]+")
 
 
 def _now_iso() -> str:
     return datetime.now().isoformat(timespec="seconds")
+
+
+def _hash_password(password: str, salt_hex: str | None = None) -> tuple[str, str]:
+    salt = salt_hex or secrets.token_hex(16)
+    digest = hashlib.pbkdf2_hmac(
+        "sha256",
+        password.encode("utf-8"),
+        bytes.fromhex(salt),
+        _PBKDF2_ITERS,
+    ).hex()
+    return salt, digest
+
+
+def _verify_password(password: str, salt_hex: str | None, expected_hex: str | None) -> bool:
+    if not salt_hex or not expected_hex:
+        return False
+    try:
+        _, actual = _hash_password(password, salt_hex)
+    except (ValueError, TypeError):
+        return False
+    return hmac.compare_digest(actual, expected_hex)
+
+
+def _normalize_username(username: str) -> str:
+    cleaned = str(username or "").strip()
+    if _CTRL_RE.search(cleaned):
+        raise ValueError("用户名不能包含控制字符")
+    if not 2 <= len(cleaned) <= 24:
+        raise ValueError("用户名长度需要为 2..24 个字符")
+    return cleaned
+
+
+def _account_slug(key: str) -> str:
+    prefix = _SAFE_ASCII_RE.sub("-", key).strip("-")[:20] or "player"
+    suffix = hashlib.sha1(key.encode("utf-8")).hexdigest()[:8]
+    return f"{prefix}-{suffix}"
 
 
 def _empty_doc() -> dict[str, Any]:
@@ -68,22 +121,83 @@ def _empty_doc() -> dict[str, Any]:
             "current_streak": 0,
             "best_streak": 0,
             "best_score": 0,
+            "total_score": 0,
+            "total_steps": 0,
             "best_opponent_mu": 0.0,
             "best_opponent_id": None,
             "tables_won": [],
+            "by_table": {},
+            "by_opponent": {},
         },
         "achievements": {},
         "saved_scores": [],
+        "recent_traces": [],
     }
 
 
+def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    tmp.replace(path)
+
+
 class ProfileStore:
-    """Thread-safe atomic JSON store for player rank, history, and badges."""
+    """Thread-safe atomic JSON store for player rank, trace stats, history, and badges."""
 
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
         self._lock = threading.RLock()
         self._doc = self._load()
+
+    def _hydrate_stats(self, target: dict[str, Any], raw_stats: Mapping[str, Any]) -> None:
+        for k in (
+            "games_played",
+            "wins",
+            "losses",
+            "draws",
+            "ranked_games",
+            "current_streak",
+            "best_streak",
+            "best_score",
+            "total_score",
+            "total_steps",
+        ):
+            target[k] = int(raw_stats.get(k) or 0)
+        target["best_opponent_mu"] = float(raw_stats.get("best_opponent_mu") or 0.0)
+        bo = raw_stats.get("best_opponent_id")
+        target["best_opponent_id"] = str(bo) if bo else None
+        tw = raw_stats.get("tables_won")
+        target["tables_won"] = sorted({str(t) for t in tw}) if isinstance(tw, list) else []
+        bt = raw_stats.get("by_table")
+        if isinstance(bt, Mapping):
+            target["by_table"] = {
+                str(k): {
+                    "games": int(v.get("games") or 0),
+                    "wins": int(v.get("wins") or 0),
+                    "losses": int(v.get("losses") or 0),
+                    "draws": int(v.get("draws") or 0),
+                    "total_score": int(v.get("total_score") or 0),
+                }
+                for k, v in bt.items()
+                if isinstance(v, Mapping)
+            }
+        bo_map = raw_stats.get("by_opponent")
+        if isinstance(bo_map, Mapping):
+            target["by_opponent"] = {
+                str(k): {
+                    "label": str(v.get("label") or k),
+                    "games": int(v.get("games") or 0),
+                    "wins": int(v.get("wins") or 0),
+                    "losses": int(v.get("losses") or 0),
+                    "draws": int(v.get("draws") or 0),
+                }
+                for k, v in bo_map.items()
+                if isinstance(v, Mapping)
+            }
 
     def _load(self) -> dict[str, Any]:
         if not self.path.is_file():
@@ -101,23 +215,7 @@ class ProfileStore:
             peak = raw.get("peak_mu")
             base["peak_mu"] = float(peak) if isinstance(peak, (int, float)) else None
             if isinstance(raw.get("stats"), Mapping):
-                st = base["stats"]
-                for k in (
-                    "games_played",
-                    "wins",
-                    "losses",
-                    "draws",
-                    "ranked_games",
-                    "current_streak",
-                    "best_streak",
-                    "best_score",
-                ):
-                    st[k] = int(raw["stats"].get(k) or 0)
-                st["best_opponent_mu"] = float(raw["stats"].get("best_opponent_mu") or 0.0)
-                bo = raw["stats"].get("best_opponent_id")
-                st["best_opponent_id"] = str(bo) if bo else None
-                tw = raw["stats"].get("tables_won")
-                st["tables_won"] = sorted({str(t) for t in tw}) if isinstance(tw, list) else []
+                self._hydrate_stats(base["stats"], raw["stats"])
             if isinstance(raw.get("achievements"), Mapping):
                 base["achievements"] = {
                     str(k): dict(v)
@@ -128,19 +226,17 @@ class ProfileStore:
                 base["saved_scores"] = [
                     dict(x) for x in raw["saved_scores"][:_MAX_SAVED_SCORES] if isinstance(x, Mapping)
                 ]
+            if isinstance(raw.get("recent_traces"), list):
+                base["recent_traces"] = [
+                    dict(x) for x in raw["recent_traces"][:_MAX_RECENT_TRACES] if isinstance(x, Mapping)
+                ]
             return base
         except Exception:
             return _empty_doc()
 
     def _save(self) -> None:
         self._doc["updated_at"] = _now_iso()
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_suffix(self.path.suffix + ".tmp")
-        tmp.write_text(
-            json.dumps(self._doc, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-        )
-        tmp.replace(self.path)
+        _atomic_write_json(self.path, self._doc)
 
     def _unlock(self, ach_id: str, newly: list[dict[str, Any]]) -> None:
         if ach_id in self._doc["achievements"] or ach_id not in _ACH_BY_ID:
@@ -154,6 +250,47 @@ class ProfileStore:
             out = json.loads(json.dumps(self._doc, ensure_ascii=False))
             out["achievement_catalog"] = list(ACHIEVEMENTS)
             return out
+
+    def export_raw(self) -> dict[str, Any]:
+        with self._lock:
+            return json.loads(json.dumps(self._doc, ensure_ascii=False))
+
+    def import_from(self, other_doc: Mapping[str, Any], *, player_name: str | None = None) -> None:
+        with self._lock:
+            base = _empty_doc()
+            if other_doc.get("schema") == PROFILE_SCHEMA:
+                cr = other_doc.get("current_rank")
+                if isinstance(cr, Mapping) and isinstance(cr.get("mu"), (int, float)):
+                    base["current_rank"] = dict(cr)
+                peak = other_doc.get("peak_mu")
+                if isinstance(peak, (int, float)):
+                    base["peak_mu"] = float(peak)
+                if isinstance(other_doc.get("stats"), Mapping):
+                    self._hydrate_stats(base["stats"], other_doc["stats"])
+                if isinstance(other_doc.get("achievements"), Mapping):
+                    base["achievements"] = {
+                        str(k): dict(v)
+                        for k, v in other_doc["achievements"].items()
+                        if str(k) in _ACH_BY_ID and isinstance(v, Mapping)
+                    }
+                if isinstance(other_doc.get("saved_scores"), list):
+                    base["saved_scores"] = [
+                        dict(x)
+                        for x in other_doc["saved_scores"][:_MAX_SAVED_SCORES]
+                        if isinstance(x, Mapping)
+                    ]
+                if isinstance(other_doc.get("recent_traces"), list):
+                    base["recent_traces"] = [
+                        dict(x)
+                        for x in other_doc["recent_traces"][:_MAX_RECENT_TRACES]
+                        if isinstance(x, Mapping)
+                    ]
+            if player_name:
+                base["player_name"] = str(player_name).strip()[:24] or base["player_name"]
+            elif isinstance(other_doc.get("player_name"), str) and other_doc["player_name"].strip():
+                base["player_name"] = other_doc["player_name"].strip()[:24]
+            self._doc = base
+            self._save()
 
     def set_player_name(self, name: str) -> dict[str, Any]:
         cleaned = str(name or "").strip()[:24]
@@ -176,6 +313,14 @@ class ProfileStore:
         opponent_mu: float,
         opponent_is_universal: bool = False,
         is_ranked: bool = False,
+        opponent_label: str = "",
+        mode: str = "free",
+        opp_score: int | None = None,
+        scores: Sequence[int] | None = None,
+        human_seat: int = 0,
+        steps: int = 0,
+        seed: int | None = None,
+        trace_path: str | None = None,
     ) -> list[dict[str, Any]]:
         newly: list[dict[str, Any]] = []
         with self._lock:
@@ -184,14 +329,38 @@ class ProfileStore:
             if is_ranked:
                 st["ranked_games"] = int(st["ranked_games"]) + 1
             score_val = int(human_score)
+            steps_val = max(0, int(steps or 0))
+            st["total_score"] = int(st.get("total_score") or 0) + score_val
+            st["total_steps"] = int(st.get("total_steps") or 0) + steps_val
             if score_val > int(st["best_score"]):
                 st["best_score"] = score_val
 
+            table_key = f"{int(num_players)}x{int(hand_size)}"
+            by_table = dict(st.get("by_table") or {})
+            t_row = dict(
+                by_table.get(table_key)
+                or {"games": 0, "wins": 0, "losses": 0, "draws": 0, "total_score": 0}
+            )
+            t_row["games"] = int(t_row["games"]) + 1
+            t_row["total_score"] = int(t_row["total_score"]) + score_val
+
+            opp_key = str(opponent_id)
+            by_opp = dict(st.get("by_opponent") or {})
+            o_row = dict(
+                by_opp.get(opp_key)
+                or {"label": opponent_label or opp_key, "games": 0, "wins": 0, "losses": 0, "draws": 0}
+            )
+            if opponent_label:
+                o_row["label"] = str(opponent_label)
+            o_row["games"] = int(o_row["games"]) + 1
+
+            result_str = "win" if won else ("draw" if draw else "loss")
             if won:
                 st["wins"] = int(st["wins"]) + 1
+                t_row["wins"] = int(t_row["wins"]) + 1
+                o_row["wins"] = int(o_row["wins"]) + 1
                 st["current_streak"] = int(st["current_streak"]) + 1
                 st["best_streak"] = max(int(st["best_streak"]), int(st["current_streak"]))
-                table_key = f"{int(num_players)}x{int(hand_size)}"
                 tw = set(st["tables_won"])
                 tw.add(table_key)
                 st["tables_won"] = sorted(tw)
@@ -209,7 +378,7 @@ class ProfileStore:
                     self._unlock("beat_master", newly)
                 opp_l = str(opponent_id).lower()
                 if (
-                    opp_l == "lv8"
+                    opp_l in ("lv6", "lv8")
                     or "150m" in opp_l
                     or (opponent_is_universal and float(opponent_mu) >= 265.0)
                 ):
@@ -220,9 +389,46 @@ class ProfileStore:
                     self._unlock("ood_explorer", newly)
             elif draw:
                 st["draws"] = int(st["draws"]) + 1
+                t_row["draws"] = int(t_row["draws"]) + 1
+                o_row["draws"] = int(o_row["draws"]) + 1
             else:
                 st["losses"] = int(st["losses"]) + 1
+                t_row["losses"] = int(t_row["losses"]) + 1
+                o_row["losses"] = int(o_row["losses"]) + 1
                 st["current_streak"] = 0
+
+            by_table[table_key] = t_row
+            by_opp[opp_key] = o_row
+            st["by_table"] = by_table
+            st["by_opponent"] = by_opp
+
+            if trace_path or scores is not None:
+                recent = list(self._doc.get("recent_traces") or [])
+                sc_list = [int(s) for s in scores] if scores is not None else None
+                eff_opp_score = opp_score
+                if eff_opp_score is None and sc_list is not None and len(sc_list) == 2:
+                    eff_opp_score = sc_list[1 - int(human_seat)]
+                recent.insert(
+                    0,
+                    {
+                        "id": f"tr-{datetime.now().strftime('%Y%m%d-%H%M%S')}-{st['games_played']}",
+                        "played_at": _now_iso(),
+                        "mode": str(mode or ("ranking" if is_ranked else "free")),
+                        "table": table_key,
+                        "opponent_id": opp_key,
+                        "opponent_label": str(opponent_label or opp_key),
+                        "opponent_mu": round(float(opponent_mu), 1),
+                        "human_seat": int(human_seat),
+                        "human_score": score_val,
+                        "opp_score": int(eff_opp_score) if eff_opp_score is not None else None,
+                        "scores": sc_list,
+                        "result": result_str,
+                        "steps": steps_val,
+                        "seed": int(seed) if seed is not None else None,
+                        "trace_path": str(trace_path) if trace_path else None,
+                    },
+                )
+                self._doc["recent_traces"] = recent[:_MAX_RECENT_TRACES]
 
             self._save()
             return newly
@@ -332,6 +538,10 @@ class ProfileStore:
                 self._doc["saved_scores"] = [
                     dict(x) for x in doc["saved_scores"][:_MAX_SAVED_SCORES] if isinstance(x, Mapping)
                 ]
+            if isinstance(doc.get("recent_traces"), list):
+                self._doc["recent_traces"] = [
+                    dict(x) for x in doc["recent_traces"][:_MAX_RECENT_TRACES] if isinstance(x, Mapping)
+                ]
             if isinstance(doc.get("achievements"), Mapping):
                 self._doc["achievements"] = {
                     str(k): dict(v)
@@ -339,30 +549,253 @@ class ProfileStore:
                     if str(k) in _ACH_BY_ID and isinstance(v, Mapping)
                 }
             if isinstance(doc.get("stats"), Mapping):
-                for k in (
-                    "games_played",
-                    "wins",
-                    "losses",
-                    "draws",
-                    "ranked_games",
-                    "current_streak",
-                    "best_streak",
-                    "best_score",
-                ):
-                    self._doc["stats"][k] = int(doc["stats"].get(k) or 0)
-                self._doc["stats"]["best_opponent_mu"] = float(
-                    doc["stats"].get("best_opponent_mu") or 0.0
-                )
-                bo = doc["stats"].get("best_opponent_id")
-                self._doc["stats"]["best_opponent_id"] = str(bo) if bo else None
-                tw = doc["stats"].get("tables_won")
-                if isinstance(tw, list):
-                    self._doc["stats"]["tables_won"] = sorted({str(t) for t in tw})
+                self._hydrate_stats(self._doc["stats"], doc["stats"])
             self._save()
             return self.to_dict()
 
     def reset(self) -> dict[str, Any]:
         with self._lock:
+            prev_name = self._doc.get("player_name") or "牌桌挑战者"
             self._doc = _empty_doc()
+            self._doc["player_name"] = prev_name
             self._save()
             return self.to_dict()
+
+
+class AccountManager:
+    """Local account registry with optional PBKDF2-SHA256 passwords."""
+
+    def __init__(self, guest_profile_path: str | Path) -> None:
+        self.guest_profile_path = Path(guest_profile_path)
+        self.registry_path = self.guest_profile_path.parent / "accounts.json"
+        self.accounts_dir = self.guest_profile_path.parent / "accounts"
+        self._lock = threading.RLock()
+        self._guest_store = ProfileStore(self.guest_profile_path)
+        self._stores: dict[str, ProfileStore] = {}
+        self._registry = self._load_registry()
+
+    def _empty_registry(self) -> dict[str, Any]:
+        return {
+            "schema": ACCOUNTS_SCHEMA,
+            "active_account": None,
+            "accounts": {},
+        }
+
+    def _load_registry(self) -> dict[str, Any]:
+        if not self.registry_path.is_file():
+            return self._empty_registry()
+        try:
+            raw = json.loads(self.registry_path.read_text(encoding="utf-8"))
+            if not isinstance(raw, Mapping) or raw.get("schema") != ACCOUNTS_SCHEMA:
+                return self._empty_registry()
+            accts = raw.get("accounts")
+            clean_accts: dict[str, dict[str, Any]] = {}
+            if isinstance(accts, Mapping):
+                for key, entry in accts.items():
+                    if not isinstance(entry, Mapping):
+                        continue
+                    uname = str(entry.get("username") or "").strip()
+                    slug = str(entry.get("slug") or "").strip()
+                    if not uname or not slug:
+                        continue
+                    clean_accts[str(key)] = {
+                        "username": uname,
+                        "slug": slug,
+                        "has_password": bool(entry.get("has_password")),
+                        "pw_salt": entry.get("pw_salt"),
+                        "pw_hash": entry.get("pw_hash"),
+                        "created_at": str(entry.get("created_at") or _now_iso()),
+                        "last_login_at": str(entry.get("last_login_at") or _now_iso()),
+                    }
+            active = raw.get("active_account")
+            active_key = str(active).casefold() if isinstance(active, str) and active.strip() else None
+            if active_key not in clean_accts:
+                active_username = None
+            else:
+                active_username = clean_accts[active_key]["username"]
+            return {
+                "schema": ACCOUNTS_SCHEMA,
+                "active_account": active_username,
+                "accounts": clean_accts,
+            }
+        except Exception:
+            return self._empty_registry()
+
+    def _save_registry(self) -> None:
+        _atomic_write_json(self.registry_path, self._registry)
+
+    def _store_for_slug(self, slug: str) -> ProfileStore:
+        store = self._stores.get(slug)
+        if store is None:
+            store = ProfileStore(self.accounts_dir / f"{slug}.json")
+            self._stores[slug] = store
+        return store
+
+    @property
+    def active_username(self) -> str | None:
+        with self._lock:
+            return self._registry.get("active_account")
+
+    def active_store(self) -> ProfileStore:
+        with self._lock:
+            active = self._registry.get("active_account")
+            if not active:
+                return self._guest_store
+            entry = self._registry["accounts"].get(active.casefold())
+            if not entry:
+                return self._guest_store
+            return self._store_for_slug(entry["slug"])
+
+    def _public_entry(self, entry: Mapping[str, Any]) -> dict[str, Any]:
+        store = self._store_for_slug(str(entry["slug"]))
+        doc = store.to_dict()
+        stats = doc.get("stats") or {}
+        cr = doc.get("current_rank")
+        return {
+            "username": str(entry["username"]),
+            "has_password": bool(entry.get("has_password")),
+            "created_at": str(entry.get("created_at") or ""),
+            "last_login_at": str(entry.get("last_login_at") or ""),
+            "active": self._registry.get("active_account") == entry["username"],
+            "games_played": int(stats.get("games_played") or 0),
+            "wins": int(stats.get("wins") or 0),
+            "losses": int(stats.get("losses") or 0),
+            "best_streak": int(stats.get("best_streak") or 0),
+            "peak_mu": doc.get("peak_mu"),
+            "current_rank": cr,
+            "achievements_count": len(doc.get("achievements") or {}),
+            "traces_count": len(doc.get("recent_traces") or []),
+        }
+
+    def list_accounts(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = [self._public_entry(e) for e in self._registry["accounts"].values()]
+            rows.sort(key=lambda r: (1 if r["active"] else 0, r["last_login_at"]), reverse=True)
+            return rows
+
+    def state_dict(self) -> dict[str, Any]:
+        with self._lock:
+            rows = self.list_accounts()
+            current = next((r for r in rows if r["active"]), None)
+            return {
+                "active_account": self._registry.get("active_account"),
+                "current": current,
+                "accounts": rows,
+            }
+
+    def register(
+        self, username: str, password: str = "", *, import_guest: bool = False
+    ) -> tuple[dict[str, Any], ProfileStore]:
+        uname = _normalize_username(username)
+        key = uname.casefold()
+        pw = str(password or "")
+        if pw and len(pw) > 128:
+            raise ValueError("密码长度不能超过 128 个字符")
+        with self._lock:
+            if key in self._registry["accounts"]:
+                raise ValueError(f"用户名「{uname}」已存在，请直接登录或换一个名字")
+            slug = _account_slug(key)
+            now = _now_iso()
+            if pw:
+                salt, digest = _hash_password(pw)
+                has_pw = True
+            else:
+                salt = None
+                digest = None
+                has_pw = False
+            self._registry["accounts"][key] = {
+                "username": uname,
+                "slug": slug,
+                "has_password": has_pw,
+                "pw_salt": salt,
+                "pw_hash": digest,
+                "created_at": now,
+                "last_login_at": now,
+            }
+            store = self._store_for_slug(slug)
+            if import_guest:
+                store.import_from(self._guest_store.export_raw(), player_name=uname)
+            else:
+                store.set_player_name(uname)
+            self._registry["active_account"] = uname
+            self._save_registry()
+            return self.state_dict(), store
+
+    def login(self, username: str, password: str = "") -> tuple[dict[str, Any], ProfileStore]:
+        uname = str(username or "").strip()
+        key = uname.casefold()
+        pw = str(password or "")
+        with self._lock:
+            entry = self._registry["accounts"].get(key)
+            if entry is None:
+                raise ValueError(f"找不到账号「{uname}」")
+            if entry.get("has_password"):
+                if not pw:
+                    raise ValueError("该账号已设置密码，请输入密码")
+                if not _verify_password(pw, entry.get("pw_salt"), entry.get("pw_hash")):
+                    raise ValueError("密码错误")
+            entry["last_login_at"] = _now_iso()
+            self._registry["active_account"] = entry["username"]
+            self._save_registry()
+            store = self._store_for_slug(entry["slug"])
+            return self.state_dict(), store
+
+    def logout(self) -> tuple[dict[str, Any], ProfileStore]:
+        with self._lock:
+            self._registry["active_account"] = None
+            self._save_registry()
+            return self.state_dict(), self._guest_store
+
+    def set_password(self, current_password: str, new_password: str) -> dict[str, Any]:
+        new_pw = str(new_password or "")
+        if new_pw and len(new_pw) > 128:
+            raise ValueError("密码长度不能超过 128 个字符")
+        with self._lock:
+            active = self._registry.get("active_account")
+            if not active:
+                raise ValueError("当前处于游客模式，请先登录或创建本地账号")
+            entry = self._registry["accounts"].get(active.casefold())
+            if entry is None:
+                raise ValueError("当前账号不存在")
+            if entry.get("has_password"):
+                if not _verify_password(
+                    str(current_password or ""), entry.get("pw_salt"), entry.get("pw_hash")
+                ):
+                    raise ValueError("当前密码错误")
+            if new_pw:
+                salt, digest = _hash_password(new_pw)
+                entry["has_password"] = True
+                entry["pw_salt"] = salt
+                entry["pw_hash"] = digest
+            else:
+                entry["has_password"] = False
+                entry["pw_salt"] = None
+                entry["pw_hash"] = None
+            self._save_registry()
+            return self.state_dict()
+
+    def delete_account(self, username: str, password: str = "") -> tuple[dict[str, Any], ProfileStore]:
+        uname = str(username or "").strip()
+        key = uname.casefold()
+        with self._lock:
+            entry = self._registry["accounts"].get(key)
+            if entry is None:
+                raise ValueError(f"找不到账号「{uname}」")
+            if entry.get("has_password"):
+                if not _verify_password(
+                    str(password or ""), entry.get("pw_salt"), entry.get("pw_hash")
+                ):
+                    raise ValueError("密码错误，无法删除账号")
+            slug = str(entry["slug"])
+            del self._registry["accounts"][key]
+            self._stores.pop(slug, None)
+            profile_file = self.accounts_dir / f"{slug}.json"
+            if profile_file.is_file():
+                try:
+                    profile_file.unlink()
+                except OSError:
+                    pass
+            if self._registry.get("active_account") == entry["username"]:
+                self._registry["active_account"] = None
+            self._save_registry()
+            return self.state_dict(), self.active_store()

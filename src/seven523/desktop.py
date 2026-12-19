@@ -227,6 +227,7 @@ def build_csearch_plugin(
 
     search_meta: dict[str, Any] = {
         "fast_engine": True,
+        "supports_npz": True,
         "max_candidates": 6,
         "max_rollout_ply": 24,
         "label": "C99 Expectimax 搜索 · 空底精确终局求解",
@@ -492,15 +493,22 @@ def main(argv: Sequence[str] | None = None) -> int:
             else bundle_dir
         )
         with _chdir(work_dir):
-            policy_factory, search_meta, can_build_spec, plugin_block = (
-                build_csearch_plugin(manifest)
+            manifest_doc = load_manifest(manifest)
+            has_search_rungs = any(
+                isinstance(s, Mapping) and str(s.get("spec") or "").startswith("rolloutt:")
+                for s in (manifest_doc.get("subjects") or ())
             )
+            if has_search_rungs:
+                policy_factory, search_meta, can_build_spec, plugin_block = (
+                    build_csearch_plugin(manifest)
+                )
+            else:
+                policy_factory = search_meta = can_build_spec = plugin_block = None
             web_config = WebConfig(
                 manifest=manifest,
                 prior=prior,
                 device="cpu",
                 sessions_dir=traces_root / "sessions",
-                twins_dir=traces_root / "twins",
                 free_traces_dir=traces_root / "web",
                 profile_path=data_dir / "profile.json",
                 policy_factory=policy_factory,

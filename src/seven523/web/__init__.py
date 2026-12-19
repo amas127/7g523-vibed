@@ -7,15 +7,14 @@ One local HTTP server, one page, two ways to play:
   game is a replayable trace under ``traces/web/<run-id>/``.  With an injected
   search plugin, ``ckpt:`` opponents take per-game t/K and the base model is
   the chosen opponent.
-* **定级模式** — a full :class:`~seven523.placement.PlacementSession` driven one
-  game at a time over the manifest's ``levels``: raw rungs and search rungs in
-  one joint-fit pool, capability-gated by the injected factory, with the same
-  ``traces/sessions/<id>/`` artifacts as the ``7g523-elo`` CLI.
+* **排位模式** — a :class:`~seven523.placement.FastRankSession` driven one game
+  at a time over the manifest's ``levels`` with continuous margin soft-likelihood
+  updates and persistent per-account career profiles.
 
 The stock CLI discovers one optional run-local plugin
 (:mod:`.plugin`, ``runs/o4lite-search/web_plugin.py`` by default) when all
 three injection seams are ``None``; the run-local launchers still inject
-``policy_factory`` / ``search`` / ``twin`` explicitly.
+``policy_factory`` / ``search`` explicitly.
 
 ``__init__`` re-exports the public API; the code lives in :mod:`.view`
 (JSON projection), :mod:`.table` (session state), :mod:`.server` (HTTP),

@@ -665,6 +665,7 @@ class ActionConditionedHead(nn.Module):
         use_direct: bool = True,
         use_residual: bool = True,
         raw_hand_move: bool = False,
+        canonical_quotient: bool = False,
     ) -> None:
         super().__init__()
         if raw_hand_move and not use_residual:
@@ -695,15 +696,20 @@ class ActionConditionedHead(nn.Module):
             self.dyn_proj = None
         self.act_out = layer_init(nn.Linear(act_dim, act_dim))
         self.state_film = layer_init(nn.Linear(hidden, act_dim * 2), std=0.5)
-        self.score_out = layer_init(nn.Linear(act_dim, 1), std=out_std)
+        self.canonical_quotient = bool(canonical_quotient)
+        if self.canonical_quotient:
+            self.score_out = layer_init(nn.Linear(act_dim, 4), std=out_std)
+        else:
+            self.score_out = layer_init(nn.Linear(act_dim, 1), std=out_std)
         self.use_direct = bool(use_direct)
         if self.use_direct:
+            out_d = self.n_tpl * 4 if self.canonical_quotient else self.n_tpl
             self.direct_head: nn.Module | None = layer_init(
-                nn.Linear(hidden, self.n_tpl), std=out_std
+                nn.Linear(hidden, out_d), std=out_std
             )
         else:
             self.direct_head = None
-        if self.n_extra > 0:
+        if self.n_extra > 0 and not self.canonical_quotient:
             self.extra_head: nn.Module | None = layer_init(
                 nn.Linear(hidden, self.n_extra), std=out_std
             )
@@ -792,6 +798,11 @@ class ActionConditionedHead(nn.Module):
         fused = torch.nn.functional.silu(
             act_emb * (1.0 + gate.unsqueeze(1)) + bias.unsqueeze(1)
         )
+        if self.canonical_quotient:
+            q_logits = self.score_out(fused).reshape(hidden.shape[0], self.n_tpl * 4)
+            if self.direct_head is not None:
+                q_logits = q_logits + self.direct_head(hidden)
+            return q_logits
         tpl_logits = self.score_out(fused).squeeze(-1)
         if self.direct_head is not None:
             tpl_logits = tpl_logits + self.direct_head(hidden)
@@ -928,6 +939,7 @@ class Agent(nn.Module):
         actcond_no_direct: bool = False,
         actcond_no_residual: bool = False,
         actcond_raw_hand_move: bool = False,
+        canonical_quotient: bool = False,
     ) -> None:
         super().__init__()
         if activation not in _ACTIVATIONS:
@@ -980,6 +992,7 @@ class Agent(nn.Module):
         self.actcond_no_direct = bool(actcond_no_direct)
         self.actcond_no_residual = bool(actcond_no_residual)
         self.actcond_raw_hand_move = bool(actcond_raw_hand_move)
+        self.canonical_quotient = bool(canonical_quotient)
         #: Amendment A2: heteroscedastic critic -> (mean, logvar) head trained
         #: with the Gaussian NLL (see docs/depth-normalization-plan.md §11).
         self.vf_nll = bool(vf_nll)
@@ -1191,6 +1204,7 @@ class Agent(nn.Module):
                 use_direct=not self.actcond_no_direct,
                 use_residual=not self.actcond_no_residual,
                 raw_hand_move=self.actcond_raw_hand_move,
+                canonical_quotient=self.canonical_quotient,
             )
         else:
             self.actor = make_head(
@@ -1423,6 +1437,53 @@ class Agent(nn.Module):
         hidden = self._actor_hidden(x, seqs, events, event_seats, event_mask)
         logits = self.actor(hidden, x) if self.arch == "actcond" else self.actor(hidden)
         nvec_list = self._nvec_list
+        if getattr(self, "canonical_quotient", False) and len(nvec_list) >= 2 and x.shape[1] >= 54:
+            n_tpl = nvec_list[0]
+            c2r, act_tr, act_elig = _suit_mask_tables(x.device)
+            hand_counts = x[:, :54] @ c2r
+            suit_active_all = act_elig.unsqueeze(0) & (hand_counts[:, act_tr] >= 1.5)
+            tpl_mask = action_mask[:, :n_tpl].bool()
+            q_mask = torch.zeros(
+                (x.shape[0], n_tpl, 4), dtype=torch.bool, device=x.device
+            )
+            q_mask[:, :, 0] = tpl_mask
+            q_mask[:, :, 1:4] = tpl_mask.unsqueeze(-1) & suit_active_all.unsqueeze(-1)
+            cat_q = CategoricalMasked(logits=logits, masks=q_mask.reshape(x.shape[0], n_tpl * 4))
+            if action is None:
+                idx = cat_q.sample()
+                tpl = idx // 4
+                suit = idx % 4
+                action = torch.stack([tpl, suit])
+            else:
+                action = action.long()
+                tpl = action[0]
+                suit_active_chosen = act_elig[tpl] & (
+                    hand_counts.gather(1, act_tr[tpl].unsqueeze(1)).squeeze(1) >= 1.5
+                )
+                canon_suit = torch.where(suit_active_chosen, action[1], torch.zeros_like(action[1]))
+                idx = tpl * 4 + canon_suit
+            logprob = cat_q.log_prob(idx)
+            entropy = cat_q.entropy()
+            suit_active_f = (
+                act_elig[tpl]
+                & (hand_counts.gather(1, act_tr[tpl].unsqueeze(1)).squeeze(1) >= 1.5)
+            ).to(logits.dtype)
+            self._last_diag = {
+                "ent_tpl": entropy.detach().mean(),
+                "ent_suit": torch.zeros((), device=x.device, dtype=logits.dtype),
+                "suit_active": suit_active_f.detach(),
+                "lp0": logprob.detach(),
+            }
+            value = (
+                self.critic(hidden)
+                if self.arch != "towers"
+                else self.critic(
+                    self._critic_hidden(x, seqs, events, event_seats, event_mask)
+                )
+            )
+            if self.vf_hl_gauss:
+                value = self._hl_expected_value(value)
+            return action.T, logprob, entropy, value
         split_logits = torch.split(logits, nvec_list, dim=1)
         split_masks = torch.split(action_mask, nvec_list, dim=1)
         multi_categoricals = [
@@ -1596,6 +1657,7 @@ def save_agent(path: str | Path, agent: Agent, extra: dict[str, Any] | None = No
         "actcond_no_direct": getattr(agent, "actcond_no_direct", False),
         "actcond_no_residual": getattr(agent, "actcond_no_residual", False),
         "actcond_raw_hand_move": getattr(agent, "actcond_raw_hand_move", False),
+        "canonical_quotient": getattr(agent, "canonical_quotient", False),
         "history_layout": history_layout(agent),
     }
     if extra:
@@ -1659,6 +1721,7 @@ def load_agent(
         actcond_no_direct=payload.get("actcond_no_direct", False),
         actcond_no_residual=payload.get("actcond_no_residual", False),
         actcond_raw_hand_move=payload.get("actcond_raw_hand_move", False),
+        canonical_quotient=payload.get("canonical_quotient", False),
     )
     agent.load_state_dict(payload["model"])
     extra = payload.get("extra", {})
@@ -1912,6 +1975,8 @@ def warm_start_from(
         == bool(getattr(agent, "actcond_no_residual", False))
         and bool(getattr(loaded, "actcond_raw_hand_move", False))
         == bool(getattr(agent, "actcond_raw_hand_move", False))
+        and bool(getattr(loaded, "canonical_quotient", False))
+        == bool(getattr(agent, "canonical_quotient", False))
     ):
         agent.load_state_dict(loaded.state_dict())
         copied: list[str] = []
@@ -2068,6 +2133,20 @@ class NeuralPolicy:
             dtype=torch.bool,
             device=self.device,
         ).unsqueeze(0)
+        if getattr(self.agent, "canonical_quotient", False):
+            c2r, act_tr, act_elig = _suit_mask_tables(self.device)
+            hand_counts = obs[:, :54] @ c2r
+            sa_all = act_elig.unsqueeze(0) & (hand_counts[:, act_tr] >= 1.5)
+            q_mask = torch.zeros((1, n0, 4), dtype=torch.bool, device=self.device)
+            q_mask[:, :, 0] = head0_mask
+            q_mask[:, :, 1:4] = head0_mask.unsqueeze(-1) & sa_all.unsqueeze(-1)
+            q_logits = logits.masked_fill(~q_mask.reshape(1, n0 * 4), -1e8)
+            idx = (
+                int(torch.multinomial(torch.softmax(q_logits, dim=1), 1).item())
+                if self.sample
+                else int(q_logits.argmax(dim=1).item())
+            )
+            return idx // 4, idx % 4
         head0_logits = logits[:, :n0].masked_fill(~head0_mask, -1e8)
         if self.sample:
             c0 = int(torch.multinomial(torch.softmax(head0_logits, dim=1), 1).item())
@@ -2114,6 +2193,20 @@ class NeuralPolicy:
         obs = torch.from_numpy(obs_np).to(self.device)
         head0_mask = torch.from_numpy(mask_np).to(self.device)
         logits = self.agent.policy_logits(obs)
+        if getattr(self.agent, "canonical_quotient", False):
+            c2r, act_tr, act_elig = _suit_mask_tables(self.device)
+            hand_counts = obs[:, :54] @ c2r
+            sa_all = act_elig.unsqueeze(0) & (hand_counts[:, act_tr] >= 1.5)
+            q_mask = torch.zeros((b, n0, 4), dtype=torch.bool, device=self.device)
+            q_mask[:, :, 0] = head0_mask
+            q_mask[:, :, 1:4] = head0_mask.unsqueeze(-1) & sa_all.unsqueeze(-1)
+            q_logits = logits.masked_fill(~q_mask.reshape(b, n0 * 4), -1e8)
+            idx_list = (
+                torch.multinomial(torch.softmax(q_logits, dim=1), 1).squeeze(1).tolist()
+                if self.sample
+                else q_logits.argmax(dim=1).tolist()
+            )
+            return [(i // 4, i % 4) for i in idx_list]
         head0_logits = logits[:, :n0].masked_fill(~head0_mask, -1e8)
         if self.sample:
             c0_list = (
@@ -2150,6 +2243,20 @@ class NeuralPolicy:
         obs = torch.from_numpy(obs_np).to(self.device)
         head0_mask = torch.from_numpy(mask_bool_np).to(self.device)
         logits = self.agent.policy_logits(obs)
+        if getattr(self.agent, "canonical_quotient", False):
+            c2r, act_tr, act_elig = _suit_mask_tables(self.device)
+            hand_counts = obs[:, :54] @ c2r
+            sa_all = act_elig.unsqueeze(0) & (hand_counts[:, act_tr] >= 1.5)
+            q_mask = torch.zeros((b, n0, 4), dtype=torch.bool, device=self.device)
+            q_mask[:, :, 0] = head0_mask
+            q_mask[:, :, 1:4] = head0_mask.unsqueeze(-1) & sa_all.unsqueeze(-1)
+            q_logits = logits.masked_fill(~q_mask.reshape(b, n0 * 4), -1e8)
+            idx_list = (
+                torch.multinomial(torch.softmax(q_logits, dim=1), 1).squeeze(1).tolist()
+                if self.sample
+                else q_logits.argmax(dim=1).tolist()
+            )
+            return [(i // 4, i % 4) for i in idx_list]
         head0_logits = logits[:, :n0].masked_fill(~head0_mask, -1e8)
         if self.sample:
             c0 = torch.multinomial(torch.softmax(head0_logits, dim=1), 1).squeeze(1)

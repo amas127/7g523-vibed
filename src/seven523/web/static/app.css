@@ -680,11 +680,13 @@ small { color: var(--ink-muted); }
 /* -- screens: home / setup / results -------------------------------------- */
 .screen { height: 100%; overflow-y: auto; padding: clamp(16px, 3vw, 34px) clamp(14px, 2.5vw, 26px) 56px; }
 .screen .wrap { max-width: 1080px; margin: 0 auto; }
+.screen .wrap.wrap-narrow { max-width: 680px; }
 
 .topbar-nav {
   display: flex; align-items: center; justify-content: space-between; gap: 12px;
-  margin-bottom: 24px;
+  margin-bottom: 18px;
 }
+.topbar-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .brand-mark { display: inline-flex; align-items: center; gap: 10px; }
 .brand-icon {
   width: 38px; height: 38px; border-radius: 11px;
@@ -749,7 +751,8 @@ small { color: var(--ink-muted); }
 .mode-card .mode-foot { margin-top: auto; padding-top: 8px; font-size: 12px; color: var(--gold); font-weight: 600; }
 
 /* Setup grid & opponent cards */
-.setup-grid { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(250px, 0.75fr); gap: clamp(12px, 1.8vw, 20px); align-items: start; }
+.setup-grid { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(260px, 0.78fr); gap: clamp(14px, 1.8vw, 22px); align-items: start; }
+.setup-grid.even { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .setup-card {
   padding: clamp(14px, 1.6vw, 18px) clamp(14px, 1.8vw, 20px); border-radius: var(--radius-lg);
   background: var(--glass); border: 1px solid var(--glass-border);
@@ -762,11 +765,18 @@ small { color: var(--ink-muted); }
 }
 .opp-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(195px, 1fr)); gap: 10px; }
 .opp-card {
-  text-align: left; padding: 12px 14px; border-radius: 13px;
+  text-align: left; padding: 14px 16px; border-radius: 14px;
   border: 1px solid rgba(255, 255, 255, 0.12); background: rgba(255, 255, 255, 0.04);
-  color: inherit; display: flex; flex-direction: column; gap: 4px;
+  color: inherit; display: flex; flex-direction: column; gap: 8px;
   min-width: 0; overflow: hidden;
   transition: border-color 0.14s ease, background 0.14s ease, transform 0.1s ease;
+}
+.opp-card-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%;
+}
+.opp-mu {
+  font-size: 12px; font-weight: 700; color: #ffe082;
+  font-variant-numeric: tabular-nums; white-space: nowrap; flex-shrink: 0;
 }
 .opp-card:hover:not(:disabled) {
   border-color: rgba(244, 197, 83, 0.6); background: rgba(255, 255, 255, 0.08);
@@ -821,6 +831,10 @@ small { color: var(--ink-muted); }
   display: inline-flex; border: 1px solid rgba(255, 255, 255, 0.2);
   border-radius: 10px; overflow: hidden; background: rgba(0, 0, 0, 0.22);
 }
+.seg.seg-wrap { flex-wrap: wrap; }
+.seg.seg-full { display: flex; width: 100%; }
+.seg.seg-full button { flex: 1; }
+.btn-block { width: 100%; justify-content: center; }
 .seg button {
   padding: 7px 14px; border: 0; background: transparent;
   border-right: 1px solid rgba(255, 255, 255, 0.12);
@@ -829,13 +843,13 @@ small { color: var(--ink-muted); }
 .seg button:last-child { border-right: 0; }
 .seg button:hover:not(.on):not(:disabled) { background: rgba(255, 255, 255, 0.08); }
 .seg button.on { background: var(--gold); color: #1b1608; font-weight: 700; }
-input[type="text"], input[type="number"] {
-  width: 100%; max-width: 240px; padding: 8px 12px; border-radius: 10px;
+input[type="text"], input[type="number"], input[type="password"] {
+  width: 100%; max-width: 100%; padding: 9px 12px; border-radius: 10px;
   border: 1px solid rgba(255, 255, 255, 0.2); background: rgba(0, 0, 0, 0.28);
   color: inherit; font-size: 13.5px; outline: none;
   transition: border-color 0.14s ease, box-shadow 0.14s ease;
 }
-input[type="text"]:focus, input[type="number"]:focus {
+input[type="text"]:focus, input[type="number"]:focus, input[type="password"]:focus {
   border-color: var(--gold);
   box-shadow: 0 0 0 3px rgba(244, 197, 83, 0.18);
 }
@@ -899,22 +913,102 @@ table.games td { padding: 7px 8px; border-bottom: 1px solid rgba(255, 255, 255, 
   animation: popIn 0.15s ease;
 }
 .modal-card {
-  width: 100%; max-width: 620px; max-height: 86vh; overflow-y: auto;
-  padding: 24px 26px; border-radius: 20px;
+  width: 100%; max-width: 720px; max-height: 86vh; overflow-y: auto;
+  padding: 22px 24px; border-radius: 20px;
   background: linear-gradient(160deg, #0f3626, #081e15);
   border: 1px solid rgba(244, 197, 83, 0.34);
   box-shadow: var(--shadow-lg);
 }
 .modal-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 14px; }
 .modal-head h2 { font-size: 20px; color: var(--gold); }
-.rules-list { display: flex; flex-direction: column; gap: 10px; font-size: 13.5px; line-height: 1.6; }
+.rules-list { display: flex; flex-direction: column; gap: 12px; font-size: 13.5px; line-height: 1.6; }
 .rules-item {
-  padding: 10px 14px; border-radius: 12px;
+  padding: 12px 14px; border-radius: 14px;
   background: rgba(255, 255, 255, 0.05); border: 1px solid rgba(255, 255, 255, 0.08);
 }
-.rules-item strong { color: #ffe082; display: block; margin-bottom: 3px; }
-.shortcut-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; margin-top: 6px; }
+.rules-item > strong { color: #ffe082; display: block; margin-bottom: 8px; font-size: 13px; }
+.shortcut-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; margin-top: 4px; }
 .shortcut-row { display: flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--ink-muted); }
+
+/* Visual rank ladder, suit strip, score cards, combos, flow timeline */
+.rank-ladder { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
+.rank-chip {
+  display: inline-flex; align-items: center; gap: 3px;
+  padding: 4px 8px; border-radius: 8px; font-size: 12.5px; font-weight: 700;
+  background: rgba(255, 255, 255, 0.07); border: 1px solid rgba(255, 255, 255, 0.14);
+  color: var(--ink);
+}
+.rank-chip.top {
+  background: rgba(244, 197, 83, 0.16); border-color: rgba(244, 197, 83, 0.48);
+  color: #ffe28a;
+}
+.rank-chip .pt {
+  font-style: normal; font-size: 10px; font-weight: 800; color: #ffaaa3;
+  padding-left: 2px;
+}
+.rank-gt { color: var(--ink-dim); font-size: 12px; font-weight: 700; }
+
+.suit-strip { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.suit-chip {
+  display: inline-flex; align-items: center; gap: 4px;
+  padding: 4px 10px; border-radius: 8px; font-size: 13px; font-weight: 700;
+  background: rgba(255, 255, 255, 0.08); border: 1px solid rgba(255, 255, 255, 0.14);
+}
+.suit-chip.red { color: #ff9f96; border-color: rgba(229, 83, 75, 0.35); background: rgba(229, 83, 75, 0.12); }
+.suit-note { color: var(--ink-dim); font-size: 12px; margin-left: auto; }
+
+.score-cards-grid {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 10px;
+}
+.score-card-box {
+  display: flex; align-items: center; gap: 10px; padding: 8px 12px; border-radius: 12px;
+  background: rgba(0, 0, 0, 0.24); border: 1px solid rgba(255, 255, 255, 0.09);
+}
+.score-card-box b { display: block; font-size: 15px; color: var(--gold); }
+.score-card-box small { display: block; font-size: 11.5px; color: var(--ink-muted); }
+
+.combo-families {
+  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px;
+}
+.family-card, .bomb-card {
+  display: flex; flex-direction: column; gap: 6px; padding: 12px; border-radius: 12px;
+  background: rgba(255, 255, 255, 0.04); border: 1px solid rgba(255, 255, 255, 0.1);
+}
+.bomb-card.big { border-color: rgba(92, 224, 158, 0.32); background: rgba(92, 224, 158, 0.06); }
+.family-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.family-head strong { color: #ffe082; font-size: 13.5px; }
+.family-card p { margin: 0; font-size: 12px; color: var(--ink-muted); line-height: 1.5; }
+.combo-demo {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 4px;
+  padding: 6px 0 2px;
+}
+.combo-demo .card { cursor: default; }
+.demo-sep { color: var(--gold); font-weight: 800; padding: 0 2px; font-size: 13px; }
+.combo-cap { font-size: 11.5px; color: var(--ink-dim); }
+
+.rule-callout {
+  padding: 9px 12px; border-radius: 11px; font-size: 12.5px; line-height: 1.55;
+  background: rgba(244, 197, 83, 0.09); border: 1px solid rgba(244, 197, 83, 0.28);
+  color: var(--ink);
+}
+.rule-callout b { color: #ffe28a; }
+
+.rule-steps { display: flex; flex-direction: column; gap: 10px; }
+.rule-step {
+  display: flex; align-items: flex-start; gap: 12px; padding: 12px 14px; border-radius: 13px;
+  background: rgba(255, 255, 255, 0.05); border: 1px solid rgba(255, 255, 255, 0.08);
+}
+.step-num {
+  flex: 0 0 26px; height: 26px; border-radius: 50%;
+  background: var(--gold-soft); border: 1px solid rgba(244, 197, 83, 0.5);
+  color: #ffe28a; font-weight: 800; font-size: 13px;
+  display: flex; align-items: center; justify-content: center; margin-top: 2px;
+}
+.rule-step strong { color: #ffe082; font-size: 13.5px; display: block; margin-bottom: 2px; }
+.rule-step p { margin: 0; font-size: 12.5px; color: var(--ink-muted); line-height: 1.55; }
+@media (max-width: 640px) {
+  .combo-families { grid-template-columns: 1fr; }
+}
 
 /* -- busy overlay --------------------------------------------------------- */
 .busy {
@@ -945,7 +1039,7 @@ table.games td { padding: 7px 8px; border-bottom: 1px solid rgba(255, 255, 255, 
 }
 
 @media (max-width: 860px) {
-  .setup-grid { grid-template-columns: 1fr; }
+  .setup-grid, .setup-grid.even { grid-template-columns: 1fr; }
 }
 
 @media (max-width: 780px) {
@@ -1045,12 +1139,49 @@ table.games td { padding: 7px 8px; border-bottom: 1px solid rgba(255, 255, 255, 
 
 /* -- Career banner, fast ranking, & achievements -------------------------- */
 .career-banner {
-  display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap;
-  padding: 16px 20px; margin-bottom: 18px; border-radius: 18px;
-  background: linear-gradient(135deg, rgba(244, 197, 83, 0.12), rgba(10, 40, 29, 0.85));
-  border: 1px solid rgba(244, 197, 83, 0.36);
+  display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap;
+  padding: 12px 18px; margin-bottom: 16px; border-radius: 16px;
+  background: linear-gradient(135deg, rgba(244, 197, 83, 0.11), rgba(10, 40, 29, 0.8));
+  border: 1px solid rgba(244, 197, 83, 0.3);
   box-shadow: var(--shadow-md);
 }
+.career-sep { color: var(--ink-dim); font-weight: 400; }
+.rank-inline-status {
+  display: flex; align-items: center; gap: 14px; margin-bottom: 16px;
+  padding-bottom: 14px; border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+}
+.result-meta { margin: 4px 0 12px; font-size: 13.5px; color: var(--ink-muted); }
+.empty-note { padding: 14px 4px; font-size: 13px; color: var(--ink-muted); line-height: 1.6; }
+.muted-cell { color: var(--ink-muted); }
+.table-scroll { overflow-x: auto; }
+
+/* Collapsible advanced options */
+.adv-toggle {
+  margin-top: 16px; padding-top: 12px;
+  border-top: 1px solid rgba(255, 255, 255, 0.1);
+}
+.adv-summary {
+  background: none; border: 0; padding: 2px 0; width: 100%; text-align: left;
+  font-size: 12.5px; font-weight: 600; color: var(--ink-muted); cursor: pointer;
+  display: flex; align-items: center; gap: 6px;
+}
+.adv-summary:hover { color: var(--ink); }
+.adv-body { margin-top: 12px; }
+
+/* Career tabs */
+.tab-bar {
+  display: flex; gap: 6px; margin-bottom: 14px; padding: 4px;
+  border-radius: 12px; background: rgba(0, 0, 0, 0.28);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  overflow-x: auto;
+}
+.tab-btn {
+  flex: 1; white-space: nowrap; padding: 8px 14px; border: 0; border-radius: 9px;
+  background: transparent; color: var(--ink-muted); font-size: 13px; font-weight: 600;
+  cursor: pointer; transition: background 0.12s ease, color 0.12s ease;
+}
+.tab-btn:hover:not(.on) { background: rgba(255, 255, 255, 0.06); color: var(--ink); }
+.tab-btn.on { background: var(--gold); color: #1b1608; font-weight: 700; }
 .career-banner-left { display: flex; align-items: center; gap: 14px; }
 .tier-crest {
   display: flex; align-items: center; justify-content: center;
@@ -1113,4 +1244,42 @@ table.games td { padding: 7px 8px; border-bottom: 1px solid rgba(255, 255, 255, 
 .name-row input {
   padding: 7px 12px; border-radius: 10px; border: 1px solid rgba(255, 255, 255, 0.2);
   background: rgba(0, 0, 0, 0.35); color: var(--ink); font-size: 13.5px; max-width: 220px;
+}
+
+/* -- local accounts & trace statistics ------------------------------------- */
+.account-pill {
+  border-color: rgba(255, 255, 255, 0.22);
+  background: rgba(255, 255, 255, 0.06);
+}
+.account-pill.signed-in {
+  border-color: rgba(244, 197, 83, 0.55);
+  background: rgba(244, 197, 83, 0.14);
+  color: #ffe28a;
+}
+.account-list { display: flex; flex-direction: column; gap: 10px; margin-top: 8px; }
+.account-card {
+  padding: 12px 14px; border-radius: 14px;
+  background: rgba(255, 255, 255, 0.04); border: 1px solid rgba(255, 255, 255, 0.1);
+}
+.account-card.active {
+  background: linear-gradient(155deg, rgba(244, 197, 83, 0.13), rgba(16, 62, 43, 0.42));
+  border-color: rgba(244, 197, 83, 0.5);
+}
+.account-card-main { display: flex; align-items: center; gap: 12px; }
+.account-card-actions { display: flex; gap: 8px; flex-shrink: 0; }
+.account-inline-pw {
+  display: flex; gap: 8px; align-items: center; flex-wrap: wrap;
+  margin-top: 10px; padding-top: 10px; border-top: 1px solid rgba(255, 255, 255, 0.08);
+}
+.account-inline-pw input {
+  flex: 1; min-width: 160px; padding: 7px 11px; border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.2); background: rgba(0, 0, 0, 0.35);
+  color: var(--ink); font-size: 13px;
+}
+.acct-check {
+  display: flex; align-items: center; gap: 8px; font-size: 12.5px;
+  color: var(--ink-muted); margin-top: 6px; cursor: pointer;
+}
+.stats-split {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 14px;
 }

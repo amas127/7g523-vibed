@@ -86,6 +86,7 @@ class WebPlugin:
 
     policy_factory: Callable[[str, Any, int, Mapping[str, Any]], Any] | None = None
     search: Mapping[str, Any] | None = None
+    # Legacy ignored field kept so older plugins returning "twin" still load cleanly.
     twin: Mapping[str, Any] | None = None
     can_build: Callable[[str | None], bool] | None = None
     warnings: tuple[str, ...] = ()

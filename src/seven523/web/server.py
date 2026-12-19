@@ -7,9 +7,9 @@ Routes (all JSON unless noted)::
     GET  /app.js        the page script
     GET  /api/config    pool, prior, capabilities
     GET  /api/state     the current snapshot
-    POST /api/start     {mode: "free"|"placement", ...}
+    POST /api/start     {mode: "free"|"ranking", ...}
     POST /api/action    {action_id, suit}
-    POST /api/continue  next placement/twin game after a round-over screen
+    POST /api/continue  next ranking game after a round-over screen
     POST /api/quit      abandon the live game / close the session
 
 ``ThreadingHTTPServer`` serves each request on its own thread; the session
@@ -111,6 +111,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json({"checkpoints": self.table.local_checkpoints()})
             elif route == "/api/profile":
                 self.send_json(self.table.profile_document())
+            elif route == "/api/accounts":
+                self.send_json(self.table.accounts_document())
             elif route == "/api/state":
                 self.send_json(self.table.snapshot())
             else:
@@ -139,6 +141,21 @@ class Handler(BaseHTTPRequestHandler):
                 return
             elif route == "/api/profile/reset":
                 self.send_json(table.reset_profile())
+                return
+            elif route == "/api/account/register":
+                self.send_json(table.account_register(body))
+                return
+            elif route == "/api/account/login":
+                self.send_json(table.account_login(body))
+                return
+            elif route == "/api/account/logout":
+                self.send_json(table.account_logout())
+                return
+            elif route == "/api/account/password":
+                self.send_json(table.account_password(body))
+                return
+            elif route == "/api/account/delete":
+                self.send_json(table.account_delete(body))
                 return
             elif route == "/api/quit":
                 table.quit_session()
