@@ -54,6 +54,9 @@ __all__ = [
 APP_NAME = "7g523"
 APP_TITLE = "7鬼523"
 
+#: Bypass system HTTP/HTTPS proxies for loopback healthchecks and smoke tests.
+_LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
 
 def is_frozen() -> bool:
     """Whether running inside a PyInstaller bundle."""
@@ -295,7 +298,7 @@ def start_embedded_server(
     last_err: Exception | None = None
     while time.monotonic() < deadline:
         try:
-            with urllib.request.urlopen(f"{url}api/config", timeout=1.0) as resp:
+            with _LOCAL_OPENER.open(f"{url}api/config", timeout=1.0) as resp:
                 if resp.status == 200:
                     return httpd, thread, url
         except Exception as exc:  # noqa: BLE001
@@ -318,40 +321,109 @@ def _http_json(url: str, payload: dict[str, Any] | None = None) -> dict[str, Any
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-    with urllib.request.urlopen(req, timeout=5.0) as resp:
+    with _LOCAL_OPENER.open(req, timeout=5.0) as resp:
         if resp.status != 200:
             raise RuntimeError(f"{url} returned HTTP {resp.status}")
         return json.loads(resp.read().decode("utf-8"))
 
 
 def run_smoke_test(url: str) -> dict[str, Any]:
-    """Verify static assets, config/state endpoints, and a start/quit cycle."""
+    """Verify static assets, APIs, free/4x9/ranking games, and local accounts."""
     for asset in ("", "app.css", "app.js"):
-        with urllib.request.urlopen(f"{url}{asset}", timeout=5.0) as resp:
+        with _LOCAL_OPENER.open(f"{url}{asset}", timeout=5.0) as resp:
             if resp.status != 200 or not resp.read():
                 raise RuntimeError(f"asset {asset!r} failed smoke test")
     cfg = _http_json(f"{url}api/config")
     state = _http_json(f"{url}api/state")
     if state.get("phase") != "idle":
         raise RuntimeError(f"expected idle phase, got {state.get('phase')!r}")
+    _http_json(f"{url}api/profile")
+    _http_json(f"{url}api/accounts")
+
     opponents = cfg.get("opponents") or []
     if not opponents:
         raise RuntimeError("bundle manifest exposed zero opponents")
     # Pick the strongest playable opponent (prefers bundled .npz over anchor).
     target = opponents[-1]
     target_id = str(target["id"])
+
+    # 1. Free play 2x7 with live estimate readout
     started = _http_json(
         f"{url}api/start",
-        {"mode": "free", "opponent_id": target_id, "seat": 1, "seed": 42},
+        {
+            "mode": "free",
+            "opponent_id": target_id,
+            "seat": 1,
+            "seed": 42,
+            "estimate": True,
+        },
     )
-    if started.get("phase") not in ("human", "round_over"):
-        raise RuntimeError(f"unexpected phase after start: {started.get('phase')!r}")
+    if started.get("phase") not in ("human", "round_over", "game_over"):
+        raise RuntimeError(f"unexpected phase after free start: {started.get('phase')!r}")
     _http_json(f"{url}api/quit", {})
+
+    # 2. Universal multi-player free play (4x9) when supported
+    tested_universal_4x9 = False
+    if target.get("universal"):
+        started_4x9 = _http_json(
+            f"{url}api/start",
+            {
+                "mode": "free",
+                "opponent_id": target_id,
+                "num_players": 4,
+                "hand_size": 9,
+                "seat": 0,
+                "seed": 43,
+                "estimate": True,
+            },
+        )
+        if started_4x9.get("phase") not in ("human", "round_over", "game_over"):
+            raise RuntimeError(
+                f"unexpected phase after 4x9 start: {started_4x9.get('phase')!r}"
+            )
+        if started_4x9.get("num_players") != 4 or started_4x9.get("hand_size") != 9:
+            raise RuntimeError("4x9 universal table dimensions mismatch")
+        _http_json(f"{url}api/quit", {})
+        tested_universal_4x9 = True
+
+    # 3. Fast ranking mode
+    ranked = _http_json(
+        f"{url}api/start",
+        {
+            "mode": "ranking",
+            "preset": "quick",
+            "games": 2,
+            "use_prior": bool(cfg.get("prior")),
+            "seed": 7,
+        },
+    )
+    if ranked.get("phase") not in ("human", "round_over"):
+        raise RuntimeError(f"unexpected phase after ranking start: {ranked.get('phase')!r}")
+    _http_json(f"{url}api/quit", {})
+
+    # 4. Local account register -> logout -> delete round-trip
+    smoke_user = "_smoke_acct"
+    smoke_pw = "smoke-pass-123"
+    reg = _http_json(
+        f"{url}api/account/register",
+        {"username": smoke_user, "password": smoke_pw, "import_guest": False},
+    )
+    if (reg.get("account_state") or {}).get("active_account") != smoke_user:
+        raise RuntimeError("account register smoke test failed")
+    _http_json(f"{url}api/account/logout", {})
+    _http_json(
+        f"{url}api/account/delete",
+        {"username": smoke_user, "password": smoke_pw},
+    )
+
     return {
         "opponents": [o["id"] for o in opponents],
         "torch": cfg.get("torch"),
         "npnet": cfg.get("npnet"),
         "tested_opponent": target_id,
+        "tested_universal_4x9": tested_universal_4x9,
+        "tested_ranking": True,
+        "tested_accounts": True,
     }
 
 

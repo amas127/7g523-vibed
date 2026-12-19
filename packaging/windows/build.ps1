@@ -18,8 +18,7 @@ param(
     [string]$Version = "",
     [string]$Python = "python",
     [switch]$SkipVenvInstall,
-    [switch]$SkipInstaller,
-    [switch]$RequireSearch
+    [switch]$SkipInstaller
 )
 
 $ErrorActionPreference = "Stop"
@@ -52,60 +51,29 @@ try {
         & $VenvPython -m pip install --upgrade pip
         if ($LASTEXITCODE -ne 0) { throw "pip upgrade failed" }
 
-        # Install the package (without train/torch) + packaging tools.
-        & $VenvPython -m pip install --no-build-isolation --no-deps -e .
-        if ($LASTEXITCODE -ne 0) {
-            # Fallback to normal editable install if build backend needs installing
-            & $VenvPython -m pip install -e .
-            if ($LASTEXITCODE -ne 0) { throw "pip install -e . failed" }
-        }
+        # Install the package (without train/torch/scipy) + packaging tools.
+        & $VenvPython -m pip install --no-deps -e .
+        if ($LASTEXITCODE -ne 0) { throw "pip install --no-deps -e . failed" }
         & $VenvPython -m pip install "gymnasium>=1.3.0" "openskill>=6.2" "numpy>=1.26" "pywebview>=5.3" "pyinstaller>=6.10"
         if ($LASTEXITCODE -ne 0) { throw "Failed to install packaging dependencies" }
     }
 
-    $ManifestPath = Join-Path $RepoRoot "packaging\bundle\manifest.json"
+    $BundleDir = Join-Path $RepoRoot "packaging\bundle"
+    $ManifestPath = Join-Path $BundleDir "manifest.json"
     if (-not (Test-Path $ManifestPath)) {
         throw "Missing bundle manifest: $ManifestPath"
     }
 
-    # Build native C99 search library (_fastmcts.dll) for Lv.7 (lv7)
-    $MctsSrc = Join-Path $RepoRoot "src\seven523\_fastmcts.c"
-    $MctsDll = Join-Path $RepoRoot "src\seven523\_fastmcts.dll"
-    if (Test-Path $MctsSrc) {
-        $Gcc = @(
-            @(
-                (Get-Command "gcc.exe" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source),
-                "$env:LOCALAPPDATA\Microsoft\WinGet\Links\gcc.exe",
-                "C:\msys64\ucrt64\bin\gcc.exe",
-                "C:\msys64\mingw64\bin\gcc.exe"
-            ) | Where-Object { $_ -and (Test-Path $_) }
-        )[0]
-        $Clang = @(
-            @(
-                (Get-Command "clang.exe" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source),
-                "C:\Program Files\LLVM\bin\clang.exe"
-            ) | Where-Object { $_ -and (Test-Path $_) }
-        )[0]
-        $Cl = Get-Command "cl.exe" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
-        if ($Gcc) {
-            Write-Host "[build] Compiling _fastmcts.dll via $Gcc ..."
-            & $Gcc -O3 -shared -static-libgcc $MctsSrc -o $MctsDll
-            if ($LASTEXITCODE -ne 0) { throw "gcc failed to build _fastmcts.dll" }
-        } elseif ($Cl) {
-            Write-Host "[build] Compiling _fastmcts.dll via $Cl ..."
-            & $Cl /nologo /O2 /LD $MctsSrc "/Fe:$MctsDll"
-            if ($LASTEXITCODE -ne 0) { throw "cl.exe failed to build _fastmcts.dll" }
-            Remove-Item -ErrorAction SilentlyContinue (Join-Path $RepoRoot "_fastmcts.obj"), (Join-Path $RepoRoot "src\seven523\_fastmcts.lib"), (Join-Path $RepoRoot "src\seven523\_fastmcts.exp")
-        } elseif ($Clang) {
-            Write-Host "[build] Compiling _fastmcts.dll via $Clang ..."
-            & $Clang -O3 -shared $MctsSrc -o $MctsDll
-            if ($LASTEXITCODE -ne 0) { throw "clang failed to build _fastmcts.dll" }
-        } elseif (Test-Path $MctsDll) {
-            Write-Host "[build] Using existing pre-built $MctsDll" -ForegroundColor Yellow
-        } elseif ($RequireSearch) {
-            throw "No C compiler (gcc/cl/clang) found and -RequireSearch was set. Install MinGW-w64 (e.g. 'winget install BrechtSanders.WinLibs.POSIX.UCRT') and open a new terminal."
-        } else {
-            Write-Warning "No C compiler (gcc/cl/clang) found; _fastmcts.dll will be omitted and Lv.7 will not be included (install MinGW-w64 via 'winget install BrechtSanders.WinLibs.POSIX.UCRT' to include Lv.7)."
+    # Verify every ckpt: model referenced in manifest.json exists before bundling.
+    $ManifestDoc = Get-Content $ManifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    foreach ($Subj in $ManifestDoc.subjects) {
+        $Spec = [string]$Subj.spec
+        if ($Spec.StartsWith("ckpt:")) {
+            $RelPath = $Spec.Substring(5).Trim() -replace '/', '\'
+            $ModelFile = Join-Path $BundleDir $RelPath
+            if (-not (Test-Path $ModelFile)) {
+                throw "Missing bundled model for '$($Subj.id)': $ModelFile"
+            }
         }
     }
 

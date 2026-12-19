@@ -29,7 +29,11 @@ hiddenimports: list[str] = [
     "seven523.universal",
     "seven523.desktop",
     "seven523.web",
+    "seven523.web.cli",
     "seven523.web.profile",
+    "seven523.web.server",
+    "seven523.web.table",
+    "seven523.web.view",
     "seven523.placement",
     "seven523.placement.fast_rank",
     "openskill.models.weng_lin.plackett_luce",
@@ -88,6 +92,7 @@ excludes = [
     "seven523.fastenv",
     "seven523.bootstrap",
     "seven523.league",
+    "seven523.mcts",
 ]
 
 a = Analysis(

@@ -386,6 +386,33 @@ def test_desktop_smoke_test_with_npz_bundle(tmp_path: Path) -> None:
     assert not (bundle_dir / "traces").exists()
 
 
+def test_desktop_smoke_test_ignores_http_proxy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import seven523.web.table as table_mod
+
+    bundle_dir = ROOT / "packaging" / "bundle"
+    monkeypatch.setattr(table_mod, "torch_available", lambda: False)
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9")
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:9")
+    monkeypatch.setenv("http_proxy", "http://127.0.0.1:9")
+    monkeypatch.setenv("https_proxy", "http://127.0.0.1:9")
+    monkeypatch.delenv("NO_PROXY", raising=False)
+    monkeypatch.delenv("no_proxy", raising=False)
+
+    data_dir = tmp_path / "proxy_data"
+    rc = desktop_main(
+        [
+            "--bundle-dir",
+            str(bundle_dir),
+            "--data-dir",
+            str(data_dir),
+            "--smoke-test",
+        ]
+    )
+    assert rc == 0
+
+
 def test_desktop_path_resolvers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     explicit_bundle = tmp_path / "b"
     explicit_data = tmp_path / "d"
