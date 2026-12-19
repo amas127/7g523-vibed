@@ -39,11 +39,31 @@ hiddenimports: list[str] = [
 ]
 
 # Collect pywebview runtime assets (e.g. WebView2Loader.dll on Windows).
+_non_target_wv = {
+    "webview.__pyinstaller",
+    "webview.platforms.android",
+    "webview.platforms.cef",
+    "webview.platforms.mshtml",
+}
+if sys.platform == "win32":
+    _non_target_wv |= {
+        "webview.platforms.cocoa",
+        "webview.platforms.gtk",
+        "webview.platforms.qt",
+    }
+else:
+    _non_target_wv |= {
+        "webview.platforms.winforms",
+        "webview.platforms.edgechromium",
+    }
+
 try:
     wv_datas, wv_bins, wv_hidden = collect_all("webview")
     datas += wv_datas
     binaries += wv_bins
-    hiddenimports += wv_hidden
+    hiddenimports += [
+        m for m in wv_hidden if not any(m == p or m.startswith(p + ".") for p in _non_target_wv)
+    ]
 except Exception:
     pass
 
@@ -90,9 +110,7 @@ excludes = [
     "telnetlib",
     "curses",
     "lib2to3",
-    "distutils",
-    "setuptools",
-    "pkg_resources",
+    "webview.__pyinstaller",
     "webview.platforms.android",
     "webview.platforms.cef",
     "webview.platforms.mshtml",
