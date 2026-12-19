@@ -922,11 +922,8 @@ class TableSession:
         self.advance()
 
     def _start_ranking(self, request: Mapping[str, Any]) -> None:
-        """Start a fast adaptive ranking session (supports career continuation)."""
+        """Start a fast adaptive ranking session (supports 1-game & career continuation)."""
         self.reset()
-        preset = str(request.get("preset") or "quick").strip().lower()
-        if preset not in FAST_RANK_PRESETS:
-            preset = "quick"
         raw_games = request.get("games")
         games: int | None = None
         if raw_games not in (None, ""):
@@ -934,8 +931,14 @@ class TableSession:
                 games = int(raw_games)
             except (TypeError, ValueError) as exc:
                 raise WebError("games 需要是整数") from exc
-            if not 2 <= games <= 50:
-                raise WebError("games 需要位于 2..50 之间")
+            if not 1 <= games <= 50:
+                raise WebError("games 需要位于 1..50 之间")
+
+        raw_preset = str(request.get("preset") or "").strip().lower()
+        if raw_preset in FAST_RANK_PRESETS:
+            preset = raw_preset
+        else:
+            preset = "single" if games in (None, 1) else "quick"
 
         use_prior = bool(request.get("use_prior", self.prior is not None))
         if use_prior and self.prior is None:
@@ -956,22 +959,31 @@ class TableSession:
         prior_mu = 145.0
         prior_sigma = 85.0
         prior_games = 0
+        seat_start = 0
         continued = False
+        last_opponent_id: str | None = None
+        last_soft_score: float | None = None
         if bool(request.get("continue_career", False)):
             prof = self.profile_store.to_dict()
             cr = prof.get("current_rank")
             if isinstance(request.get("continue_mu"), (int, float)):
                 prior_mu = float(request["continue_mu"])
                 raw_sd = request.get("continue_sigma")
-                base_sd = float(raw_sd) if isinstance(raw_sd, (int, float)) else 32.0
-                prior_sigma = max(24.0, min(75.0, math.hypot(base_sd, 14.0)))
+                base_sd = float(raw_sd) if isinstance(raw_sd, (int, float)) else 30.0
+                prior_sigma = max(18.0, min(85.0, base_sd))
                 prior_games = int(cr.get("games_played") or 0) if isinstance(cr, Mapping) else 0
+                seat_start = prior_games % 2
                 continued = True
             elif isinstance(cr, Mapping) and isinstance(cr.get("mu"), (int, float)):
                 prior_mu = float(cr["mu"])
                 base_sd = float(cr.get("sigma") or 32.0)
-                prior_sigma = max(24.0, min(75.0, math.hypot(base_sd, 14.0)))
+                prior_sigma = max(18.0, min(85.0, base_sd))
                 prior_games = int(cr.get("games_played") or 0)
+                seat_start = prior_games % 2
+                last_opp = cr.get("last_opponent_id")
+                last_opponent_id = str(last_opp) if last_opp else None
+                raw_y = cr.get("last_soft_score")
+                last_soft_score = float(raw_y) if isinstance(raw_y, (int, float)) else None
                 continued = True
 
         seed = self._seed_from(request)
@@ -981,7 +993,10 @@ class TableSession:
             prior_mu=prior_mu,
             prior_sigma=prior_sigma,
             prior_games=prior_games,
+            seat_start=seat_start,
             continued_from_career=continued,
+            last_opponent_id=last_opponent_id,
+            last_soft_score=last_soft_score,
         )
         self.mode = "ranking"
         self.active_rules = self.rules
@@ -1628,6 +1643,7 @@ class _FastRankDriver:
         self.session.begin()
         self.current: _CurrentGame | None = None
         self.finished = False
+        self._persisted_games = 0
 
     def extend(self, extra_games: int) -> None:
         with self.table.lock:
@@ -1721,6 +1737,21 @@ class _FastRankDriver:
             seed=scheduled.seed,
             trace_path=str(path),
         )
+        rank_newly = table.profile_store.update_career_rank(
+            mu=float(rec.mu_after),
+            sigma=float(rec.sigma_after),
+            ci_half_width=float(session.ci_half_width),
+            games_played=int(session.config.prior_games + len(session.records)),
+            preset=str(session.config.preset),
+            last_opponent_id=rec.opponent_id,
+            last_soft_score=rec.soft_score,
+        )
+        seen_ids = {a["id"] for a in newly}
+        for a in rank_newly:
+            if a["id"] not in seen_ids:
+                newly.append(a)
+                seen_ids.add(a["id"])
+        self._persisted_games = len(session.records)
         table.newly_unlocked = newly
         if session.stopped_reason is not None:
             self.finish(session.stopped_reason)
@@ -1737,17 +1768,21 @@ class _FastRankDriver:
             self.table.report = report
             self.table.stopped_reason = reason
             self.finished = True
-            if report is not None:
+            if report is not None and len(self.session.records) > self._persisted_games:
                 h = report["human"]
+                last_rec = self.session.records[-1]
                 more = self.table.profile_store.update_career_rank(
                     mu=float(h["mu"]),
                     sigma=float(h["sigma"]),
                     ci_half_width=float(h["ci_half_width"]),
                     games_played=int(h["total_career_games"]),
-                    preset=str(report.get("preset") or "quick"),
+                    preset=str(report.get("preset") or "single"),
+                    last_opponent_id=last_rec.opponent_id,
+                    last_soft_score=last_rec.soft_score,
                 )
                 seen_ids = {a["id"] for a in self.table.newly_unlocked}
                 for a in more:
                     if a["id"] not in seen_ids:
                         self.table.newly_unlocked.append(a)
+                self._persisted_games = len(self.session.records)
             self.table.phase = "session_over"

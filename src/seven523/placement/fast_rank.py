@@ -56,6 +56,14 @@ RANK_TIERS: tuple[dict[str, Any], ...] = (
 )
 
 FAST_RANK_PRESETS: dict[str, dict[str, Any]] = {
+    "single": {
+        "id": "single",
+        "label": "单局排位 (1局)",
+        "games": 1,
+        "min_games": 1,
+        "target_sigma": 18.0,
+        "desc": "随打随停，每局结束立即自动保存段位与排位分。",
+    },
     "quick": {
         "id": "quick",
         "label": "极速定级 (4局)",
@@ -262,10 +270,12 @@ class FastRankConfig:
     seat_start: int = 0
     human_id: str = "human"
     continued_from_career: bool = False
+    last_opponent_id: str | None = None
+    last_soft_score: float | None = None
 
     def __post_init__(self) -> None:
-        if self.games < 2 or self.games > 50:
-            raise ValueError("games must be between 2 and 50")
+        if self.games < 1 or self.games > 50:
+            raise ValueError("games must be between 1 and 50")
         if not 1 <= self.min_games <= self.games:
             raise ValueError("min_games must be in 1..games")
         if self.target_sigma <= 0.0:
@@ -290,10 +300,12 @@ class FastRankConfig:
         prior_games: int = 0,
         seat_start: int = 0,
         continued_from_career: bool = False,
+        last_opponent_id: str | None = None,
+        last_soft_score: float | None = None,
     ) -> "FastRankConfig":
-        meta = FAST_RANK_PRESETS.get(preset) or FAST_RANK_PRESETS["quick"]
+        meta = FAST_RANK_PRESETS.get(preset) or FAST_RANK_PRESETS["single"]
         g = int(games) if games is not None else int(meta["games"])
-        g = max(2, min(50, g))
+        g = max(1, min(50, g))
         mg = min(int(meta["min_games"]), g)
         return cls(
             preset=meta["id"],
@@ -305,6 +317,8 @@ class FastRankConfig:
             prior_games=int(prior_games),
             seat_start=seat_start,
             continued_from_career=continued_from_career,
+            last_opponent_id=last_opponent_id,
+            last_soft_score=last_soft_score,
         )
 
 
@@ -455,8 +469,15 @@ class FastRankSession:
             self._stopped_reason = reason
             return None
         index = len(self._records)
-        played_ids = [r.opponent_id for r in self._records]
-        last_y = self._records[-1].soft_score if self._records else None
+        if self._records:
+            played_ids = [r.opponent_id for r in self._records]
+            last_y = self._records[-1].soft_score
+        elif self.config.continued_from_career and self.config.last_opponent_id:
+            played_ids = [self.config.last_opponent_id]
+            last_y = self.config.last_soft_score
+        else:
+            played_ids = []
+            last_y = None
         opp = select_fast_opponent(
             self._mu_hat,
             self._sigma_hat,

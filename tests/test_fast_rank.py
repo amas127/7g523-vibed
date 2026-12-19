@@ -188,3 +188,61 @@ def test_profile_store_persistence_and_achievements(tmp_path: Path) -> None:
     empty = store.reset()
     assert empty["stats"]["games_played"] == 0
     assert empty["saved_scores"] == []
+
+
+def test_single_game_ranking_and_seamless_checkpoint_continuation(tmp_path: Path) -> None:
+    mu = 145.0
+    sigma = 85.0
+    games_played = 0
+    last_opp: str | None = None
+    last_y: float | None = None
+    seen_seats: list[int] = []
+    seen_sigmas: list[float] = []
+    seen_opps: list[str] = []
+
+    for i in range(4):
+        cfg = FastRankConfig.from_preset(
+            "single",
+            prior_mu=mu,
+            prior_sigma=sigma,
+            prior_games=games_played,
+            seat_start=games_played % 2,
+            continued_from_career=(i > 0),
+            last_opponent_id=last_opp,
+            last_soft_score=last_y,
+        )
+        sess = FastRankSession(
+            opponents=POOL,
+            anchors=ANCHORS,
+            directory=tmp_path / f"s{i}",
+            session_id=f"s{i}",
+            config=cfg,
+            rng=random.Random(100 + i),
+        )
+        sess.begin()
+        sched = sess.next_game()
+        assert sched is not None
+        seen_seats.append(sched.seat)
+        if last_opp is not None:
+            assert sched.opponent.id != last_opp
+        seen_opps.append(sched.opponent.id)
+        scores = (68, 32) if sched.seat == 0 else (32, 68)
+        rec = sess.commit_game(
+            sched,
+            scores=scores,
+            trace={"final_scores": list(scores)},
+            trace_path=tmp_path / f"s{i}" / "g0.json",
+        )
+        assert sess.next_game() is None
+        rep = sess.finish()
+        assert rep is not None
+        mu = rec.mu_after
+        sigma = rec.sigma_after
+        last_opp = rec.opponent_id
+        last_y = rec.soft_score
+        games_played = int(rep["human"]["total_career_games"])
+        seen_sigmas.append(sigma)
+
+    assert seen_seats == [0, 1, 0, 1]
+    assert games_played == 4
+    assert seen_sigmas[0] > seen_sigmas[1] > seen_sigmas[2] > seen_sigmas[3]

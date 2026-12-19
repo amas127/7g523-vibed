@@ -946,6 +946,8 @@ def test_http_routes_drive_a_free_game(tmp_path):
         httpd.server_close()
 
 
+
+
 def test_http_ranking_merged_pool_smoke(tmp_path, monkeypatch):
     """Headless HTTP: one merged pool, no rated/unrated payload fields."""
     import seven523.web.table as table_module
@@ -1023,6 +1025,8 @@ def test_http_ranking_merged_pool_smoke(tmp_path, monkeypatch):
     finally:
         httpd.shutdown()
         httpd.server_close()
+
+
 
 
 # -- CLI ---------------------------------------------------------------------
@@ -1109,6 +1113,8 @@ def test_http_checkpoints_and_custom_spec_free_play(tmp_path, monkeypatch):
         httpd.server_close()
 
 
+
+
 def test_free_play_use_search_false_bypasses_search_factory(tmp_path, monkeypatch):
     raw_calls: list[str] = []
     factory_calls: list[tuple[str, dict]] = []
@@ -1159,7 +1165,7 @@ def test_web_universal_config_and_multitable_free_play(tmp_path: Path) -> None:
     assert cfg["universal_domain"]["h_max"] == 9
     assert len(cfg["universal_domain"]["presets"]) == 3
     assert len(cfg["rank_tiers"]) == 7
-    assert len(cfg["ranking_presets"]) == 3
+    assert len(cfg["ranking_presets"]) == 4
     assert cfg["profile"]["schema"] == "seven523.profile.v1"
 
     # Reject out-of-range N / H tables (only 2..4 players, 5..9 cards allowed)
@@ -1478,5 +1484,62 @@ def test_http_account_isolation_rank_and_traces(tmp_path: Path) -> None:
     finally:
         httpd.shutdown()
         httpd.server_close()
+
+
+def test_web_single_game_ranking_persists_per_game_and_resumes(tmp_path: Path) -> None:
+    table = _table(tmp_path)
+
+    # Game 1: single-game ranking saves current_rank immediately on completion.
+    table.start(
+        {"mode": "ranking", "preset": "single", "games": 1, "use_prior": False, "seed": 11}
+    )
+    assert table.human_seat == 0
+    while table.phase == "human":
+        _first_legal(table)
+    assert table.phase == "session_over"
+    cr1 = table.profile_store.to_dict()["current_rank"]
+    assert cr1 is not None
+    assert cr1["games_played"] == 1
+    assert cr1["last_opponent_id"] is not None
+    assert cr1["last_soft_score"] is not None
+    sigma1 = cr1["sigma"]
+
+    # Game 2: resuming continues seamlessly on the opposite seat (seat 1).
+    table.start(
+        {
+            "mode": "ranking",
+            "preset": "single",
+            "games": 1,
+            "use_prior": False,
+            "continue_career": True,
+            "seed": 12,
+        }
+    )
+    assert table.human_seat == 1
+    while table.phase == "human":
+        _first_legal(table)
+    assert table.phase == "session_over"
+    cr2 = table.profile_store.to_dict()["current_rank"]
+    assert cr2["games_played"] == 2
+    assert cr2["sigma"] < sigma1
+
+    # Game 3 inside a 2-game session: progress saves right after round 1 (mid-series).
+    table.start(
+        {
+            "mode": "ranking",
+            "preset": "quick",
+            "games": 2,
+            "use_prior": False,
+            "continue_career": True,
+            "seed": 13,
+        }
+    )
+    while table.phase == "human":
+        _first_legal(table)
+    assert table.phase == "round_over"
+    cr3 = table.profile_store.to_dict()["current_rank"]
+    assert cr3["games_played"] == 3
+    table.quit_session()
+    assert table.profile_store.to_dict()["current_rank"]["games_played"] == 3
 
 

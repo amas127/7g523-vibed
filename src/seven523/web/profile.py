@@ -441,6 +441,8 @@ class ProfileStore:
         ci_half_width: float,
         games_played: int,
         preset: str = "quick",
+        last_opponent_id: str | None = None,
+        last_soft_score: float | None = None,
     ) -> list[dict[str, Any]]:
         newly: list[dict[str, Any]] = []
         with self._lock:
@@ -452,6 +454,16 @@ class ProfileStore:
             hist = list(prev.get("history") or [])
             hist.append({"mu": mu_f, "sigma": sd_f, "at": _now_iso()})
             hist = hist[-_MAX_HISTORY:]
+            eff_last_opp = (
+                str(last_opponent_id)
+                if last_opponent_id is not None
+                else prev.get("last_opponent_id")
+            )
+            eff_last_y = (
+                round(float(last_soft_score), 4)
+                if last_soft_score is not None
+                else prev.get("last_soft_score")
+            )
             self._doc["current_rank"] = {
                 "mu": mu_f,
                 "sigma": sd_f,
@@ -460,6 +472,8 @@ class ProfileStore:
                 "tier": tier,
                 "games_played": int(games_played),
                 "preset": str(preset),
+                "last_opponent_id": eff_last_opp,
+                "last_soft_score": eff_last_y,
                 "updated_at": _now_iso(),
                 "history": hist,
             }

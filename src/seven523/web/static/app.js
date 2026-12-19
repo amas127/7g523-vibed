@@ -38,9 +38,7 @@ const S = {
     useSearch: false,
     search: null,
     estimate: false,
-    rankPreset: "quick",
-    rankGames: 4,
-    rankContinue: false,
+    rankContinue: true,
     playerNameDraft: "",
   },
   rankSavedId: null,
@@ -572,7 +570,7 @@ function raceMeter(snap) {
 function modeBar(snap) {
   const modeLabel =
     snap.mode === "ranking"
-      ? `排位赛 ${snap.game_index}/${snap.games_total}`
+      ? "排位赛"
       : "自由对战";
   const nP = Number(snap.num_players || 2);
   const hS = Number(snap.hand_size || 7);
@@ -722,11 +720,8 @@ function logLines(snap, limit) {
 function rankingPanel(snap) {
   const rk = snap.ranking;
   if (!rk) return "";
-  const done = rk.games_played || 0;
-  const total = rk.games_total || 0;
   const est = rk.estimate || {};
   const tier = est.tier || {};
-  const pct = total ? Math.round((100 * done) / total) : 0;
   const rows = (rk.records || [])
     .slice(-5)
     .map(
@@ -738,12 +733,11 @@ function rankingPanel(snap) {
     .join("");
   return (
     `<section class="panel progress-panel">` +
-    `<h2>极速排位 ${tier.icon ? esc(tier.icon) : ""}</h2>` +
+    `<h2>排位赛 ${tier.icon ? esc(tier.icon) : ""}</h2>` +
     `<div class="metric"><span>当前段位</span><b style="color:${esc(tier.color || "#ffe28a")}">${esc(tier.label || "定级中")}</b></div>` +
     `<div class="metric"><span>排位分</span><b>${fmt(est.mu)} ± ${fmt(est.ci_half_width)}</b></div>` +
-    `<div class="metric"><span>进度</span><b>${done}/${total} 局</b></div>` +
-    `<div class="bar"><i style="width:${pct}%"></i></div>` +
-    (rows ? `<div class="record-list">${rows}</div>` : `<small>首局结束即给出连续分差定级估计。</small>`) +
+    `<div class="bar"><i style="width:${Number(tier.progress_pct || 0)}%"></i></div>` +
+    (rows ? `<div class="record-list">${rows}</div>` : `<small>本局结束后自动更新并保存排位分。</small>`) +
     `</section>`
   );
 }
@@ -1340,7 +1334,7 @@ function renderCareerBanner() {
   summaryParts.push(`成就 ${achDone}/${achTotal}`);
   if (!activeUser) summaryParts.push("游客模式");
   const rightBtn = cr
-    ? `<button class="btn sm primary" data-nav="continue_career">继续排位</button>`
+    ? `<button class="btn sm primary" data-nav="continue_career">再来一局排位</button>`
     : !activeUser
       ? `<button class="btn sm" data-nav="account">创建账号</button>`
       : "";
@@ -1521,19 +1515,14 @@ function renderPlaceSetup() {
   const prior = S.cfg && S.cfg.prior;
   const prof = S.profile;
   const cr = prof && prof.current_rank;
-  const rankPresets = (S.cfg && S.cfg.ranking_presets) || [
-    { id: "quick", label: "快速 4 局", games: 4, desc: "最快锁定段位" },
-    { id: "standard", label: "标准 6 局", games: 6, desc: "速度与精度平衡" },
-    { id: "deep", label: "深度 10 局", games: 10, desc: "定位更准确" },
-  ];
-  const presetBtns = rankPresets
-    .map(
-      (p) =>
-        `<button data-rank-preset="${esc(p.id)}" data-rank-games="${p.games}" class="${s.rankPreset === p.id ? "on" : ""}">${esc(p.label)}</button>`
-    )
-    .join("");
 
   const rankAdvBody =
+    (cr
+      ? `<div class="field"><label>排位进度</label><div class="seg">` +
+        `<button data-rank-continue="1" class="${s.rankContinue ? "on" : ""}">继续冲分</button>` +
+        `<button data-rank-continue="0" class="${s.rankContinue ? "" : "on"}">重新定级</button>` +
+        `</div></div>`
+      : "") +
     `<div class="field"><label>轨迹先验</label>` +
     `<div class="seg">` +
     `<button data-prior="1" class="${s.usePrior ? "on" : ""}" ${prior ? "" : "disabled"}>开启（推荐）</button>` +
@@ -1553,17 +1542,12 @@ function renderPlaceSetup() {
         `<div style="flex:1;min-width:0">` +
         `<div class="career-title"><span style="color:${esc(tier.color || "#ffe28a")}">${esc(tier.label || "已定级")}</span>` +
         `<span class="badge gold">排位分 ${fmt(cr.mu)} ± ${fmt(cr.ci_half_width)}</span></div>` +
-        `<div class="career-meta">已打 ${cr.games_played || 0} 局 · 可直接从当前段位继续冲分</div>` +
-        `</div></div>` +
-        `<div class="field"><div class="seg">` +
-        `<button data-rank-continue="1" class="${s.rankContinue ? "on" : ""}">继续冲分</button>` +
-        `<button data-rank-continue="0" class="${s.rankContinue ? "" : "on"}">重新定级</button>` +
+        `<div class="career-meta">已打 ${cr.games_played || 0} 局 · 每局结束自动保存</div>` +
         `</div></div>`
-      : `<div class="section-label"><span>开始定级</span><span class="badge sky">自动匹配对手</span></div>`) +
-    `<div class="field"><label>排位局数</label><div class="seg seg-wrap">${presetBtns}</div>` +
-    `<small>系统会根据你的胜负与分差自动匹配对手，结束后可随时保存成绩或继续冲分。</small></div>` +
-    `<button class="btn lg primary btn-block" data-nav="start_ranking" ${S.busy ? "disabled" : ""} style="margin-top:18px">` +
-    `${s.rankContinue && cr ? "继续排位" : "开始排位"}</button>` +
+      : `<div class="section-label"><span>排位赛</span><span class="badge sky">自动匹配对手</span></div>`) +
+    `<p class="result-meta" style="margin:0 0 18px">系统会根据你的表现自动匹配对手，每局结束自动保存段位与排位分，随时可停、随时续打。</p>` +
+    `<button class="btn lg primary btn-block" data-nav="start_ranking" ${S.busy ? "disabled" : ""}>` +
+    `${cr && !s.rankContinue ? "重新定级" : "开始排位"}</button>` +
     advToggleHTML("rank", "高级选项", rankAdvBody) +
     `</div>` +
     `</div></div>`
@@ -1647,13 +1631,13 @@ function renderRankingRound() {
     `<div class="tier-crest">${esc(tier.icon || "🏅")}</div>` +
     `<div class="rank-hero-copy">` +
     `<div class="rank-tier-name" style="color:${esc(tier.color || "#ffe28a")}">${esc(tier.label || "定级中")}</div>` +
-    `<div class="career-meta">排位分 <b>${fmt(est.mu)} ± ${fmt(est.ci_half_width)}</b> · 本局变动 ${fmtSigned(last.delta_mu, 1)}</div>` +
+    `<div class="career-meta">排位分 <b>${fmt(est.mu)} ± ${fmt(est.ci_half_width)}</b> · 本局变动 ${fmtSigned(last.delta_mu, 1)} · 已自动保存</div>` +
     `<div class="bar" style="width:240px;max-width:65vw"><i style="width:${Number(tier.progress_pct || 0)}%"></i></div>` +
     `</div></div>` +
     `<table class="games"><thead><tr><th>局</th><th>对手</th><th>比分</th><th>结果</th><th>分数变化</th></tr></thead><tbody>${rows}</tbody></table>` +
     `<div class="actions">` +
     `<button class="btn lg primary" data-nav="continue">继续下一局</button>` +
-    `<button class="btn lg" data-nav="quit">保存当前成绩并结束</button>` +
+    `<button class="btn lg" data-nav="quit">先停在这里</button>` +
     `</div>` +
     `</div></div></div>`
   );
@@ -1704,7 +1688,7 @@ function renderRankingSummary() {
     .join("");
   return (
     `<div class="screen"><div class="wrap">` +
-    topNav("排位定级报告", true) +
+    topNav("排位结算", true) +
     `<div class="result-card">` +
     `<div class="rank-hero">` +
     `<div class="tier-crest lg">${esc(tier.icon || "🏅")}</div>` +
@@ -1712,6 +1696,7 @@ function renderRankingSummary() {
     `<div class="rank-tier-name" style="color:${esc(tier.color || "#ffe28a")}">${esc(tier.label || "已定级")}</div>` +
     `<div class="ci-big">${fmt(h.mu)} ± ${fmt(h.ci_half_width)} <small>（95% CI · 本轮 ${h.n} 局）</small></div>` +
     `<div class="modebar" style="padding:4px 0">` +
+    `<span class="badge green">✓ 进度已自动保存</span>` +
     `<span class="badge gold">战绩 ${h.wins || 0}胜 ${h.losses || 0}负 ${h.draws || 0}平</span>` +
     formatDeltaBadge(h.net_delta) +
     `<span class="badge">最近档 ${esc(oppLabel(nearest.id) || "—")} (${fmt(nearest.mu)})</span>` +
@@ -1720,10 +1705,9 @@ function renderRankingSummary() {
     unlockBannerHTML(snap.newly_unlocked) +
     `<table class="games"><thead><tr><th>局</th><th>对手</th><th>比分</th><th>结果</th><th>分数轨迹</th></tr></thead><tbody>${rows}</tbody></table>` +
     `<div class="actions">` +
-    `<button class="btn lg primary" data-nav="extend-ranking" ${S.busy ? "disabled" : ""}>继续排位 (+2 局)</button>` +
-    `<button class="btn lg" data-nav="save-rank" ${saved || S.busy ? "disabled" : ""}>${saved ? "✓ 已保存到档案" : "保存本次成绩"}</button>` +
+    `<button class="btn lg primary" data-nav="extend-ranking" ${S.busy ? "disabled" : ""}>再来一局</button>` +
+    `<button class="btn lg" data-nav="save-rank" ${saved || S.busy ? "disabled" : ""}>${saved ? "✓ 已存为快照" : "保存成绩快照"}</button>` +
     `<button class="btn lg" data-nav="career">荣誉殿堂</button>` +
-    `<button class="btn lg ghost" data-nav="place_setup">重新定级</button>` +
     `<button class="btn lg ghost" data-nav="home">返回首页</button>` +
     `</div>` +
     `</div></div></div>`
@@ -2129,8 +2113,8 @@ async function startRanking(overrideContinue) {
     const seed = s.seed === "" ? null : s.seed;
     const payload = {
       mode: "ranking",
-      preset: s.rankPreset || "quick",
-      games: s.rankGames || 4,
+      preset: "single",
+      games: 1,
       use_prior: s.usePrior,
       continue_career: Boolean(
         overrideContinue === true ? true : overrideContinue === false ? false : s.rankContinue
@@ -2138,6 +2122,8 @@ async function startRanking(overrideContinue) {
       seed,
     };
     if (overrideContinue && typeof overrideContinue === "object") {
+      payload.preset = "single";
+      payload.games = 1;
       payload.continue_career = true;
       payload.continue_mu = Number(overrideContinue.mu);
       payload.continue_sigma = Number(overrideContinue.sigma || 30);
@@ -2486,13 +2472,6 @@ function bindEvents() {
       }
       return;
     }
-    const rankPresetEl = event.target.closest("[data-rank-preset]");
-    if (rankPresetEl) {
-      S.setup.rankPreset = rankPresetEl.dataset.rankPreset;
-      S.setup.rankGames = Number(rankPresetEl.dataset.rankGames || 4);
-      render();
-      return;
-    }
     const rankContEl = event.target.closest("[data-rank-continue]");
     if (rankContEl) {
       S.setup.rankContinue = rankContEl.dataset.rankContinue === "1";
@@ -2708,7 +2687,7 @@ function onNav(nav) {
       startRanking(true);
       break;
     case "extend-ranking":
-      extendRanking(2);
+      extendRanking(1);
       break;
     case "save-rank":
       saveRankScore();

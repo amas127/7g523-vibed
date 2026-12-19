@@ -2268,6 +2268,19 @@ def main(argv: list[str] | None = None) -> int:
             f"[path1_experiments] invariance={inv['exact_matches']}/{inv['total_checked']} | "
             f"done -> {args.out_dir / 'path1_experiments.md'}"
         )
+
+    if "path1_v2_controls" in checks:
+        p1v2 = run_path1_v2_controls(
+            run_dir=args.run_dir,
+            out_dir=args.out_dir,
+            steps=args.steps,
+            device_str=args.device,
+        )
+        e2e = p1v2["end_to_end_pipeline_invariance_7g523"]
+        print(
+            f"[path1_v2_controls] e2e_inv={e2e['exact_episodes']}/{e2e['total_episodes']} | "
+            f"done -> {args.out_dir / 'path1_v2_controls.md'}"
+        )
     return 0
 
 
@@ -3008,6 +3021,1308 @@ def run_path1_experiments(
     for name, ed in search_duels.items():
         lines.append(f"- `{name}`: **{ed['mean']:+.1f}** [{ed['ci'][0]:+.1f}, {ed['ci'][1]:+.1f}] Elo")
     (out_dir / "path1_experiments.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return doc
+
+
+# ==============================================================================
+# Path 1 v2 Controls (Option 1 reviewer controls)
+# ==============================================================================
+
+
+def _flat_grad(params: list[torch.nn.Parameter], loss: torch.Tensor) -> torch.Tensor:
+    grads = torch.autograd.grad(loss, params, retain_graph=True, allow_unused=True)
+    parts = []
+    for p, g in zip(params, grads):
+        parts.append(torch.zeros_like(p).reshape(-1) if g is None else g.detach().reshape(-1))
+    return torch.cat(parts)
+
+
+def _grad_metrics(g_ref: torch.Tensor, g_other: torch.Tensor) -> tuple[float, float]:
+    n_ref = float(g_ref.norm().item())
+    n_oth = float(g_other.norm().item())
+    denom = max(n_ref * n_oth, 1e-12)
+    cos = float(torch.dot(g_ref, g_other).item() / denom)
+    rel_l2 = float((g_other - g_ref).norm().item() / max(n_ref, 1e-12))
+    return cos, rel_l2
+
+
+def _frozen_batch_exact_enumeration(
+    run_dir: Path, *, steps: int = 20_000_000
+) -> dict[str, Any]:
+    """Exact inert-head enumeration separating Jensen clipping bias from sampling variance."""
+    from torch.distributions import Categorical
+    from seven523.networks import _build_card_action_tables
+
+    # (a) 7g523: 3 trained A3_no_suitmask 20M seeds, 512-step rollout batch, 1 Adam step (lr=3e-4)
+    tables = _build_card_action_tables()
+    act_tr = tables["act_top_rank"].numpy()
+    act_elig = tables["act_suit_eligible"].numpy()
+    game = Game(DEFAULT_RULES)
+    s7_rows: list[dict[str, float]] = []
+
+    for seed in (1, 2, 3):
+        ckpt = find_run_checkpoint(run_dir, "A3_no_suitmask", steps, seed)
+        if ckpt is None:
+            continue
+        agent, _ = load_agent(str(ckpt), device="cpu")
+        agent.train()
+        rng = random.Random(31000 + seed)
+        obs_list, mask_list, act_list, suit_list, lp0_list, lp1_list, adv_list, inert_list = (
+            [], [], [], [], [], [], [], []
+        )
+        obs_buf = np.zeros(OBS_DIM, dtype=np.float32)
+        st = game.new(rng)
+        while len(obs_list) < 512:
+            if st.done:
+                st = game.new(rng)
+            seat = st.current
+            view = game.view(st, seat)
+            encode_observation_into(view, DEFAULT_RULES, obs_buf)
+            m_int = int(view.mask)
+            lids = legal_ids(m_int)
+            obs_t = torch.from_numpy(obs_buf).unsqueeze(0)
+            with torch.no_grad():
+                logits = agent.policy_logits(obs_t)[0]
+                act_l = logits[:NUM_ACTIONS].clone()
+                m_bool = torch.zeros(NUM_ACTIONS, dtype=torch.bool)
+                for lid in lids:
+                    m_bool[lid] = True
+                act_l[~m_bool] = -1e9
+                d0 = Categorical(logits=act_l)
+                d1 = Categorical(logits=logits[NUM_ACTIONS:])
+                a0 = int(d0.sample().item())
+                a1 = int(d1.sample().item())
+                lp0 = float(d0.log_prob(torch.tensor(a0)).item())
+                lp1 = float(d1.log_prob(torch.tensor(a1)).item())
+            rc = [0] * 15
+            for c in st.hands[seat]:
+                rc[int(c.rank)] += 1
+            is_inert = float((not act_elig[a0]) or rc[int(act_tr[a0])] < 2)
+            # Deterministic centered advantage proxy via policy-value delta
+            nxt, rew = game.step(st, a0, suit=a1)
+            with torch.no_grad():
+                v_cur = float(agent.get_value(obs_t).squeeze(-1).item())
+                if nxt.done:
+                    v_nxt = 1.0 if nxt.scores[seat] > nxt.scores[1 - seat] else (-1.0 if nxt.scores[seat] < nxt.scores[1 - seat] else 0.0)
+                else:
+                    n_buf = np.zeros(OBS_DIM, dtype=np.float32)
+                    encode_observation_into(game.view(nxt, nxt.current), DEFAULT_RULES, n_buf)
+                    v_raw = float(agent.get_value(torch.from_numpy(n_buf).unsqueeze(0)).squeeze(-1).item())
+                    v_nxt = v_raw if nxt.current == seat else -v_raw
+            obs_list.append(obs_buf.copy())
+            mask_list.append(m_bool)
+            act_list.append(a0)
+            suit_list.append(a1)
+            lp0_list.append(lp0)
+            lp1_list.append(lp1)
+            adv_list.append(v_nxt - v_cur)
+            inert_list.append(is_inert)
+            st = nxt
+
+        b_obs = torch.from_numpy(np.stack(obs_list))
+        b_mask = torch.stack(mask_list)
+        b_a0 = torch.tensor(act_list, dtype=torch.long)
+        b_a1 = torch.tensor(suit_list, dtype=torch.long)
+        b_lp0 = torch.tensor(lp0_list, dtype=torch.float32)
+        b_lp1 = torch.tensor(lp1_list, dtype=torch.float32)
+        b_adv = torch.tensor(adv_list, dtype=torch.float32)
+        b_adv = (b_adv - b_adv.mean()) / (b_adv.std() + 1e-8)
+        b_inert = torch.tensor(inert_list, dtype=torch.float32)
+        b_act = 1.0 - b_inert
+
+        # Take 1 Adam step on the unmasked surrogate to move away from theta_old
+        actor_params = [p for p in agent.parameters() if p.requires_grad]
+        opt = torch.optim.Adam(actor_params, lr=3e-4, eps=1e-5)
+        clip_eps = 0.2
+        with torch.no_grad():
+            old_logits = agent.policy_logits(b_obs)
+            old_p1 = torch.softmax(old_logits[:, NUM_ACTIONS:], dim=-1)
+            old_lp1_all = torch.log_softmax(old_logits[:, NUM_ACTIONS:], dim=-1)
+        opt.zero_grad()
+        l_step = agent.policy_logits(b_obs)
+        al_step = l_step[:, :NUM_ACTIONS].masked_fill(~b_mask, -1e9)
+        d0_s = Categorical(logits=al_step)
+        d1_s = Categorical(logits=l_step[:, NUM_ACTIONS:])
+        r_s = torch.exp((d0_s.log_prob(b_a0) - b_lp0) + (d1_s.log_prob(b_a1) - b_lp1))
+        loss_s = torch.max(-b_adv * r_s, -b_adv * torch.clamp(r_s, 1.0 - clip_eps, 1.0 + clip_eps)).mean()
+        loss_s.backward()
+        opt.step()
+
+        # Exact enumeration at drifted theta over all 4 suits on inert steps
+        l_cur = agent.policy_logits(b_obs)
+        al_cur = l_cur[:, :NUM_ACTIONS].masked_fill(~b_mask, -1e9)
+        log_p0 = torch.log_softmax(al_cur, dim=-1).gather(1, b_a0[:, None]).squeeze(1)
+        log_p1_all = torch.log_softmax(l_cur[:, NUM_ACTIONS:], dim=-1)
+        log_r0 = log_p0 - b_lp0
+        log_r1_samp = log_p1_all.gather(1, b_a1[:, None]).squeeze(1) - b_lp1
+        log_r1_all = log_p1_all - old_lp1_all
+
+        r_exec = torch.exp(log_r0 + b_act * log_r1_samp)
+        r_samp = torch.exp(log_r0 + log_r1_samp)
+        loss_exec_vec = torch.max(-b_adv * r_exec, -b_adv * torch.clamp(r_exec, 1.0 - clip_eps, 1.0 + clip_eps))
+        loss_samp_vec = torch.max(-b_adv * r_samp, -b_adv * torch.clamp(r_samp, 1.0 - clip_eps, 1.0 + clip_eps))
+
+        r_all = torch.exp(log_r0[:, None] + log_r1_all)
+        loss_all = torch.max(-b_adv[:, None] * r_all, -b_adv[:, None] * torch.clamp(r_all, 1.0 - clip_eps, 1.0 + clip_eps))
+        loss_marg_inert = (old_p1 * loss_all).sum(dim=-1)
+        loss_marg_vec = torch.where(b_inert > 0.5, loss_marg_inert, loss_exec_vec)
+
+        inert_mask = b_inert > 0.5
+        jensen_gap = float((loss_marg_vec[inert_mask] - loss_exec_vec[inert_mask]).mean().item()) if bool(inert_mask.any()) else 0.0
+
+        # Compare gradients on actor head/trunk parameters (exclude critic-only params)
+        eval_params = [p for n, p in agent.named_parameters() if p.requires_grad and "critic" not in n and "value" not in n]
+        g_exec = _flat_grad(eval_params, loss_exec_vec.mean())
+        g_marg = _flat_grad(eval_params, loss_marg_vec.mean())
+        g_samp = _flat_grad(eval_params, loss_samp_vec.mean())
+        cos_me, rl2_me = _grad_metrics(g_exec, g_marg)
+        cos_se, rl2_se = _grad_metrics(g_exec, g_samp)
+        _, rl2_sm = _grad_metrics(g_marg, g_samp)
+        s7_rows.append({
+            "seed": float(seed),
+            "inert_frac": float(b_inert.mean().item()),
+            "jensen_gap": jensen_gap,
+            "cos_marg_vs_exec": cos_me,
+            "rel_l2_marg_vs_exec": rl2_me,
+            "cos_samp_vs_exec": cos_se,
+            "rel_l2_samp_vs_exec": rl2_se,
+            "rel_l2_samp_vs_marg": rl2_sm,
+        })
+        print(f"[p1v2-enum] 7g523 A3 seed={seed}: jensen={jensen_gap:+.5f}, rl2(marg,exec)={rl2_me:.3f}, rl2(samp,marg)={rl2_sm:.3f}", flush=True)
+
+    # (b) KeyDoorParamEnv: 5 seeds, 100 updates, exact enumeration over 8 codes on epochs 1..3
+    import torch.nn as nn
+
+    class _KDNet(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.trunk = nn.Sequential(nn.Linear(32, 64), nn.Tanh(), nn.Linear(64, 64), nn.Tanh())
+            self.head0 = nn.Linear(64, 6)
+            self.head1 = nn.Linear(64, 8)
+            self.val = nn.Linear(64, 1)
+
+        def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            h = self.trunk(x)
+            return self.head0(h), self.head1(h), self.val(h).squeeze(-1)
+
+    kd_epoch_rows: dict[int, list[dict[str, float]]] = {1: [], 2: [], 3: []}
+    for seed in range(5):
+        torch.manual_seed(4100 + seed)
+        np.random.seed(4100 + seed)
+        env = _KeyDoorParamEnv(num_envs=64, seed=4100 + seed)
+        net = _KDNet()
+        opt = torch.optim.Adam(net.parameters(), lr=1e-3, eps=1e-5)
+        actor_params = list(net.trunk.parameters()) + list(net.head0.parameters()) + list(net.head1.parameters())
+        obs_np = env.reset_all()
+        num_steps = 32
+        clip_eps = 0.1
+        gamma, gae_lambda = 0.99, 0.95
+        obs_buf = torch.zeros(num_steps, 64, 32)
+        a0_buf = torch.zeros(num_steps, 64, dtype=torch.long)
+        a1_buf = torch.zeros(num_steps, 64, dtype=torch.long)
+        lp0_buf = torch.zeros(num_steps, 64)
+        lp1_buf = torch.zeros(num_steps, 64)
+        p1_buf = torch.zeros(num_steps, 64, 8)
+        lp1_all_buf = torch.zeros(num_steps, 64, 8)
+        rew_buf = torch.zeros(num_steps, 64)
+        done_buf = torch.zeros(num_steps, 64)
+        val_buf = torch.zeros(num_steps, 64)
+        act_buf = torch.zeros(num_steps, 64)
+
+        per_seed_ep: dict[int, list[dict[str, float]]] = {1: [], 2: [], 3: []}
+        for upd in range(100):
+            with torch.no_grad():
+                for t in range(num_steps):
+                    ot = torch.from_numpy(obs_np)
+                    obs_buf[t] = ot
+                    l0, l1, v = net(ot)
+                    d0, d1 = Categorical(logits=l0), Categorical(logits=l1)
+                    a0, a1 = d0.sample(), d1.sample()
+                    a0_buf[t], a1_buf[t] = a0, a1
+                    lp0_buf[t], lp1_buf[t] = d0.log_prob(a0), d1.log_prob(a1)
+                    p1_buf[t] = torch.softmax(l1, dim=-1)
+                    lp1_all_buf[t] = torch.log_softmax(l1, dim=-1)
+                    val_buf[t] = v
+                    act_buf[t] = (a0 == 5).float()
+                    obs_np, rew_np, done_np, _ = env.step(a0.numpy(), a1.numpy())
+                    rew_buf[t] = torch.from_numpy(rew_np)
+                    done_buf[t] = torch.from_numpy(done_np.astype(np.float32))
+                next_v = net(torch.from_numpy(obs_np))[-1]
+                adv = torch.zeros_like(rew_buf)
+                lg = torch.zeros(64)
+                for t in reversed(range(num_steps)):
+                    nnt = 1.0 - done_buf[t]
+                    nv = next_v if t == num_steps - 1 else val_buf[t + 1]
+                    delta = rew_buf[t] + gamma * nv * nnt - val_buf[t]
+                    lg = delta + gamma * gae_lambda * nnt * lg
+                    adv[t] = lg
+                ret = adv + val_buf
+
+            b_obs = obs_buf.reshape(-1, 32)
+            b_a0, b_a1 = a0_buf.reshape(-1), a1_buf.reshape(-1)
+            b_lp0, b_lp1 = lp0_buf.reshape(-1), lp1_buf.reshape(-1)
+            b_old_p1, b_old_lp1_all = p1_buf.reshape(-1, 8), lp1_all_buf.reshape(-1, 8)
+            b_adv = adv.reshape(-1)
+            b_adv_norm = (b_adv - b_adv.mean()) / (b_adv.std() + 1e-8)
+            b_ret = ret.reshape(-1)
+            b_act = act_buf.reshape(-1)
+            b_inert = 1.0 - b_act
+
+            n_batch = b_obs.shape[0]
+            mb_size = n_batch // 4
+            measure = upd in (19, 39, 59, 79, 99)
+            for ep in range(4):
+                if measure and ep in (1, 2, 3):
+                    l0_c, l1_c, _ = net(b_obs)
+                    lp0_c = torch.log_softmax(l0_c, dim=-1).gather(1, b_a0[:, None]).squeeze(1)
+                    lp1_all_c = torch.log_softmax(l1_c, dim=-1)
+                    lr0 = lp0_c - b_lp0
+                    lr1_s = lp1_all_c.gather(1, b_a1[:, None]).squeeze(1) - b_lp1
+                    lr1_a = lp1_all_c - b_old_lp1_all
+                    r_exec = torch.exp(lr0 + b_act * lr1_s)
+                    r_samp = torch.exp(lr0 + lr1_s)
+                    l_exec = torch.max(-b_adv_norm * r_exec, -b_adv_norm * torch.clamp(r_exec, 1.0 - clip_eps, 1.0 + clip_eps))
+                    l_samp = torch.max(-b_adv_norm * r_samp, -b_adv_norm * torch.clamp(r_samp, 1.0 - clip_eps, 1.0 + clip_eps))
+                    r_all = torch.exp(lr0[:, None] + lr1_a)
+                    l_all = torch.max(-b_adv_norm[:, None] * r_all, -b_adv_norm[:, None] * torch.clamp(r_all, 1.0 - clip_eps, 1.0 + clip_eps))
+                    l_marg = torch.where(b_inert > 0.5, (b_old_p1 * l_all).sum(dim=-1), l_exec)
+                    im = b_inert > 0.5
+                    jg = float((l_marg[im] - l_exec[im]).mean().item()) if bool(im.any()) else 0.0
+                    ge = _flat_grad(actor_params, l_exec.mean())
+                    gm = _flat_grad(actor_params, l_marg.mean())
+                    gs = _flat_grad(actor_params, l_samp.mean())
+                    c_me, r_me = _grad_metrics(ge, gm)
+                    c_se, r_se = _grad_metrics(ge, gs)
+                    _, r_sm = _grad_metrics(gm, gs)
+                    per_seed_ep[ep].append({
+                        "jensen_gap": jg,
+                        "cos_marg_vs_exec": c_me,
+                        "rel_l2_marg_vs_exec": r_me,
+                        "cos_samp_vs_exec": c_se,
+                        "rel_l2_samp_vs_exec": r_se,
+                        "rel_l2_samp_vs_marg": r_sm,
+                    })
+                perm = torch.randperm(n_batch)
+                for start in range(0, n_batch, mb_size):
+                    idx = perm[start : start + mb_size]
+                    ma = b_adv[idx]
+                    ma = (ma - ma.mean()) / (ma.std() + 1e-8)
+                    l0, l1, v = net(b_obs[idx])
+                    d0, d1 = Categorical(logits=l0), Categorical(logits=l1)
+                    ratio = torch.exp((d0.log_prob(b_a0[idx]) - b_lp0[idx]) + (d1.log_prob(b_a1[idx]) - b_lp1[idx]))
+                    pg = torch.max(-ma * ratio, -ma * torch.clamp(ratio, 1.0 - clip_eps, 1.0 + clip_eps)).mean()
+                    ent = (d0.entropy() + d1.entropy()).mean()
+                    vl = 0.5 * ((v - b_ret[idx]) ** 2).mean()
+                    loss = pg - 0.02 * ent + 0.5 * vl
+                    opt.zero_grad()
+                    loss.backward()
+                    nn.utils.clip_grad_norm_(net.parameters(), 0.5)
+                    opt.step()
+
+        for ep in (1, 2, 3):
+            kd_epoch_rows[ep].append({
+                k: statistics.mean(r[k] for r in per_seed_ep[ep]) for k in per_seed_ep[ep][0]
+            })
+
+    def _agg_rows(rows: list[dict[str, float]]) -> dict[str, float]:
+        if not rows:
+            return {}
+        return {k: statistics.mean(r[k] for r in rows) for k in rows[0] if k != "seed"}
+
+    kd_agg = {f"epoch_{ep}": _agg_rows(kd_epoch_rows[ep]) for ep in (1, 2, 3)}
+    kd_agg["pooled_epochs_1_3"] = _agg_rows([r for ep in (1, 2, 3) for r in kd_epoch_rows[ep]])
+    print(f"[p1v2-enum] KeyDoor pooled: jensen={kd_agg['pooled_epochs_1_3']['jensen_gap']:+.5f}, rl2(marg,exec)={kd_agg['pooled_epochs_1_3']['rel_l2_marg_vs_exec']:.3f}, rl2(samp,marg)={kd_agg['pooled_epochs_1_3']['rel_l2_samp_vs_marg']:.3f}", flush=True)
+    return {
+        "seven523_a3_frozen_batch": {"per_seed": s7_rows, "mean": _agg_rows(s7_rows)},
+        "keydoor_frozen_batch": kd_agg,
+    }
+
+
+def _run_one_kd_clip_vs_klpen(task: tuple[str, int]) -> tuple[str, dict[str, float]]:
+    """4-epoch 2x2 on KeyDoorParamEnv: {clipped, klpen} x {prop, exec} (ratio-only)."""
+    import torch.nn as nn
+    from torch.distributions import Categorical
+
+    torch.set_num_threads(1)
+    arm_name, seed = task
+    use_clip = arm_name.startswith("clipped")
+    use_exec = arm_name.endswith("exec")
+
+    class _FactoredNet(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.trunk = nn.Sequential(nn.Linear(32, 64), nn.Tanh(), nn.Linear(64, 64), nn.Tanh())
+            self.head0 = nn.Linear(64, 6)
+            self.head1 = nn.Linear(64, 8)
+            self.val = nn.Linear(64, 1)
+
+        def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            h = self.trunk(x)
+            return self.head0(h), self.head1(h), self.val(h).squeeze(-1)
+
+    num_envs, num_steps, num_updates = 64, 32, 350
+    gamma, gae_lambda, clip_coef, kl_coef, ent_coef, vf_coef = 0.99, 0.95, 0.1, 0.5, 0.02, 0.5
+
+    torch.manual_seed(5100 + seed)
+    np.random.seed(5100 + seed)
+    env = _KeyDoorParamEnv(num_envs=num_envs, seed=5100 + seed)
+    net = _FactoredNet()
+    opt = torch.optim.Adam(net.parameters(), lr=1e-3, eps=1e-5)
+
+    obs_np = env.reset_all()
+    obs_buf = torch.zeros(num_steps, num_envs, 32)
+    a0_buf = torch.zeros(num_steps, num_envs, dtype=torch.long)
+    a1_buf = torch.zeros(num_steps, num_envs, dtype=torch.long)
+    lp0_buf = torch.zeros(num_steps, num_envs)
+    lp1_buf = torch.zeros(num_steps, num_envs)
+    old_lp0_all = torch.zeros(num_steps, num_envs, 6)
+    old_lp1_all = torch.zeros(num_steps, num_envs, 8)
+    rew_buf = torch.zeros(num_steps, num_envs)
+    done_buf = torch.zeros(num_steps, num_envs)
+    val_buf = torch.zeros(num_steps, num_envs)
+    act_buf = torch.zeros(num_steps, num_envs)
+
+    clipfracs, spur_clips, kls = [], [], []
+    for _ in range(num_updates):
+        with torch.no_grad():
+            for t in range(num_steps):
+                ot = torch.from_numpy(obs_np)
+                obs_buf[t] = ot
+                l0, l1, v = net(ot)
+                d0, d1 = Categorical(logits=l0), Categorical(logits=l1)
+                a0, a1 = d0.sample(), d1.sample()
+                a0_buf[t], a1_buf[t] = a0, a1
+                lp0_buf[t], lp1_buf[t] = d0.log_prob(a0), d1.log_prob(a1)
+                old_lp0_all[t] = torch.log_softmax(l0, dim=-1)
+                old_lp1_all[t] = torch.log_softmax(l1, dim=-1)
+                val_buf[t] = v
+                act_buf[t] = (a0 == 5).float()
+                obs_np, rew_np, done_np, _ = env.step(a0.numpy(), a1.numpy())
+                rew_buf[t] = torch.from_numpy(rew_np)
+                done_buf[t] = torch.from_numpy(done_np.astype(np.float32))
+            next_v = net(torch.from_numpy(obs_np))[-1]
+            adv = torch.zeros_like(rew_buf)
+            lg = torch.zeros(num_envs)
+            for t in reversed(range(num_steps)):
+                nnt = 1.0 - done_buf[t]
+                nv = next_v if t == num_steps - 1 else val_buf[t + 1]
+                delta = rew_buf[t] + gamma * nv * nnt - val_buf[t]
+                lg = delta + gamma * gae_lambda * nnt * lg
+                adv[t] = lg
+            ret = adv + val_buf
+
+        b_obs = obs_buf.reshape(-1, 32)
+        b_a0, b_a1 = a0_buf.reshape(-1), a1_buf.reshape(-1)
+        b_lp0, b_lp1 = lp0_buf.reshape(-1), lp1_buf.reshape(-1)
+        b_olp0, b_olp1 = old_lp0_all.reshape(-1, 6), old_lp1_all.reshape(-1, 8)
+        b_adv, b_ret, b_act = adv.reshape(-1), ret.reshape(-1), act_buf.reshape(-1)
+
+        n_batch = b_obs.shape[0]
+        mb_size = n_batch // 4
+        for _ep in range(4):
+            perm = torch.randperm(n_batch)
+            for start in range(0, n_batch, mb_size):
+                idx = perm[start : start + mb_size]
+                ma = b_adv[idx]
+                ma = (ma - ma.mean()) / (ma.std() + 1e-8)
+                l0, l1, v = net(b_obs[idx])
+                d0, d1 = Categorical(logits=l0), Categorical(logits=l1)
+                act_m = b_act[idx]
+                inert_m = 1.0 - act_m
+                lr0 = d0.log_prob(b_a0[idx]) - b_lp0[idx]
+                lr1 = d1.log_prob(b_a1[idx]) - b_lp1[idx]
+                r0 = torch.exp(lr0)
+                ratio = torch.exp(lr0 + (act_m * lr1 if use_exec else lr1))
+
+                new_lp0_all = torch.log_softmax(l0, dim=-1)
+                new_lp1_all = torch.log_softmax(l1, dim=-1)
+                old_p0 = torch.exp(b_olp0[idx])
+                old_p1 = torch.exp(b_olp1[idx])
+                kl0 = (old_p0 * (b_olp0[idx] - new_lp0_all)).sum(dim=-1)
+                kl1 = (old_p1 * (b_olp1[idx] - new_lp1_all)).sum(dim=-1)
+                kl_exec = (kl0 + old_p0[:, 5] * kl1).mean()
+                with torch.no_grad():
+                    kls.append(float(kl_exec.item()))
+                    clipfracs.append(((ratio - 1.0).abs() > clip_coef).float().mean().item())
+                    if not use_exec:
+                        pos_sp = (ma > 0) & (r0 <= 1.0 + clip_coef) & (ratio > 1.0 + clip_coef)
+                        neg_sp = (ma < 0) & (r0 >= 1.0 - clip_coef) & (ratio < 1.0 - clip_coef)
+                        ni = float(inert_m.sum().item())
+                        spur_clips.append(float((inert_m.bool() & (pos_sp | neg_sp)).float().sum().item()) / ni if ni > 0 else 0.0)
+                    else:
+                        spur_clips.append(0.0)
+
+                if use_clip:
+                    pg = torch.max(-ma * ratio, -ma * torch.clamp(ratio, 1.0 - clip_coef, 1.0 + clip_coef)).mean()
+                else:
+                    pg = -(ma * ratio).mean() + kl_coef * kl_exec
+                ent = (d0.entropy() + d1.entropy()).mean()
+                vl = 0.5 * ((v - b_ret[idx]) ** 2).mean()
+                loss = pg - ent_coef * ent + vf_coef * vl
+                opt.zero_grad()
+                loss.backward()
+                nn.utils.clip_grad_norm_(net.parameters(), 0.5)
+                opt.step()
+
+    eval_env = _KeyDoorParamEnv(num_envs=256, seed=9100 + seed)
+    e_obs = eval_env.reset_all()
+    ep_ret = np.zeros(256, dtype=np.float64)
+    ep_sol = np.zeros(256, dtype=np.float64)
+    alive = np.ones(256, dtype=np.bool_)
+    with torch.no_grad():
+        for _t in range(eval_env.MAX_STEPS):
+            l0, l1, _ = net(torch.from_numpy(e_obs))
+            e_obs, r, d, sol = eval_env.step(l0.argmax(dim=-1).numpy(), l1.argmax(dim=-1).numpy())
+            ep_ret[alive] += r[alive]
+            ep_sol[alive & sol] = 1.0
+            alive &= ~d
+    return arm_name, {
+        "seed": float(seed),
+        "mean_return": float(ep_ret.mean()),
+        "solve_rate": float(ep_sol.mean()),
+        "kl_exec": float(statistics.mean(kls)),
+        "clipfrac": float(statistics.mean(clipfracs)),
+        "spurious_inert_clipfrac": float(statistics.mean(spur_clips)),
+    }
+
+
+def _run_one_kd_quotient_bal(task: tuple[str, int]) -> tuple[str, dict[str, float]]:
+    """10-seed KeyDoorParamEnv comparing quotient entropy objectives + ratio_mask_only."""
+    import torch.nn as nn
+    from torch.distributions import Categorical
+
+    torch.set_num_threads(1)
+    arm_name, seed = task
+    is_quotient = arm_name.startswith("canonical_quotient")
+
+    class _FactoredNet(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.trunk = nn.Sequential(nn.Linear(32, 64), nn.Tanh(), nn.Linear(64, 64), nn.Tanh())
+            self.head0 = nn.Linear(64, 6)
+            self.head1 = nn.Linear(64, 8)
+            self.val = nn.Linear(64, 1)
+
+        def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            h = self.trunk(x)
+            return self.head0(h), self.head1(h), self.val(h).squeeze(-1)
+
+    class _QuotientNet(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.trunk = nn.Sequential(nn.Linear(32, 64), nn.Tanh(), nn.Linear(64, 64), nn.Tanh())
+            self.head_q = nn.Linear(64, 13)
+            self.val = nn.Linear(64, 1)
+
+        def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            h = self.trunk(x)
+            return self.head_q(h), self.val(h).squeeze(-1)
+
+    num_envs, num_steps, num_updates = 64, 32, 350
+    gamma, gae_lambda, clip_coef, ent_coef, vf_coef = 0.99, 0.95, 0.1, 0.02, 0.5
+    log8 = math.log(8.0)
+
+    torch.manual_seed(2000 + seed)
+    np.random.seed(2000 + seed)
+    env = _KeyDoorParamEnv(num_envs=num_envs, seed=2000 + seed)
+    net = _QuotientNet() if is_quotient else _FactoredNet()
+    opt = torch.optim.Adam(net.parameters(), lr=1e-3, eps=1e-5)
+
+    obs_np = env.reset_all()
+    obs_buf = torch.zeros(num_steps, num_envs, 32)
+    a0_buf = torch.zeros(num_steps, num_envs, dtype=torch.long)
+    a1_buf = torch.zeros(num_steps, num_envs, dtype=torch.long)
+    aq_buf = torch.zeros(num_steps, num_envs, dtype=torch.long)
+    lp0_buf = torch.zeros(num_steps, num_envs)
+    lp1_buf = torch.zeros(num_steps, num_envs)
+    lpq_buf = torch.zeros(num_steps, num_envs)
+    rew_buf = torch.zeros(num_steps, num_envs)
+    done_buf = torch.zeros(num_steps, num_envs)
+    val_buf = torch.zeros(num_steps, num_envs)
+    act_buf = torch.zeros(num_steps, num_envs)
+
+    for _ in range(num_updates):
+        with torch.no_grad():
+            for t in range(num_steps):
+                ot = torch.from_numpy(obs_np)
+                obs_buf[t] = ot
+                if is_quotient:
+                    lq, v = net(ot)
+                    dq = Categorical(logits=lq)
+                    aq = dq.sample()
+                    aq_buf[t], lpq_buf[t] = aq, dq.log_prob(aq)
+                    a0 = torch.clamp(aq, max=5)
+                    a1 = torch.where(aq >= 5, aq - 5, torch.zeros_like(aq))
+                else:
+                    l0, l1, v = net(ot)
+                    d0, d1 = Categorical(logits=l0), Categorical(logits=l1)
+                    a0, a1 = d0.sample(), d1.sample()
+                    lp0_buf[t], lp1_buf[t] = d0.log_prob(a0), d1.log_prob(a1)
+                a0_buf[t], a1_buf[t], val_buf[t] = a0, a1, v
+                act_buf[t] = (a0 == 5).float()
+                obs_np, rew_np, done_np, _ = env.step(a0.numpy(), a1.numpy())
+                rew_buf[t] = torch.from_numpy(rew_np)
+                done_buf[t] = torch.from_numpy(done_np.astype(np.float32))
+            next_v = net(torch.from_numpy(obs_np))[-1]
+            adv = torch.zeros_like(rew_buf)
+            lg = torch.zeros(num_envs)
+            for t in reversed(range(num_steps)):
+                nnt = 1.0 - done_buf[t]
+                nv = next_v if t == num_steps - 1 else val_buf[t + 1]
+                delta = rew_buf[t] + gamma * nv * nnt - val_buf[t]
+                lg = delta + gamma * gae_lambda * nnt * lg
+                adv[t] = lg
+            ret = adv + val_buf
+
+        b_obs = obs_buf.reshape(-1, 32)
+        b_a0, b_a1, b_aq = a0_buf.reshape(-1), a1_buf.reshape(-1), aq_buf.reshape(-1)
+        b_lp0, b_lp1, b_lpq = lp0_buf.reshape(-1), lp1_buf.reshape(-1), lpq_buf.reshape(-1)
+        b_adv, b_ret, b_act = adv.reshape(-1), ret.reshape(-1), act_buf.reshape(-1)
+
+        n_batch = b_obs.shape[0]
+        mb_size = n_batch // 4
+        for _ep in range(4):
+            perm = torch.randperm(n_batch)
+            for start in range(0, n_batch, mb_size):
+                idx = perm[start : start + mb_size]
+                ma = b_adv[idx]
+                ma = (ma - ma.mean()) / (ma.std() + 1e-8)
+                if is_quotient:
+                    lq, v = net(b_obs[idx])
+                    dq = Categorical(logits=lq)
+                    ratio = torch.exp(dq.log_prob(b_aq[idx]) - b_lpq[idx])
+                    probs = torch.softmax(lq, dim=-1)
+                    if arm_name == "canonical_quotient_bal_kl":
+                        # -KL(pi || u_bal) = H(pi) - p0(a0=5)*log(8) - log(6)
+                        p_act = probs[:, 5:].sum(dim=-1)
+                        ent = dq.entropy() - p_act * log8
+                    elif arm_name == "canonical_quotient_nomult":
+                        p_non = probs[:, :5]
+                        p_act = probs[:, 5:].sum(dim=-1, keepdim=True)
+                        p0 = torch.cat([p_non, p_act], dim=-1).clamp(min=1e-8)
+                        h0 = -(p0 * torch.log(p0)).sum(dim=-1)
+                        p1 = (probs[:, 5:] / p_act.clamp(min=1e-8)).clamp(min=1e-8)
+                        h1 = -(p1 * torch.log(p1)).sum(dim=-1)
+                        ent = h0 + p_act.squeeze(-1).detach() * h1
+                    else:
+                        ent = dq.entropy()
+                else:
+                    l0, l1, v = net(b_obs[idx])
+                    d0, d1 = Categorical(logits=l0), Categorical(logits=l1)
+                    ratio = torch.exp((d0.log_prob(b_a0[idx]) - b_lp0[idx]) + b_act[idx] * (d1.log_prob(b_a1[idx]) - b_lp1[idx]))
+                    ent = d0.entropy() + d1.entropy()
+                pg = torch.max(-ma * ratio, -ma * torch.clamp(ratio, 1.0 - clip_coef, 1.0 + clip_coef)).mean()
+                vl = 0.5 * ((v - b_ret[idx]) ** 2).mean()
+                loss = pg - ent_coef * ent.mean() + vf_coef * vl
+                opt.zero_grad()
+                loss.backward()
+                nn.utils.clip_grad_norm_(net.parameters(), 0.5)
+                opt.step()
+
+    eval_env = _KeyDoorParamEnv(num_envs=256, seed=9200 + seed)
+    e_obs = eval_env.reset_all()
+    ep_ret = np.zeros(256, dtype=np.float64)
+    ep_sol = np.zeros(256, dtype=np.float64)
+    alive = np.ones(256, dtype=np.bool_)
+    with torch.no_grad():
+        for _t in range(eval_env.MAX_STEPS):
+            if is_quotient:
+                lq, _ = net(torch.from_numpy(e_obs))
+                aq = lq.argmax(dim=-1)
+                a0 = torch.clamp(aq, max=5).numpy()
+                a1 = torch.where(aq >= 5, aq - 5, torch.zeros_like(aq)).numpy()
+            else:
+                l0, l1, _ = net(torch.from_numpy(e_obs))
+                a0, a1 = l0.argmax(dim=-1).numpy(), l1.argmax(dim=-1).numpy()
+            e_obs, r, d, sol = eval_env.step(a0, a1)
+            ep_ret[alive] += r[alive]
+            ep_sol[alive & sol] = 1.0
+            alive &= ~d
+    return arm_name, {"seed": float(seed), "mean_return": float(ep_ret.mean()), "solve_rate": float(ep_sol.mean())}
+
+
+def _tied_payoff_branch_mass_check(num_seeds: int = 10) -> dict[str, Any]:
+    """1-step tied-payoff bandit on flat 13-way logits verifying equilibrium P(a0=5)."""
+    from torch.distributions import Categorical
+
+    log8 = math.log(8.0)
+    out: dict[str, list[float]] = {"standard": [], "bal_kl": [], "nomult": []}
+    for mode in out:
+        for s in range(num_seeds):
+            torch.manual_seed(6000 + s)
+            logits = torch.nn.Parameter(0.05 * torch.randn(13))
+            opt = torch.optim.Adam([logits], lr=0.05)
+            for _ in range(400):
+                d = Categorical(logits=logits)
+                probs = torch.softmax(logits, dim=-1)
+                if mode == "standard":
+                    obj = d.entropy()
+                elif mode == "bal_kl":
+                    obj = d.entropy() - probs[5:].sum() * log8
+                else:
+                    p_act = probs[5:].sum().clamp(min=1e-8)
+                    p0 = torch.cat([probs[:5], p_act.unsqueeze(0)]).clamp(min=1e-8)
+                    h0 = -(p0 * torch.log(p0)).sum()
+                    p1 = (probs[5:] / p_act).clamp(min=1e-8)
+                    h1 = -(p1 * torch.log(p1)).sum()
+                    obj = h0 + p_act.detach() * h1
+                opt.zero_grad()
+                (-obj).backward()
+                opt.step()
+            with torch.no_grad():
+                out[mode].append(float(torch.softmax(logits, dim=-1)[5:].sum().item()))
+    return {
+        mode: {"mean": statistics.mean(v), "sd": statistics.stdev(v)} for mode, v in out.items()
+    }
+
+
+class _PlatformHybridEnv:
+    """Discrete-continuous parameterized control (Masson et al. 2016 style).
+
+    Discrete a0 in {0:run, 1:hop, 2:leap}; continuous p = (p0, p1, p2) in R^3.
+    Only p_{a0} is executed on any step; the other 2 continuous params are inert.
+    """
+
+    OBS_DIM = 8
+    MAX_STEPS = 24
+    GOAL = 10.0
+
+    def __init__(self, num_envs: int, seed: int = 0) -> None:
+        self.num_envs = int(num_envs)
+        self.rng = np.random.default_rng(seed)
+        self.x = np.zeros(self.num_envs, dtype=np.float32)
+        self.v = np.zeros(self.num_envs, dtype=np.float32)
+        self.steps = np.zeros(self.num_envs, dtype=np.int64)
+        self.gap1 = np.zeros(self.num_envs, dtype=np.float32)
+        self.gap2 = np.zeros(self.num_envs, dtype=np.float32)
+        self.reset_all()
+
+    def _reset_indices(self, idx: np.ndarray) -> None:
+        n = len(idx)
+        self.x[idx] = 0.0
+        self.v[idx] = 0.0
+        self.steps[idx] = 0
+        self.gap1[idx] = self.rng.uniform(2.5, 4.0, size=n).astype(np.float32)
+        self.gap2[idx] = self.rng.uniform(6.0, 7.5, size=n).astype(np.float32)
+
+    def reset_all(self) -> np.ndarray:
+        self._reset_indices(np.arange(self.num_envs))
+        return self._obs()
+
+    def _obs(self) -> np.ndarray:
+        obs = np.zeros((self.num_envs, self.OBS_DIM), dtype=np.float32)
+        obs[:, 0] = self.x / self.GOAL
+        obs[:, 1] = self.v / 3.0
+        obs[:, 2] = (self.gap1 - self.x) / self.GOAL
+        obs[:, 3] = (self.gap2 - self.x) / self.GOAL
+        obs[:, 4] = self.steps / float(self.MAX_STEPS)
+        obs[:, 5] = ((self.x >= self.gap1 - 0.8) & (self.x <= self.gap1)).astype(np.float32)
+        obs[:, 6] = ((self.x >= self.gap2 - 0.8) & (self.x <= self.gap2)).astype(np.float32)
+        obs[:, 7] = (self.GOAL - self.x) / self.GOAL
+        return obs
+
+    def step(self, a0: np.ndarray, p: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        self.steps += 1
+        old_x = self.x.copy()
+        rew = np.full(self.num_envs, -0.02, dtype=np.float32)
+        done = np.zeros(self.num_envs, dtype=np.bool_)
+        goal = np.zeros(self.num_envs, dtype=np.bool_)
+
+        p0 = np.clip(p[:, 0], -1.0, 1.0)
+        p1 = np.clip(p[:, 1], -1.0, 1.0)
+        p2 = np.clip(p[:, 2], -1.0, 1.0)
+
+        m0 = a0 == 0
+        m1 = a0 == 1
+        m2 = a0 == 2
+
+        # Run (a0=0): smooth small progress; falls in gaps
+        self.x[m0] += 0.6 + 0.5 * p0[m0]
+        # Hop (a0=1): clears gap1 when timed with p1 in [0.1, 0.9]
+        self.x[m1] += 1.0 + 0.7 * p1[m1]
+        # Leap (a0=2): longer jump, higher reward if clearing gap2 with p2 > 0.0
+        self.x[m2] += 1.5 + 0.8 * p2[m2]
+
+        self.v = self.x - old_x
+        rew += 0.15 * np.maximum(0.0, self.v)
+
+        # Gap failure checks: crossing gap center with wrong skill/param triggers small fall reset
+        in_g1 = (old_x < self.gap1) & (self.x >= self.gap1)
+        fail_g1 = in_g1 & ((m0) | (m1 & (p1 < -0.2)))
+        in_g2 = (old_x < self.gap2) & (self.x >= self.gap2)
+        fail_g2 = in_g2 & ((m0) | (m2 & (p2 < -0.1)))
+        fell = fail_g1 | fail_g2
+        rew[fell] -= 0.4
+        done |= fell
+
+        reached = self.x >= self.GOAL
+        rew[reached] += 2.0
+        goal |= reached
+        done |= reached | (self.steps >= self.MAX_STEPS)
+        if np.any(done):
+            self._reset_indices(np.where(done)[0])
+        return self._obs(), rew, done, goal
+
+
+def _run_one_platform_seed(task: tuple[str, int]) -> tuple[str, dict[str, float]]:
+    import torch.nn as nn
+    from torch.distributions import Categorical, Normal
+
+    torch.set_num_threads(1)
+    arm_name, seed = task
+    use_exec = arm_name == "executed_ratio_hybrid_ppo"
+
+    class _HybridNet(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.trunk = nn.Sequential(nn.Linear(8, 64), nn.Tanh(), nn.Linear(64, 64), nn.Tanh())
+            self.head0 = nn.Linear(64, 3)
+            self.mu = nn.Linear(64, 3)
+            self.log_std = nn.Parameter(torch.zeros(3))
+            self.val = nn.Linear(64, 1)
+
+        def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+            h = self.trunk(x)
+            return self.head0(h), self.mu(h), self.log_std.expand_as(self.mu(h)).exp(), self.val(h).squeeze(-1)
+
+    num_envs, num_steps, num_updates = 64, 32, 250
+    gamma, gae_lambda, clip_coef, ent_coef, vf_coef = 0.99, 0.95, 0.1, 0.01, 0.5
+    torch.manual_seed(7100 + seed)
+    np.random.seed(7100 + seed)
+    env = _PlatformHybridEnv(num_envs=num_envs, seed=7100 + seed)
+    net = _HybridNet()
+    opt = torch.optim.Adam(net.parameters(), lr=1e-3, eps=1e-5)
+
+    obs_np = env.reset_all()
+    obs_buf = torch.zeros(num_steps, num_envs, 8)
+    a0_buf = torch.zeros(num_steps, num_envs, dtype=torch.long)
+    p_buf = torch.zeros(num_steps, num_envs, 3)
+    lp0_buf = torch.zeros(num_steps, num_envs)
+    lpp_buf = torch.zeros(num_steps, num_envs, 3)
+    rew_buf = torch.zeros(num_steps, num_envs)
+    done_buf = torch.zeros(num_steps, num_envs)
+    val_buf = torch.zeros(num_steps, num_envs)
+
+    clipfracs, spur_clips = [], []
+    for _ in range(num_updates):
+        with torch.no_grad():
+            for t in range(num_steps):
+                ot = torch.from_numpy(obs_np)
+                obs_buf[t] = ot
+                l0, mu, std, v = net(ot)
+                d0, dp = Categorical(logits=l0), Normal(mu, std)
+                a0, p = d0.sample(), dp.sample()
+                a0_buf[t], p_buf[t] = a0, p
+                lp0_buf[t], lpp_buf[t] = d0.log_prob(a0), dp.log_prob(p)
+                val_buf[t] = v
+                obs_np, rew_np, done_np, _ = env.step(a0.numpy(), p.numpy())
+                rew_buf[t] = torch.from_numpy(rew_np)
+                done_buf[t] = torch.from_numpy(done_np.astype(np.float32))
+            next_v = net(torch.from_numpy(obs_np))[-1]
+            adv = torch.zeros_like(rew_buf)
+            lg = torch.zeros(num_envs)
+            for t in reversed(range(num_steps)):
+                nnt = 1.0 - done_buf[t]
+                nv = next_v if t == num_steps - 1 else val_buf[t + 1]
+                delta = rew_buf[t] + gamma * nv * nnt - val_buf[t]
+                lg = delta + gamma * gae_lambda * nnt * lg
+                adv[t] = lg
+            ret = adv + val_buf
+
+        b_obs = obs_buf.reshape(-1, 8)
+        b_a0, b_p = a0_buf.reshape(-1), p_buf.reshape(-1, 3)
+        b_lp0, b_lpp = lp0_buf.reshape(-1), lpp_buf.reshape(-1, 3)
+        b_adv, b_ret = adv.reshape(-1), ret.reshape(-1)
+        n_batch = b_obs.shape[0]
+        mb_size = n_batch // 4
+        for _ep in range(4):
+            perm = torch.randperm(n_batch)
+            for start in range(0, n_batch, mb_size):
+                idx = perm[start : start + mb_size]
+                ma = b_adv[idx]
+                ma = (ma - ma.mean()) / (ma.std() + 1e-8)
+                l0, mu, std, v = net(b_obs[idx])
+                d0, dp = Categorical(logits=l0), Normal(mu, std)
+                lr0 = d0.log_prob(b_a0[idx]) - b_lp0[idx]
+                lrp_all = dp.log_prob(b_p[idx]) - b_lpp[idx]
+                lrp_act = lrp_all.gather(1, b_a0[idx, None]).squeeze(1)
+                r_exec = torch.exp(lr0 + lrp_act)
+                r_prop = torch.exp(lr0 + lrp_all.sum(dim=-1))
+                ratio = r_exec if use_exec else r_prop
+                with torch.no_grad():
+                    clipfracs.append(((ratio - 1.0).abs() > clip_coef).float().mean().item())
+                    if not use_exec:
+                        pos_sp = (ma > 0) & (r_exec <= 1.0 + clip_coef) & (r_prop > 1.0 + clip_coef)
+                        neg_sp = (ma < 0) & (r_exec >= 1.0 - clip_coef) & (r_prop < 1.0 - clip_coef)
+                        spur_clips.append((pos_sp | neg_sp).float().mean().item())
+                    else:
+                        spur_clips.append(0.0)
+                pg = torch.max(-ma * ratio, -ma * torch.clamp(ratio, 1.0 - clip_coef, 1.0 + clip_coef)).mean()
+                ent = (d0.entropy() + dp.entropy().sum(dim=-1)).mean()
+                vl = 0.5 * ((v - b_ret[idx]) ** 2).mean()
+                loss = pg - ent_coef * ent + vf_coef * vl
+                opt.zero_grad()
+                loss.backward()
+                nn.utils.clip_grad_norm_(net.parameters(), 0.5)
+                opt.step()
+
+    eval_env = _PlatformHybridEnv(num_envs=256, seed=9300 + seed)
+    e_obs = eval_env.reset_all()
+    ep_ret = np.zeros(256, dtype=np.float64)
+    ep_goal = np.zeros(256, dtype=np.float64)
+    alive = np.ones(256, dtype=np.bool_)
+    with torch.no_grad():
+        for _t in range(eval_env.MAX_STEPS):
+            l0, mu, _, _ = net(torch.from_numpy(e_obs))
+            e_obs, r, d, g = eval_env.step(l0.argmax(dim=-1).numpy(), mu.numpy())
+            ep_ret[alive] += r[alive]
+            ep_goal[alive & g] = 1.0
+            alive &= ~d
+    return arm_name, {
+        "seed": float(seed),
+        "mean_return": float(ep_ret.mean()),
+        "goal_rate": float(ep_goal.mean()),
+        "clipfrac": float(statistics.mean(clipfracs)),
+        "spurious_inert_clipfrac": float(statistics.mean(spur_clips)),
+    }
+
+
+def _run_one_kd_noninert_boundary(task: tuple[str, int]) -> tuple[str, dict[str, float]]:
+    """Weakly-consequential non-inert boundary: +0.08 bonus when a1 matches visible lane target on a0 != 5."""
+    import torch.nn as nn
+    from torch.distributions import Categorical
+
+    torch.set_num_threads(1)
+    arm_name, seed = task
+    mask_ratio = arm_name == "misspecified_ratio_mask"
+
+    class _FactoredNet(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.trunk = nn.Sequential(nn.Linear(40, 64), nn.Tanh(), nn.Linear(64, 64), nn.Tanh())
+            self.head0 = nn.Linear(64, 6)
+            self.head1 = nn.Linear(64, 8)
+            self.val = nn.Linear(64, 1)
+
+        def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            h = self.trunk(x)
+            return self.head0(h), self.head1(h), self.val(h).squeeze(-1)
+
+    def _aug_obs(base: np.ndarray, env: _KeyDoorParamEnv) -> tuple[np.ndarray, np.ndarray]:
+        target = (env.agent_xy[:, 0] + env.agent_xy[:, 1]) % 8
+        oh = np.zeros((env.num_envs, 8), dtype=np.float32)
+        oh[np.arange(env.num_envs), target] = 1.0
+        return np.concatenate([base, oh], axis=-1), target
+
+    num_envs, num_steps, num_updates = 64, 32, 350
+    gamma, gae_lambda, clip_coef, ent_coef, vf_coef = 0.99, 0.95, 0.1, 0.02, 0.5
+    torch.manual_seed(8100 + seed)
+    np.random.seed(8100 + seed)
+    env = _KeyDoorParamEnv(num_envs=num_envs, seed=8100 + seed)
+    net = _FactoredNet()
+    opt = torch.optim.Adam(net.parameters(), lr=1e-3, eps=1e-5)
+
+    obs_base = env.reset_all()
+    obs_np, lane_t = _aug_obs(obs_base, env)
+    obs_buf = torch.zeros(num_steps, num_envs, 40)
+    a0_buf = torch.zeros(num_steps, num_envs, dtype=torch.long)
+    a1_buf = torch.zeros(num_steps, num_envs, dtype=torch.long)
+    lp0_buf = torch.zeros(num_steps, num_envs)
+    lp1_buf = torch.zeros(num_steps, num_envs)
+    rew_buf = torch.zeros(num_steps, num_envs)
+    done_buf = torch.zeros(num_steps, num_envs)
+    val_buf = torch.zeros(num_steps, num_envs)
+    act_buf = torch.zeros(num_steps, num_envs)
+
+    for _ in range(num_updates):
+        with torch.no_grad():
+            for t in range(num_steps):
+                ot = torch.from_numpy(obs_np)
+                obs_buf[t] = ot
+                l0, l1, v = net(ot)
+                d0, d1 = Categorical(logits=l0), Categorical(logits=l1)
+                a0, a1 = d0.sample(), d1.sample()
+                a0_buf[t], a1_buf[t] = a0, a1
+                lp0_buf[t], lp1_buf[t] = d0.log_prob(a0), d1.log_prob(a1)
+                val_buf[t] = v
+                act_buf[t] = (a0 == 5).float()
+                a0_n, a1_n = a0.numpy(), a1.numpy()
+                bonus = np.where((a0_n != 5) & (a1_n == lane_t), 0.08, 0.0).astype(np.float32)
+                obs_base, rew_np, done_np, _ = env.step(a0_n, a1_n)
+                obs_np, lane_t = _aug_obs(obs_base, env)
+                rew_buf[t] = torch.from_numpy(rew_np + bonus)
+                done_buf[t] = torch.from_numpy(done_np.astype(np.float32))
+            next_v = net(torch.from_numpy(obs_np))[-1]
+            adv = torch.zeros_like(rew_buf)
+            lg = torch.zeros(num_envs)
+            for t in reversed(range(num_steps)):
+                nnt = 1.0 - done_buf[t]
+                nv = next_v if t == num_steps - 1 else val_buf[t + 1]
+                delta = rew_buf[t] + gamma * nv * nnt - val_buf[t]
+                lg = delta + gamma * gae_lambda * nnt * lg
+                adv[t] = lg
+            ret = adv + val_buf
+
+        b_obs = obs_buf.reshape(-1, 40)
+        b_a0, b_a1 = a0_buf.reshape(-1), a1_buf.reshape(-1)
+        b_lp0, b_lp1 = lp0_buf.reshape(-1), lp1_buf.reshape(-1)
+        b_adv, b_ret, b_act = adv.reshape(-1), ret.reshape(-1), act_buf.reshape(-1)
+        n_batch = b_obs.shape[0]
+        mb_size = n_batch // 4
+        for _ep in range(4):
+            perm = torch.randperm(n_batch)
+            for start in range(0, n_batch, mb_size):
+                idx = perm[start : start + mb_size]
+                ma = b_adv[idx]
+                ma = (ma - ma.mean()) / (ma.std() + 1e-8)
+                l0, l1, v = net(b_obs[idx])
+                d0, d1 = Categorical(logits=l0), Categorical(logits=l1)
+                lr0 = d0.log_prob(b_a0[idx]) - b_lp0[idx]
+                lr1 = d1.log_prob(b_a1[idx]) - b_lp1[idx]
+                ratio = torch.exp(lr0 + (b_act[idx] * lr1 if mask_ratio else lr1))
+                pg = torch.max(-ma * ratio, -ma * torch.clamp(ratio, 1.0 - clip_coef, 1.0 + clip_coef)).mean()
+                ent = (d0.entropy() + d1.entropy()).mean()
+                vl = 0.5 * ((v - b_ret[idx]) ** 2).mean()
+                loss = pg - ent_coef * ent + vf_coef * vl
+                opt.zero_grad()
+                loss.backward()
+                nn.utils.clip_grad_norm_(net.parameters(), 0.5)
+                opt.step()
+
+    eval_env = _KeyDoorParamEnv(num_envs=256, seed=9400 + seed)
+    eb = eval_env.reset_all()
+    e_obs, e_lt = _aug_obs(eb, eval_env)
+    ep_ret = np.zeros(256, dtype=np.float64)
+    ep_sol = np.zeros(256, dtype=np.float64)
+    ep_lane = np.zeros(256, dtype=np.float64)
+    ep_non5 = np.zeros(256, dtype=np.float64)
+    alive = np.ones(256, dtype=np.bool_)
+    with torch.no_grad():
+        for _t in range(eval_env.MAX_STEPS):
+            l0, l1, _ = net(torch.from_numpy(e_obs))
+            a0_n, a1_n = l0.argmax(dim=-1).numpy(), l1.argmax(dim=-1).numpy()
+            non5 = alive & (a0_n != 5)
+            ep_non5[non5] += 1.0
+            ep_lane[non5 & (a1_n == e_lt)] += 1.0
+            bonus = np.where((a0_n != 5) & (a1_n == e_lt), 0.08, 0.0)
+            eb, r, d, sol = eval_env.step(a0_n, a1_n)
+            e_obs, e_lt = _aug_obs(eb, eval_env)
+            ep_ret[alive] += r[alive] + bonus[alive]
+            ep_sol[alive & sol] = 1.0
+            alive &= ~d
+    return arm_name, {
+        "seed": float(seed),
+        "mean_return": float(ep_ret.mean()),
+        "solve_rate": float(ep_sol.mean()),
+        "lane_acc": float((ep_lane / np.maximum(ep_non5, 1.0)).mean()),
+    }
+
+
+def _end_to_end_pipeline_invariance_7g523(
+    run_dir: Path, *, steps: int = 20_000_000, num_episodes: int = 256
+) -> dict[str, Any]:
+    """Verify bit-exact equality across FastCVecEnv.step, obs_v5, oracle_110, critic value, and GAE."""
+    from seven523.fastenv import FastCVecEnv
+    from seven523.policies import RandomPolicy
+    from seven523.networks import _build_card_action_tables
+
+    ckpt = find_run_checkpoint(run_dir, "F1_full", steps, 1)
+    if ckpt is None:
+        raise FileNotFoundError(f"Missing F1_full seed=1 checkpoint at steps={steps}")
+    agent, _ = load_agent(str(ckpt), device="cpu")
+    agent.eval()
+    tables = _build_card_action_tables()
+    act_elig = tables["act_suit_eligible"].numpy()
+
+    def _make_pair(seed: int) -> tuple[FastCVecEnv, FastCVecEnv]:
+        opp_a = [[RandomPolicy(seed=900 + seed), RandomPolicy(seed=900 + seed)]]
+        opp_b = [[RandomPolicy(seed=900 + seed), RandomPolicy(seed=900 + seed)]]
+        ea = FastCVecEnv(DEFAULT_RULES, learner=0, opponents=opp_a, seed=seed)
+        eb = FastCVecEnv(DEFAULT_RULES, learner=0, opponents=opp_b, seed=seed)
+        return ea, eb
+
+    exact_eps = 0
+    total_inert_steps = 0
+    rng = random.Random(20261220)
+    for ep in range(num_episodes):
+        ea, eb = _make_pair(seed=50000 + ep)
+        try:
+            obs_a, _ = ea.reset(seed=50000 + ep)
+            obs_b, _ = eb.reset(seed=50000 + ep)
+            ora_a = ea.publish_oracle().copy()
+            ora_b = eb.publish_oracle().copy()
+            ep_ok = True
+            vals_a, vals_b, rews_a, rews_b, dones_a, dones_b = [], [], [], [], [], []
+            for _step in range(120):
+                if not (np.array_equal(obs_a, obs_b) and np.array_equal(ora_a, ora_b)):
+                    ep_ok = False
+                    break
+                ma = ea.action_masks()
+                mb = eb.action_masks()
+                if not np.array_equal(ma, mb):
+                    ep_ok = False
+                    break
+                with torch.no_grad():
+                    va = float(agent.get_value(torch.from_numpy(obs_a)).squeeze(-1).item())
+                    vb = float(agent.get_value(torch.from_numpy(obs_b)).squeeze(-1).item())
+                if va != vb:
+                    ep_ok = False
+                    break
+                vals_a.append(va)
+                vals_b.append(vb)
+                lids = np.where(ma[0, :NUM_ACTIONS])[0].tolist()
+                a0 = int(rng.choice(lids))
+                # Suit head is inert whenever action is not suit-eligible OR suit_eligible mask has <=1 legal suit (wait: FastCVecEnv always has suit mask=1, so use act_suit_eligible==False for guaranteed inertness)
+                is_inert = not bool(act_elig[a0])
+                if is_inert:
+                    total_inert_steps += 1
+                    sa, sb = 0, 3
+                else:
+                    sa = sb = rng.randrange(4)
+                act_a = np.array([[a0, sa]], dtype=np.int64)
+                act_b = np.array([[a0, sb]], dtype=np.int64)
+                obs_a, rew_a, done_a, trunc_a, _ = ea.step(act_a)
+                obs_b, rew_b, done_b, trunc_b, _ = eb.step(act_b)
+                ora_a = ea.publish_oracle().copy()
+                ora_b = eb.publish_oracle().copy()
+                ra, rb = float(rew_a[0]), float(rew_b[0])
+                da = 1.0 if (bool(done_a[0]) or bool(trunc_a[0])) else 0.0
+                db = 1.0 if (bool(done_b[0]) or bool(trunc_b[0])) else 0.0
+                if ra != rb or da != db:
+                    ep_ok = False
+                    break
+                rews_a.append(ra)
+                rews_b.append(rb)
+                dones_a.append(da)
+                dones_b.append(db)
+                if da > 0.5:
+                    break
+            if ep_ok:
+                gamma, lam = 0.99, 0.95
+                gae_a, gae_b = 0.0, 0.0
+                for t in reversed(range(len(vals_a))):
+                    nv_a = 0.0 if dones_a[t] > 0.5 else (vals_a[t + 1] if t + 1 < len(vals_a) else 0.0)
+                    nv_b = 0.0 if dones_b[t] > 0.5 else (vals_b[t + 1] if t + 1 < len(vals_b) else 0.0)
+                    gae_a = (rews_a[t] + gamma * nv_a - vals_a[t]) + gamma * lam * (1.0 - dones_a[t]) * gae_a
+                    gae_b = (rews_b[t] + gamma * nv_b - vals_b[t]) + gamma * lam * (1.0 - dones_b[t]) * gae_b
+                    if gae_a != gae_b:
+                        ep_ok = False
+                        break
+            if ep_ok:
+                exact_eps += 1
+        finally:
+            ea.close()
+            eb.close()
+    return {
+        "total_episodes": num_episodes,
+        "exact_episodes": exact_eps,
+        "parity_rate": exact_eps / max(1, num_episodes),
+        "total_inert_steps_diverged_suit0_vs_suit3": total_inert_steps,
+    }
+
+
+def run_path1_v2_controls(
+    *, run_dir: Path, out_dir: Path, steps: int = 20_000_000, device_str: str = "cpu"
+) -> dict[str, Any]:
+    import multiprocessing as mp
+    from concurrent.futures import ProcessPoolExecutor
+    from tools.run_paper_tier2 import student_t_95_ci
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    ctx = mp.get_context("spawn")
+    num_seeds = 10
+
+    # 1. Frozen-batch exact enumeration
+    c_enum = out_dir / "_cache_p1v2_enum.json"
+    if c_enum.is_file():
+        enum_doc = json.loads(c_enum.read_text(encoding="utf-8"))
+    else:
+        enum_doc = _frozen_batch_exact_enumeration(run_dir, steps=steps)
+        c_enum.write_text(json.dumps(enum_doc, indent=2) + "\n", encoding="utf-8")
+
+    # 2. Matched 4-epoch clipped vs unclipped-KL 2x2
+    c_ck = out_dir / "_cache_p1v2_clip_vs_kl.json"
+    if c_ck.is_file():
+        ck_doc = json.loads(c_ck.read_text(encoding="utf-8"))
+    else:
+        tasks = [
+            (arm, s)
+            for arm in ("clipped_prop", "clipped_exec", "klpen_prop", "klpen_exec")
+            for s in range(num_seeds)
+        ]
+        raw: dict[str, list[dict[str, float]]] = {}
+        with ProcessPoolExecutor(max_workers=4, mp_context=ctx) as ex:
+            for arm, row in ex.map(_run_one_kd_clip_vs_klpen, tasks):
+                raw.setdefault(arm, []).append(row)
+        for rows in raw.values():
+            rows.sort(key=lambda r: r["seed"])
+        arms_s = {
+            arm: {
+                "return_t95": student_t_95_ci([r["mean_return"] for r in rows]),
+                "solve_t95": student_t_95_ci([r["solve_rate"] for r in rows]),
+                "kl_exec_mean": statistics.mean(r["kl_exec"] for r in rows),
+                "clipfrac_mean": statistics.mean(r["clipfrac"] for r in rows),
+                "spurious_inert_clipfrac_mean": statistics.mean(r["spurious_inert_clipfrac"] for r in rows),
+            }
+            for arm, rows in raw.items()
+        }
+        d_clip_ret = [e["mean_return"] - p["mean_return"] for e, p in zip(raw["clipped_exec"], raw["clipped_prop"])]
+        d_kl_ret = [e["mean_return"] - p["mean_return"] for e, p in zip(raw["klpen_exec"], raw["klpen_prop"])]
+        d_clip_sol = [e["solve_rate"] - p["solve_rate"] for e, p in zip(raw["clipped_exec"], raw["clipped_prop"])]
+        d_kl_sol = [e["solve_rate"] - p["solve_rate"] for e, p in zip(raw["klpen_exec"], raw["klpen_prop"])]
+        ck_doc = {
+            "arms": arms_s,
+            "paired_contrasts": {
+                "clipped_exec_minus_prop_return": student_t_95_ci(d_clip_ret),
+                "clipped_exec_minus_prop_solve": student_t_95_ci(d_clip_sol),
+                "klpen_exec_minus_prop_return": student_t_95_ci(d_kl_ret),
+                "klpen_exec_minus_prop_solve": student_t_95_ci(d_kl_sol),
+                "interaction_return": student_t_95_ci([c - k for c, k in zip(d_clip_ret, d_kl_ret)]),
+                "interaction_solve": student_t_95_ci([c - k for c, k in zip(d_clip_sol, d_kl_sol)]),
+            },
+        }
+        c_ck.write_text(json.dumps(ck_doc, indent=2) + "\n", encoding="utf-8")
+        print("[p1v2] clip_vs_klpen 40 runs complete.", flush=True)
+
+    # 3. Quotient branch-balanced reference-KL + tied-payoff check
+    c_qb = out_dir / "_cache_p1v2_qbal.json"
+    if c_qb.is_file():
+        qb_doc = json.loads(c_qb.read_text(encoding="utf-8"))
+    else:
+        tasks = [
+            (arm, s)
+            for arm in ("canonical_quotient_ppo", "canonical_quotient_bal_kl", "canonical_quotient_nomult", "ratio_mask_only")
+            for s in range(num_seeds)
+        ]
+        raw = {}
+        with ProcessPoolExecutor(max_workers=4, mp_context=ctx) as ex:
+            for arm, row in ex.map(_run_one_kd_quotient_bal, tasks):
+                raw.setdefault(arm, []).append(row)
+        for rows in raw.values():
+            rows.sort(key=lambda r: r["seed"])
+        arms_s = {
+            arm: {
+                "return_t95": student_t_95_ci([r["mean_return"] for r in rows]),
+                "solve_t95": student_t_95_ci([r["solve_rate"] for r in rows]),
+            }
+            for arm, rows in raw.items()
+        }
+        def _pair(a: str, b: str, key: str) -> dict[str, Any]:
+            return student_t_95_ci([x[key] - y[key] for x, y in zip(raw[a], raw[b])])
+        qb_doc = {
+            "arms": arms_s,
+            "direct_contrasts": {
+                "bal_kl_minus_standard_return": _pair("canonical_quotient_bal_kl", "canonical_quotient_ppo", "mean_return"),
+                "bal_kl_minus_standard_solve": _pair("canonical_quotient_bal_kl", "canonical_quotient_ppo", "solve_rate"),
+                "nomult_minus_standard_return": _pair("canonical_quotient_nomult", "canonical_quotient_ppo", "mean_return"),
+                "nomult_minus_standard_solve": _pair("canonical_quotient_nomult", "canonical_quotient_ppo", "solve_rate"),
+                "bal_kl_minus_nomult_return": _pair("canonical_quotient_bal_kl", "canonical_quotient_nomult", "mean_return"),
+                "bal_kl_minus_nomult_solve": _pair("canonical_quotient_bal_kl", "canonical_quotient_nomult", "solve_rate"),
+                "bal_kl_minus_ratio_mask_return": _pair("canonical_quotient_bal_kl", "ratio_mask_only", "mean_return"),
+                "bal_kl_minus_ratio_mask_solve": _pair("canonical_quotient_bal_kl", "ratio_mask_only", "solve_rate"),
+            },
+            "tied_payoff_bandit": _tied_payoff_branch_mass_check(num_seeds=10),
+        }
+        c_qb.write_text(json.dumps(qb_doc, indent=2) + "\n", encoding="utf-8")
+        print("[p1v2] quotient_bal_kl 40 runs + tied-payoff check complete.", flush=True)
+
+    # 4. PlatformHybridEnv + non-inert boundary
+    c_pb = out_dir / "_cache_p1v2_platform_boundary.json"
+    if c_pb.is_file():
+        pb_doc = json.loads(c_pb.read_text(encoding="utf-8"))
+    else:
+        pt_tasks = [(arm, s) for arm in ("unmasked_hybrid_ppo", "executed_ratio_hybrid_ppo") for s in range(num_seeds)]
+        pt_raw: dict[str, list[dict[str, float]]] = {}
+        with ProcessPoolExecutor(max_workers=4, mp_context=ctx) as ex:
+            for arm, row in ex.map(_run_one_platform_seed, pt_tasks):
+                pt_raw.setdefault(arm, []).append(row)
+        for rows in pt_raw.values():
+            rows.sort(key=lambda r: r["seed"])
+
+        ni_tasks = [(arm, s) for arm in ("unmasked_ppo", "misspecified_ratio_mask") for s in range(num_seeds)]
+        ni_raw: dict[str, list[dict[str, float]]] = {}
+        with ProcessPoolExecutor(max_workers=4, mp_context=ctx) as ex:
+            for arm, row in ex.map(_run_one_kd_noninert_boundary, ni_tasks):
+                ni_raw.setdefault(arm, []).append(row)
+        for rows in ni_raw.values():
+            rows.sort(key=lambda r: r["seed"])
+
+        pb_doc = {
+            "platform_hybrid": {
+                "arms": {
+                    arm: {
+                        "return_t95": student_t_95_ci([r["mean_return"] for r in rows]),
+                        "goal_t95": student_t_95_ci([r["goal_rate"] for r in rows]),
+                        "clipfrac_mean": statistics.mean(r["clipfrac"] for r in rows),
+                        "spurious_inert_clipfrac_mean": statistics.mean(r["spurious_inert_clipfrac"] for r in rows),
+                    }
+                    for arm, rows in pt_raw.items()
+                },
+                "exec_minus_unmasked_return": student_t_95_ci([e["mean_return"] - u["mean_return"] for e, u in zip(pt_raw["executed_ratio_hybrid_ppo"], pt_raw["unmasked_hybrid_ppo"])]),
+                "exec_minus_unmasked_goal": student_t_95_ci([e["goal_rate"] - u["goal_rate"] for e, u in zip(pt_raw["executed_ratio_hybrid_ppo"], pt_raw["unmasked_hybrid_ppo"])]),
+            },
+            "noninert_boundary": {
+                "arms": {
+                    arm: {
+                        "return_t95": student_t_95_ci([r["mean_return"] for r in rows]),
+                        "solve_t95": student_t_95_ci([r["solve_rate"] for r in rows]),
+                        "lane_acc_t95": student_t_95_ci([r["lane_acc"] for r in rows]),
+                    }
+                    for arm, rows in ni_raw.items()
+                },
+                "misspec_minus_unmasked_return": student_t_95_ci([m["mean_return"] - u["mean_return"] for m, u in zip(ni_raw["misspecified_ratio_mask"], ni_raw["unmasked_ppo"])]),
+                "misspec_minus_unmasked_solve": student_t_95_ci([m["solve_rate"] - u["solve_rate"] for m, u in zip(ni_raw["misspecified_ratio_mask"], ni_raw["unmasked_ppo"])]),
+                "misspec_minus_unmasked_lane_acc": student_t_95_ci([m["lane_acc"] - u["lane_acc"] for m, u in zip(ni_raw["misspecified_ratio_mask"], ni_raw["unmasked_ppo"])]),
+            },
+        }
+        c_pb.write_text(json.dumps(pb_doc, indent=2) + "\n", encoding="utf-8")
+        print("[p1v2] platform_hybrid + noninert_boundary 40 runs complete.", flush=True)
+
+    # 5. End-to-end 7g523 pipeline invariance audit
+    e2e = _end_to_end_pipeline_invariance_7g523(run_dir, steps=steps, num_episodes=256)
+    print(f"[p1v2] 7g523 end-to-end invariance: {e2e['exact_episodes']}/{e2e['total_episodes']}", flush=True)
+
+    doc = {
+        "frozen_batch_exact_enumeration": enum_doc,
+        "matched_multiepoch_clip_vs_unclip": ck_doc,
+        "quotient_bal_kl_and_tied_payoff": qb_doc,
+        "platform_and_noninert_boundary": pb_doc,
+        "end_to_end_pipeline_invariance_7g523": e2e,
+    }
+    (out_dir / "path1_v2_controls.json").write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+
+    s7m = enum_doc["seven523_a3_frozen_batch"]["mean"]
+    kdm = enum_doc["keydoor_frozen_batch"]["pooled_epochs_1_3"]
+    ckp = ck_doc["paired_contrasts"]
+    qdc = qb_doc["direct_contrasts"]
+    tp = qb_doc["tied_payoff_bandit"]
+    ph = pb_doc["platform_hybrid"]
+    nb = pb_doc["noninert_boundary"]
+    lines = [
+        "# Path 1 v2 Controls Summary",
+        "",
+        "## 1. Frozen-Batch Exact Enumeration",
+        f"- 7g523 A3 (3 seeds, 512 steps): Jensen gap={s7m['jensen_gap']:+.5f}, cos(marg,exec)={s7m['cos_marg_vs_exec']:.4f}, relL2(marg,exec)={s7m['rel_l2_marg_vs_exec']:.3f}, relL2(samp,marg)={s7m['rel_l2_samp_vs_marg']:.3f}",
+        f"- KeyDoor (5 seeds, epochs 1-3): Jensen gap={kdm['jensen_gap']:+.5f}, cos(marg,exec)={kdm['cos_marg_vs_exec']:.4f}, relL2(marg,exec)={kdm['rel_l2_marg_vs_exec']:.3f}, relL2(samp,marg)={kdm['rel_l2_samp_vs_marg']:.3f}",
+        "",
+        "## 2. Matched 4-Epoch Clipped vs. Unclipped-KL 2x2 (KeyDoor, 10 seeds)",
+        f"- clipped_exec - clipped_prop: ret={ckp['clipped_exec_minus_prop_return']['mean']:+.3f} [{ckp['clipped_exec_minus_prop_return']['ci_low']:+.3f}, {ckp['clipped_exec_minus_prop_return']['ci_high']:+.3f}], solve={100*ckp['clipped_exec_minus_prop_solve']['mean']:+.1f} pp",
+        f"- klpen_exec - klpen_prop: ret={ckp['klpen_exec_minus_prop_return']['mean']:+.3f} [{ckp['klpen_exec_minus_prop_return']['ci_low']:+.3f}, {ckp['klpen_exec_minus_prop_return']['ci_high']:+.3f}], solve={100*ckp['klpen_exec_minus_prop_solve']['mean']:+.1f} pp",
+        f"- Interaction: ret={ckp['interaction_return']['mean']:+.3f} [{ckp['interaction_return']['ci_low']:+.3f}, {ckp['interaction_return']['ci_high']:+.3f}]",
+        "",
+        "## 3. Quotient Branch-Balanced Reference-KL (KeyDoor, 10 seeds)",
+        f"- bal_kl - standard: ret={qdc['bal_kl_minus_standard_return']['mean']:+.3f} [{qdc['bal_kl_minus_standard_return']['ci_low']:+.3f}, {qdc['bal_kl_minus_standard_return']['ci_high']:+.3f}], solve={100*qdc['bal_kl_minus_standard_solve']['mean']:+.1f} pp",
+        f"- nomult - standard: ret={qdc['nomult_minus_standard_return']['mean']:+.3f} [{qdc['nomult_minus_standard_return']['ci_low']:+.3f}, {qdc['nomult_minus_standard_return']['ci_high']:+.3f}], solve={100*qdc['nomult_minus_standard_solve']['mean']:+.1f} pp",
+        f"- bal_kl - nomult: ret={qdc['bal_kl_minus_nomult_return']['mean']:+.3f} [{qdc['bal_kl_minus_nomult_return']['ci_low']:+.3f}, {qdc['bal_kl_minus_nomult_return']['ci_high']:+.3f}], solve={100*qdc['bal_kl_minus_nomult_solve']['mean']:+.1f} pp",
+        f"- Tied-payoff P(a0=5): standard={100*tp['standard']['mean']:.1f}%, bal_kl={100*tp['bal_kl']['mean']:.1f}%, nomult={100*tp['nomult']['mean']:.1f}%",
+        "",
+        "## 4. PlatformHybridEnv & Non-Inert Boundary (10 seeds)",
+        f"- Platform exec - unmasked: ret={ph['exec_minus_unmasked_return']['mean']:+.3f} [{ph['exec_minus_unmasked_return']['ci_low']:+.3f}, {ph['exec_minus_unmasked_return']['ci_high']:+.3f}], goal={100*ph['exec_minus_unmasked_goal']['mean']:+.1f} pp",
+        f"- Non-inert misspec - unmasked: ret={nb['misspec_minus_unmasked_return']['mean']:+.3f} [{nb['misspec_minus_unmasked_return']['ci_low']:+.3f}, {nb['misspec_minus_unmasked_return']['ci_high']:+.3f}], lane_acc={100*nb['misspec_minus_unmasked_lane_acc']['mean']:+.1f} pp",
+        "",
+        f"## 5. End-to-End 7g523 Pipeline Invariance: {e2e['exact_episodes']}/{e2e['total_episodes']} ({100*e2e['parity_rate']:.2f}%, {e2e['total_inert_steps_diverged_suit0_vs_suit3']} inert steps diverged)",
+    ]
+    (out_dir / "path1_v2_controls.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
     return doc
 
 
