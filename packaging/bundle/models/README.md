@@ -1,8 +1,8 @@
 # Bundled Universal `.npz` Models
 
-All 6 shipped opponents are **pure-NumPy torch-free universal `(N, H)` models** (`universal_nh_v1`, fp16 quantized, ~`4.0 MiB` each) supporting any table size from `2–10` players and `5–27` cards. No `random` bot is exported in the bundle.
+All 6 shipped opponents are **pure-NumPy torch-free universal `(N, H)` models** (`universal_nh_v1`, fp16 quantized, ~`4.0 MiB` each; Web/Desktop UI limits tables to `2–4` players and `5–9` cards). No `random` bot is exported in the bundle.
 
-Ratings are jointly calibrated on `2×7` via Probit-MLE (`16,800` seat-swapped CRN games, `beta=100.0`, anchored against internal calibration references `random=0.0` and `F1_40m=265.35`; see [final_6rung_calibration.json](file:///home/amas/.local/src/7g523/artifacts/paper/e6_universal_ladder/final_6rung_calibration.json)).
+Ratings are jointly calibrated on `2×7` via Probit-MLE (`16,800` seat-swapped CRN games, `beta=100.0`, anchored against internal calibration references `random=0.0` and `F1_40m=265.35`; see [final_6rung_calibration.json](../../../artifacts/paper/e6_universal_ladder/final_6rung_calibration.json)).
 
 | File | ID | Label | Steps | `μ` (2×7) | Role |
 |---|---|---|---:|---:|---|
