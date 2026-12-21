@@ -45,6 +45,8 @@ from ..placement import (
     FAST_RANK_PRESETS,
     RANK_TIERS,
     RANK_WINDOW_SIZE,
+    SIGMA_FLOOR,
+    SIGMA_MAX,
     FastRankConfig,
     FastRankSession,
     Opponent,
@@ -1030,7 +1032,19 @@ class TableSession:
         else:
             preset = "single" if games in (None, 1) else "quick"
 
-        use_prior = bool(request.get("use_prior", self.prior is not None))
+        raw_use_prior = request.get("use_prior")
+        if raw_use_prior is not None:
+            use_prior = bool(raw_use_prior)
+            self.profile_store.set_preferences(use_prior=use_prior)
+        else:
+            saved_pref = (self.profile_store.to_dict().get("preferences") or {}).get(
+                "use_prior"
+            )
+            use_prior = (
+                bool(saved_pref)
+                if isinstance(saved_pref, bool)
+                else (self.prior is not None)
+            )
         if use_prior and self.prior is None:
             use_prior = False
 
@@ -1047,26 +1061,27 @@ class TableSession:
                     raise WebError("排位池含 .npz 对手，需要 numpy 推理运行时")
 
         prior_mu = 145.0
-        prior_sigma = 100.0
+        prior_sigma = SIGMA_MAX
         prior_games = 0
         seat_start = 0
         continued = False
         last_opponent_id: str | None = None
         last_soft_score: float | None = None
-        initial_obs: list[tuple[float, float]] = []
-        initial_traj_mus: list[float] = []
         if bool(request.get("continue_career", False)):
             prof = self.profile_store.to_dict()
             cr = prof.get("current_rank")
             if isinstance(request.get("continue_mu"), (int, float)):
                 prior_mu = float(request["continue_mu"])
                 raw_sd = request.get("continue_sigma")
-                base_sd = float(raw_sd) if isinstance(raw_sd, (int, float)) else 30.0
-                prior_sigma = max(18.0, min(100.0, base_sd))
+                base_sd = float(raw_sd) if isinstance(raw_sd, (int, float)) else 36.0
+                prior_sigma = max(SIGMA_FLOOR, min(SIGMA_MAX, base_sd))
                 prior_games = int(cr.get("games_played") or 0) if isinstance(cr, Mapping) else 0
                 seat_start = prior_games % 2
                 continued = True
             elif isinstance(cr, Mapping) and isinstance(cr.get("mu"), (int, float)):
+                prior_mu = float(cr["mu"])
+                base_sd = float(cr.get("sigma") or 36.0)
+                prior_sigma = max(SIGMA_FLOOR, min(SIGMA_MAX, base_sd))
                 prior_games = int(cr.get("games_played") or 0)
                 seat_start = prior_games % 2
                 last_opp = cr.get("last_opponent_id")
@@ -1074,33 +1089,6 @@ class TableSession:
                 raw_y = cr.get("last_soft_score")
                 last_soft_score = float(raw_y) if isinstance(raw_y, (int, float)) else None
                 continued = True
-                parsed_obs = [
-                    (float(x["opp_mu"]), float(x["y"]))
-                    for x in (cr.get("recent_obs") or [])
-                    if isinstance(x, Mapping)
-                    and isinstance(x.get("opp_mu"), (int, float))
-                    and isinstance(x.get("y"), (int, float))
-                ][-RANK_WINDOW_SIZE:]
-                parsed_trajs = [
-                    float(v)
-                    for v in (cr.get("recent_traj_mus") or [])
-                    if isinstance(v, (int, float))
-                ][-RANK_WINDOW_SIZE:]
-                if parsed_obs and (
-                    len(parsed_obs) >= prior_games or len(parsed_obs) >= RANK_WINDOW_SIZE
-                ):
-                    # Exact fixed-size sliding window: fit directly on the last
-                    # RANK_WINDOW_SIZE games with the neutral base prior so old
-                    # history ages out cleanly.
-                    prior_mu = 145.0
-                    prior_sigma = 100.0
-                    initial_obs = parsed_obs
-                    if use_prior:
-                        initial_traj_mus = parsed_trajs
-                else:
-                    prior_mu = float(cr["mu"])
-                    base_sd = float(cr.get("sigma") or 32.0)
-                    prior_sigma = max(18.0, min(100.0, base_sd))
 
         # Rank mode always draws a fresh random seed; user-supplied seeds are ignored.
         seed = self.rng.randrange(1 << 32)
@@ -1115,8 +1103,6 @@ class TableSession:
             last_opponent_id=last_opponent_id,
             last_soft_score=last_soft_score,
             window_size=RANK_WINDOW_SIZE,
-            initial_obs=initial_obs,
-            initial_traj_mus=initial_traj_mus,
         )
         self.mode = "ranking"
         self.show_estimate = False
@@ -1689,6 +1675,12 @@ class TableSession:
             if action == "set_name":
                 doc = self.profile_store.set_player_name(str(request.get("player_name") or ""))
                 return self._profile_with_career_records(doc)
+            if action == "set_prefs":
+                raw_up = request.get("use_prior")
+                doc = self.profile_store.set_preferences(
+                    use_prior=bool(raw_up) if isinstance(raw_up, bool) else None
+                )
+                return self._profile_with_career_records(doc)
             if action == "sync":
                 client_doc = request.get("profile")
                 if isinstance(client_doc, Mapping):
@@ -1705,7 +1697,7 @@ class TableSession:
                         mu=float(h["mu"]),
                         sigma=float(h["sigma"]),
                         ci_half_width=float(h["ci_half_width"]),
-                        games_played=int(h["n"]),
+                        games_played=int(h.get("total_career_games") or h["n"]),
                         label=str(request.get("label") or ""),
                         preset=str(rep.get("preset") or "quick"),
                         wins=int(h["wins"]),
@@ -2150,6 +2142,8 @@ class _FastRankDriver:
                     "prior_sigma": float(session.sigma),
                     "prior_games": int(session.config.prior_games + len(session.records)),
                     "scale": float(session.config.scale),
+                    "process_noise": float(session.config.process_noise),
+                    "sigma_floor": float(session.config.sigma_floor),
                     "z": float(session.config.z),
                     "started_at": datetime.now().isoformat(timespec="seconds"),
                 }

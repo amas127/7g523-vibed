@@ -20,7 +20,14 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from ..placement.fast_rank import RANK_WINDOW_SIZE, fit_fast_rank, tier_for_mu
+from ..placement.fast_rank import (
+    DEFAULT_RANK_SCALE,
+    PROCESS_NOISE_SIGMA,
+    RANK_WINDOW_SIZE,
+    SIGMA_FLOOR,
+    tier_for_mu,
+    update_fast_rank,
+)
 
 __all__ = [
     "ACCOUNTS_SCHEMA",
@@ -142,6 +149,7 @@ def _empty_doc() -> dict[str, Any]:
         "saved_scores": [],
         "recent_traces": [],
         "pending_ranked_game": None,
+        "preferences": {},
     }
 
 
@@ -357,6 +365,11 @@ class ProfileStore:
                 if isinstance(raw.get("pending_ranked_game"), Mapping)
                 else None
             )
+            if isinstance(raw.get("preferences"), Mapping):
+                prefs: dict[str, Any] = {}
+                if isinstance(raw["preferences"].get("use_prior"), bool):
+                    prefs["use_prior"] = bool(raw["preferences"]["use_prior"])
+                base["preferences"] = prefs
             _backfill_by_players(base["stats"], base["recent_traces"])
             return base
         except Exception:
@@ -416,6 +429,11 @@ class ProfileStore:
                         for x in other_doc["recent_traces"][:_MAX_RECENT_TRACES]
                         if isinstance(x, Mapping)
                     ]
+                if isinstance(other_doc.get("preferences"), Mapping):
+                    prefs = {}
+                    if isinstance(other_doc["preferences"].get("use_prior"), bool):
+                        prefs["use_prior"] = bool(other_doc["preferences"]["use_prior"])
+                    base["preferences"] = prefs
                 _backfill_by_players(base["stats"], base["recent_traces"])
             if player_name:
                 base["player_name"] = str(player_name).strip()[:24] or base["player_name"]
@@ -430,6 +448,15 @@ class ProfileStore:
             cleaned = "牌桌挑战者"
         with self._lock:
             self._doc["player_name"] = cleaned
+            self._save()
+            return self.to_dict()
+
+    def set_preferences(self, *, use_prior: bool | None = None) -> dict[str, Any]:
+        with self._lock:
+            prefs = dict(self._doc.get("preferences") or {})
+            if use_prior is not None:
+                prefs["use_prior"] = bool(use_prior)
+            self._doc["preferences"] = prefs
             self._save()
             return self.to_dict()
 
@@ -688,12 +715,13 @@ class ProfileStore:
                     if isinstance(v, (int, float))
                 ]
             if latest_obs is not None:
-                recent_obs.append(
-                    {
-                        "opp_mu": round(float(latest_obs[0]), 2),
-                        "y": round(float(latest_obs[1]), 4),
-                    }
-                )
+                obs_entry: dict[str, Any] = {
+                    "opp_mu": round(float(latest_obs[0]), 2),
+                    "y": round(float(latest_obs[1]), 4),
+                }
+                if latest_traj_mu is not None:
+                    obs_entry["traj_mu"] = round(float(latest_traj_mu), 2)
+                recent_obs.append(obs_entry)
             if latest_traj_mu is not None:
                 recent_traj_mus.append(round(float(latest_traj_mu), 2))
             recent_obs = recent_obs[-RANK_WINDOW_SIZE:]
@@ -844,15 +872,27 @@ class ProfileStore:
             prior_mu = float(pending.get("prior_mu") or 145.0)
             prior_sigma = float(pending.get("prior_sigma") or 100.0)
             prior_games = int(pending.get("prior_games") or 0)
-            scale = float(pending.get("scale") or 65.0)
+            scale = float(pending.get("scale") or DEFAULT_RANK_SCALE)
+            process_noise = float(
+                pending.get("process_noise")
+                if pending.get("process_noise") is not None
+                else PROCESS_NOISE_SIGMA
+            )
+            sigma_floor = float(pending.get("sigma_floor") or SIGMA_FLOOR)
             z = float(pending.get("z") or 1.96)
 
             forfeit_scores = [0, total_points] if seat == 0 else [total_points, 0]
-            mu_after, sigma_after = fit_fast_rank(
-                [(opp_mu, 0.0)],
-                prior_mu=prior_mu,
-                prior_sigma=prior_sigma,
+            mu_after, sigma_after = update_fast_rank(
+                prior_mu,
+                prior_sigma,
+                opp_mu,
+                0,
+                total_points,
+                career_games=prior_games,
                 scale=scale,
+                process_noise=process_noise,
+                sigma_floor=sigma_floor,
+                forfeited=True,
             )
             self.record_game_outcome(
                 won=False,

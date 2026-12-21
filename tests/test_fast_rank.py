@@ -7,13 +7,17 @@ from pathlib import Path
 import pytest
 
 from seven523.placement import (
+    DEFAULT_RANK_SCALE,
+    PLACEMENT_TRACE_GAMES,
     FastRankConfig,
     FastRankSession,
     Opponent,
     fit_fast_rank,
+    margin_info_weight,
     select_fast_opponent,
     soft_outcome,
     tier_for_mu,
+    update_fast_rank,
 )
 from seven523.web.profile import ACHIEVEMENTS, ProfileStore
 
@@ -353,7 +357,7 @@ def test_select_fast_opponent_prefers_closer_allows_nearby_mismatch() -> None:
     assert counts["lv2"] < 25
 
 
-def test_fast_rank_sliding_window_drops_old_history(tmp_path: Path) -> None:
+def test_fast_rank_smooth_aging_forgets_old_history(tmp_path: Path) -> None:
     from seven523.placement import RANK_WINDOW_SIZE
 
     assert RANK_WINDOW_SIZE == 20
@@ -380,46 +384,21 @@ def test_fast_rank_sliding_window_drops_old_history(tmp_path: Path) -> None:
         sched = sess_a.next_game()
         assert sched is not None
         scores = (75, 25) if sched.seat == 0 else (25, 75)
-        sess_a.commit_game(
+        rec = sess_a.commit_game(
             sched,
             scores=scores,
             trace={"final_scores": list(scores)},
             trace_path=tmp_path / "win_a" / f"g{i}.json",
         )
+        # Online Glicko filter: every win strictly increases rank (zero eviction dips).
+        assert rec.delta_mu > 0.0
 
-    # Player B has NO old losses and plays the exact same 20 wins vs lv6.
-    cfg_b = FastRankConfig.from_preset(
-        "single",
-        games=RANK_WINDOW_SIZE,
-        window_size=RANK_WINDOW_SIZE,
-    )
-    sess_b = FastRankSession(
-        opponents=(Opponent("lv6", 265.4, spec="random"),),
-        anchors={},
-        directory=tmp_path / "win_b",
-        session_id="win_b",
-        config=cfg_b,
-        rng=random.Random(1),
-    )
-    sess_b.begin()
-    sess_b._allow_early_stop = False
-    for i in range(RANK_WINDOW_SIZE):
-        sched = sess_b.next_game()
-        assert sched is not None
-        scores = (75, 25) if sched.seat == 0 else (25, 75)
-        sess_b.commit_game(
-            sched,
-            scores=scores,
-            trace={"final_scores": list(scores)},
-            trace_path=tmp_path / "win_b" / f"g{i}.json",
-        )
-
-    # Old losses completely aged out: Player A matches Player B's rating!
-    assert sess_a.mu == pytest.approx(sess_b.mu, abs=1e-4)
-    assert sess_a.sigma == pytest.approx(sess_b.sigma, abs=1e-4)
+    # Smooth process-noise aging lets an improving player recover from 20 old losses
+    # all the way into Legend (> 275.0) without any hard FIFO eviction shocks.
     assert sess_a.mu > 275.0
+    assert sess_a.sigma < 45.0
 
-    # ProfileStore caps persisted recent_obs to RANK_WINDOW_SIZE.
+    # ProfileStore caps persisted recent_obs audit log to RANK_WINDOW_SIZE.
     store = ProfileStore(tmp_path / "prof.json")
     for idx in range(RANK_WINDOW_SIZE + 5):
         store.update_career_rank(
@@ -433,6 +412,205 @@ def test_fast_rank_sliding_window_drops_old_history(tmp_path: Path) -> None:
     assert len(saved_obs) == RANK_WINDOW_SIZE
     assert saved_obs[0]["opp_mu"] == pytest.approx(205.0)
     assert saved_obs[-1]["opp_mu"] == pytest.approx(200.0 + RANK_WINDOW_SIZE + 4)
+
+
+def test_online_glicko_strict_sign_monotonicity_and_margins() -> None:
+    assert DEFAULT_RANK_SCALE == pytest.approx(83.0)
+
+    # 1. Fixed state: blowout win > close win > draw > close loss > 0:100 loss,
+    #    with strict sign guarantees across weak, equal, and strong opponents.
+    for cur_mu in (60.0, 145.0, 230.0, 285.0):
+        for opp_mu in (81.4, 188.9, 256.7):
+            mu_100, _ = update_fast_rank(cur_mu, 35.0, opp_mu, 100, 0, career_games=10)
+            mu_55, _ = update_fast_rank(cur_mu, 35.0, opp_mu, 55, 45, career_games=10)
+            mu_50, _ = update_fast_rank(cur_mu, 35.0, opp_mu, 50, 50, career_games=10)
+            mu_45, _ = update_fast_rank(cur_mu, 35.0, opp_mu, 45, 55, career_games=10)
+            mu_0, _ = update_fast_rank(cur_mu, 35.0, opp_mu, 0, 100, career_games=10)
+
+            assert mu_100 > mu_55 > cur_mu
+            assert cur_mu > mu_45 > mu_0
+            if opp_mu > cur_mu + 1e-6:
+                assert mu_50 > cur_mu
+            elif opp_mu < cur_mu - 1e-6:
+                assert mu_50 < cur_mu
+
+    # 2. Extreme deal luck (±1.0) and extreme placement traj_mu still NEVER invert
+    #    a win into a loss or a 0:100 loss into a gain (even on Game 1!).
+    for cg in (0, 2, 10):
+        for luck in (-1.0, 0.0, 1.0):
+            for traj in (None, 10.0, 260.0):
+                mu_win, _ = update_fast_rank(
+                    230.0, 40.0, 142.0, 55, 45,
+                    career_games=cg, deal_luck=luck, traj_mu=traj,
+                )
+                mu_loss, _ = update_fast_rank(
+                    180.0, 40.0, 256.7, 0, 100,
+                    career_games=cg, deal_luck=luck, traj_mu=traj,
+                )
+                assert mu_win > 230.0
+                assert mu_loss < 180.0
+
+    # 3. Bad deal boosts wins & cushions losses compared to good deal,
+    #    while forfeit disables deal luck completely.
+    w_win_bad = margin_info_weight(65, 35, deal_luck=-0.8)
+    w_win_good = margin_info_weight(65, 35, deal_luck=+0.8)
+    assert w_win_bad > w_win_good > 0.0
+
+    w_loss_bad = margin_info_weight(35, 65, deal_luck=-0.8)
+    w_loss_good = margin_info_weight(35, 65, deal_luck=+0.8)
+    assert 0.0 < w_loss_bad < w_loss_good
+
+    w_forfeit_bad = margin_info_weight(0, 100, deal_luck=-0.8, forfeited=True)
+    w_forfeit_zero = margin_info_weight(0, 100, deal_luck=0.0, forfeited=True)
+    assert w_forfeit_bad == pytest.approx(w_forfeit_zero)
+
+
+def test_placement_only_trajectory_prior_fades_to_zero() -> None:
+    # During cold-start placement (career_games == 0), strong trajectory boosts wins
+    # and cushions losses without ever flipping the sign.
+    mu_win_good, _ = update_fast_rank(
+        145.0, 100.0, 188.9, 55, 45, career_games=0, traj_mu=245.0
+    )
+    mu_win_bad, _ = update_fast_rank(
+        145.0, 100.0, 188.9, 55, 45, career_games=0, traj_mu=30.0
+    )
+    assert mu_win_good > mu_win_bad > 145.0
+
+    mu_loss_strong, _ = update_fast_rank(
+        145.0, 100.0, 188.9, 40, 60, career_games=0, traj_mu=245.0
+    )
+    mu_loss_weak, _ = update_fast_rank(
+        145.0, 100.0, 188.9, 40, 60, career_games=0, traj_mu=30.0
+    )
+    assert mu_loss_weak < mu_loss_strong < 145.0
+
+    # Once career_games >= PLACEMENT_TRACE_GAMES, traj_mu has exact zero effect.
+    mu_post_low, sd_post_low = update_fast_rank(
+        220.0, 35.0, 230.4, 70, 30,
+        career_games=PLACEMENT_TRACE_GAMES, traj_mu=10.0,
+    )
+    mu_post_high, sd_post_high = update_fast_rank(
+        220.0, 35.0, 230.4, 70, 30,
+        career_games=PLACEMENT_TRACE_GAMES, traj_mu=260.0,
+    )
+    mu_post_none, sd_post_none = update_fast_rank(
+        220.0, 35.0, 230.4, 70, 30,
+        career_games=PLACEMENT_TRACE_GAMES, traj_mu=None,
+    )
+    assert mu_post_low == pytest.approx(mu_post_none, abs=1e-12)
+    assert mu_post_high == pytest.approx(mu_post_none, abs=1e-12)
+    assert sd_post_low == pytest.approx(sd_post_none, abs=1e-12)
+    assert sd_post_high == pytest.approx(sd_post_none, abs=1e-12)
+
+
+def test_long_career_continuation_and_save_snapshot_preserves_games(tmp_path: Path) -> None:
+    from seven523.web.table import TableSession, WebConfig
+
+    manifest_path = tmp_path / "manifest.json"
+    import json
+
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "rules_id": "2e36dbea44893696",
+                "anchors": [{"id": "lv0", "mu": 0.0}],
+                "levels": {
+                    "lv0": 0.0,
+                    "lv3": 188.9,
+                    "lv4": 230.4,
+                    "lv5": 248.0,
+                    "lv6": 256.7,
+                },
+                "subjects": [
+                    {"id": "lv0", "spec": "random", "mu": 0.0, "sigma": 0.0},
+                    {"id": "lv3", "spec": "random", "mu": 188.9, "sigma": 3.4},
+                    {"id": "lv4", "spec": "random", "mu": 230.4, "sigma": 3.8},
+                    {"id": "lv5", "spec": "random", "mu": 248.0, "sigma": 4.0},
+                    {"id": "lv6", "spec": "random", "mu": 256.7, "sigma": 4.2},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    table = TableSession.from_config(
+        WebConfig(
+            manifest=manifest_path,
+            sessions_dir=tmp_path / "ranked",
+            free_traces_dir=tmp_path / "free",
+            profile_path=tmp_path / "profile.json",
+            seed=7,
+        )
+    )
+    # Play 25 single-game continued sessions + save snapshots periodically:
+    # verify zero sign inversions and that save_rank never clobbers career games_played.
+    for g in range(25):
+        table.start(
+            {
+                "mode": "ranking",
+                "preset": "single",
+                "games": 1,
+                "continue_career": g > 0,
+                "use_prior": False,
+            }
+        )
+        while table.phase == "human":
+            aid = table.snapshot()["legal"][0]["action_id"]
+            table.apply_action({"action_id": aid, "suit": None})
+        assert table.phase == "session_over"
+        rec = table.snapshot()["ranking"]["records"][-1]
+        if rec["result"] == "win":
+            assert rec["delta_mu"] > 0.0
+        elif rec["result"] == "loss":
+            assert rec["delta_mu"] < 0.0
+        if g in (4, 14, 24):
+            prof = table.save_profile_action({"action": "save_rank", "label": f"snap-{g}"})
+            assert prof["current_rank"]["games_played"] == g + 1
+            assert prof["saved_scores"][0]["games_played"] == g + 1
+
+
+def test_use_prior_preference_persists_across_restarts_and_disables_trajectory(
+    tmp_path: Path,
+) -> None:
+    import json
+    from seven523.web.table import TableSession, WebConfig
+
+    bundle_dir = Path("packaging/bundle")
+    if not (bundle_dir / "manifest.json").is_file() or not (bundle_dir / "prior.json").is_file():
+        pytest.skip("packaging/bundle not present")
+
+    prof_path = tmp_path / "profile.json"
+    cfg = WebConfig(
+        manifest=bundle_dir / "manifest.json",
+        prior=bundle_dir / "prior.json",
+        sessions_dir=tmp_path / "ranked",
+        free_traces_dir=tmp_path / "free",
+        profile_path=prof_path,
+        seed=11,
+    )
+    table1 = TableSession.from_config(cfg)
+    # Persist user toggling "仅看得分" (use_prior=False)
+    prof = table1.save_profile_action({"action": "set_prefs", "use_prior": False})
+    assert prof["preferences"]["use_prior"] is False
+
+    # Simulate desktop app restart (fresh TableSession reading the same profile.json)
+    table2 = TableSession.from_config(cfg)
+    assert table2.profile_document()["preferences"]["use_prior"] is False
+
+    # Omitting use_prior in /api/start honors the saved preference (False)
+    table2.start({"mode": "ranking", "preset": "single", "games": 1})
+    while table2.phase == "human":
+        aid = table2.snapshot()["legal"][0]["action_id"]
+        table2.apply_action({"action_id": aid, "suit": None})
+    assert table2.phase == "session_over"
+    rk = table2.snapshot()["ranking"]
+    assert rk["use_prior"] is False
+    assert rk["report"]["use_prior"] is False
+    rec = rk["records"][-1]
+    assert rec["traj_mu"] is None
+    assert rec["deal_luck"] == 0.0
+    sdoc = json.loads((Path(rk["session_dir"]) / "session.json").read_text(encoding="utf-8"))
+    assert sdoc["use_prior"] is False
 
 
 def test_robust_student_t_prior_releases_superhuman_and_protects_unlucky(

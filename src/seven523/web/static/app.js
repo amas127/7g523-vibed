@@ -111,11 +111,22 @@ function saveLocalProfile(prof) {
   }
 }
 
+function syncUsePriorFromProfile() {
+  const prefs = S.profile && S.profile.preferences;
+  const hasPrior = Boolean(S.cfg && S.cfg.prior);
+  if (prefs && typeof prefs.use_prior === "boolean") {
+    S.setup.usePrior = hasPrior ? prefs.use_prior : false;
+  } else {
+    S.setup.usePrior = hasPrior;
+  }
+}
+
 function applyAccountPayload(data) {
   if (!data) return;
   if (data.account_state) S.accountState = data.account_state;
   if (data.profile) saveLocalProfile(data.profile);
   S.setup.rankContinue = Boolean(S.profile && S.profile.current_rank);
+  syncUsePriorFromProfile();
 }
 
 function isRandomSpec(spec) {
@@ -557,6 +568,7 @@ function rankingPanel(snap) {
   return (
     `<section class="panel progress-panel">` +
     `<h2>排位赛 ${tier.icon ? esc(tier.icon) : ""}</h2>` +
+    (rk.use_prior === false ? `<div class="metric"><span>计分模式</span><b>仅看得分</b></div>` : "") +
     `<div class="metric"><span>当前段位</span><b style="color:${esc(tier.color || "#ffe28a")}">${esc(tier.label || "定级中")}</b></div>` +
     `<div class="metric"><span>排位分</span><b>${fmt(est.mu)}</b></div>` +
     `<div class="bar"><i style="width:${Number(tier.progress_pct || 0)}%"></i></div>` +
@@ -1311,7 +1323,11 @@ function renderPlaceSetup() {
     `<div class="seg">` +
     `<button data-prior="1" class="${s.usePrior ? "on" : ""}" ${prior ? "" : "disabled"}>开启（推荐）</button>` +
     `<button data-prior="0" class="${s.usePrior ? "" : "on"}">仅看得分</button>` +
-    `</div><small>结合出牌质量评定排位分，奖励更优决策、降低发牌运气影响。</small></div>`;
+    `</div><small>${
+      s.usePrior
+        ? "前 5 局定级结合出牌质量加速定位，并温和修正发牌牌运（胜负方向严格单调）。"
+        : "已开启仅看得分：关闭轨迹先验与牌运修正，仅按对局胜负与分差计算排位分。"
+    }</small></div>`;
 
   const tier = (cr && cr.tier) || {};
   const stats = (prof && prof.stats) || {};
@@ -1368,6 +1384,7 @@ function renderPlaceSetup() {
     lobbyHTML +
     `<button class="btn lg primary btn-block" data-nav="start_ranking" ${S.busy ? "disabled" : ""} style="margin-top:18px">` +
     `${cr && !s.rankContinue ? "重新定级" : "开始排位"}</button>` +
+    (!s.usePrior ? `<p class="result-meta" style="margin:8px 0 0;text-align:center">当前模式：仅看得分（已忽略轨迹先验与牌运修正）</p>` : "") +
     advToggleHTML("rank", "高级选项", rankAdvBody) +
     `</div>` +
     `</div></div>`
@@ -1453,7 +1470,7 @@ function renderRankingRound() {
     `<div class="tier-crest">${esc(tier.icon || "🏅")}</div>` +
     `<div class="rank-hero-copy">` +
     `<div class="rank-tier-name" style="color:${esc(tier.color || "#ffe28a")}">${esc(tier.label || "定级中")}</div>` +
-    `<div class="career-meta">排位分 <b>${fmt(est.mu)}</b> · 本局变动 ${fmtSigned(last.delta_mu, 1)} · 已自动保存</div>` +
+    `<div class="career-meta">排位分 <b>${fmt(est.mu)}</b> · 本局变动 ${fmtSigned(last.delta_mu, 1)}${rk.use_prior === false ? " · 仅看得分" : ""} · 已自动保存</div>` +
     `<div class="bar" style="width:240px;max-width:65vw"><i style="width:${Number(tier.progress_pct || 0)}%"></i></div>` +
     `</div></div>` +
     `<table class="games"><thead><tr><th>局</th><th>对手</th><th>比分</th><th>结果</th><th>分数变化</th></tr></thead><tbody>${rows}</tbody></table>` +
@@ -1518,6 +1535,7 @@ function renderRankingSummary() {
     `<div class="ci-big">${fmt(h.mu)} <small>（本轮 ${h.n} 局）</small></div>` +
     `<div class="modebar" style="padding:4px 0">` +
     `<span class="badge green">✓ 进度已自动保存</span>` +
+    (rk.use_prior === false ? `<span class="badge">仅看得分</span>` : "") +
     `<span class="badge gold">战绩 ${h.wins || 0}胜 ${h.losses || 0}负 ${h.draws || 0}平</span>` +
     formatDeltaBadge(h.net_delta) +
     `<span class="badge">最近档 ${esc(oppLabel(nearest.id) || "—")} (${fmt(nearest.mu)})</span>` +
@@ -2855,6 +2873,9 @@ function bindEvents() {
     if (priorEl) {
       S.setup.usePrior = priorEl.dataset.prior === "1";
       render();
+      api("/api/profile/save", { action: "set_prefs", use_prior: S.setup.usePrior })
+        .then((prof) => saveLocalProfile(prof))
+        .catch(() => {});
       return;
     }
     const rulesTabEl = event.target.closest("[data-rules-tab]");
@@ -3278,7 +3299,7 @@ async function boot() {
       const first = (S.cfg.opponents || [])[0];
       S.setup.opponent = first ? first.id : "lv1";
     }
-    S.setup.usePrior = Boolean(S.cfg.prior);
+    syncUsePriorFromProfile();
   }
   render();
 }
