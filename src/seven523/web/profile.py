@@ -339,9 +339,14 @@ class ProfileStore:
             base = _empty_doc()
             base["player_name"] = str(raw.get("player_name") or base["player_name"])[:24]
             base["updated_at"] = str(raw.get("updated_at") or base["updated_at"])
-            base["current_rank"] = (
-                dict(raw["current_rank"]) if isinstance(raw.get("current_rank"), Mapping) else None
-            )
+            cr_raw = raw.get("current_rank")
+            if isinstance(cr_raw, Mapping):
+                cr_copy = dict(cr_raw)
+                if isinstance(cr_copy.get("mu"), (int, float)):
+                    cr_copy["tier"] = tier_for_mu(float(cr_copy["mu"]))
+                base["current_rank"] = cr_copy
+            else:
+                base["current_rank"] = None
             peak = raw.get("peak_mu")
             base["peak_mu"] = float(peak) if isinstance(peak, (int, float)) else None
             if isinstance(raw.get("stats"), Mapping):
@@ -405,7 +410,9 @@ class ProfileStore:
             if other_doc.get("schema") == PROFILE_SCHEMA:
                 cr = other_doc.get("current_rank")
                 if isinstance(cr, Mapping) and isinstance(cr.get("mu"), (int, float)):
-                    base["current_rank"] = dict(cr)
+                    cr_copy = dict(cr)
+                    cr_copy["tier"] = tier_for_mu(float(cr_copy["mu"]))
+                    base["current_rank"] = cr_copy
                 peak = other_doc.get("peak_mu")
                 if isinstance(peak, (int, float)):
                     base["peak_mu"] = float(peak)
@@ -743,7 +750,7 @@ class ProfileStore:
             }
             if self._doc["peak_mu"] is None or mu_f > float(self._doc["peak_mu"]):
                 self._doc["peak_mu"] = mu_f
-            if mu_f >= 275.0:
+            if tier["key"] == "legend":
                 self._unlock("tier_legend", newly)
             self._save()
             return newly
@@ -812,7 +819,9 @@ class ProfileStore:
                 self._doc["player_name"] = name.strip()[:24]
             cr = doc.get("current_rank")
             if isinstance(cr, Mapping) and isinstance(cr.get("mu"), (int, float)):
-                self._doc["current_rank"] = dict(cr)
+                cr_copy = dict(cr)
+                cr_copy["tier"] = tier_for_mu(float(cr_copy["mu"]))
+                self._doc["current_rank"] = cr_copy
             peak = doc.get("peak_mu")
             if isinstance(peak, (int, float)):
                 self._doc["peak_mu"] = float(peak)
@@ -879,6 +888,10 @@ class ProfileStore:
                 else PROCESS_NOISE_SIGMA
             )
             sigma_floor = float(pending.get("sigma_floor") or SIGMA_FLOOR)
+            raw_teacher = pending.get("teacher_mu")
+            teacher_mu = (
+                float(raw_teacher) if isinstance(raw_teacher, (int, float)) else 256.73
+            )
             z = float(pending.get("z") or 1.96)
 
             forfeit_scores = [0, total_points] if seat == 0 else [total_points, 0]
@@ -892,6 +905,7 @@ class ProfileStore:
                 scale=scale,
                 process_noise=process_noise,
                 sigma_floor=sigma_floor,
+                teacher_mu=teacher_mu,
                 forfeited=True,
             )
             self.record_game_outcome(

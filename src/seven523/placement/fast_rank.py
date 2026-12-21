@@ -45,6 +45,7 @@ __all__ = [
     "FAST_RANK_PRESETS",
     "FAST_RANK_REPORT_SCHEMA",
     "FAST_RANK_SCHEMA",
+    "HIGH_ELO_DAMP_MIN",
     "PLACEMENT_TRACE_GAMES",
     "PROCESS_NOISE_SIGMA",
     "RANK_TIERS",
@@ -57,6 +58,7 @@ __all__ = [
     "FastRankRecord",
     "FastRankSession",
     "fit_fast_rank",
+    "high_elo_damping",
     "margin_info_weight",
     "score_trace_with_policy",
     "select_fast_opponent",
@@ -101,15 +103,24 @@ PLACEMENT_TRACE_GAMES = 5
 TWIN_CONTROL_COEFF = 0.12
 TWIN_CONTROL_CLIP = 0.20
 
-#: Seven display tiers spanning the RandomBot=0 .. Lv.8 (273.2+) scale.
+#: Minimum symmetric high-Elo step damping factor near/above the top ladder
+#: model (Lv.6).  Smoothly slows per-game rating movement as ``mu`` approaches
+#: Lv.6 so a lucky 4-win streak cannot catapult a player through Master into
+#: high Legend, while preserving exact zero equilibrium bias at Lv.6 strength.
+HIGH_ELO_DAMP_MIN = 0.30
+_HIGH_ELO_RAMP_LO_OFFSET = 40.0
+_HIGH_ELO_RAMP_HI_OFFSET = 10.0
+
+#: Seven display tiers aligned with the refitted 2-player ordered-probit ladder
+#: (RandomBot=0, Lv.1=81.4, Lv.2=142.0, Lv.3=188.9, Lv.4=230.4, Lv.5=248.0, Lv.6=256.7).
 RANK_TIERS: tuple[dict[str, Any], ...] = (
     {"key": "bronze", "label": "青铜新秀", "icon": "🥉", "color": "#cd7f32", "min_mu": -9999.0, "max_mu": 80.0},
-    {"key": "silver", "label": "白银牌手", "icon": "🥈", "color": "#c0c8d4", "min_mu": 80.0, "max_mu": 120.0},
-    {"key": "gold", "label": "黄金棋士", "icon": "🥇", "color": "#f4c553", "min_mu": 120.0, "max_mu": 170.0},
-    {"key": "platinum", "label": "铂金高手", "icon": "💎", "color": "#67e8f9", "min_mu": 170.0, "max_mu": 215.0},
-    {"key": "diamond", "label": "钻石大师", "icon": "👑", "color": "#a78bfa", "min_mu": 215.0, "max_mu": 255.0},
-    {"key": "master", "label": "宗师段位", "icon": "🔥", "color": "#fb923c", "min_mu": 255.0, "max_mu": 275.0},
-    {"key": "legend", "label": "传说牌圣", "icon": "⚡", "color": "#fde047", "min_mu": 275.0, "max_mu": 9999.0},
+    {"key": "silver", "label": "白银牌手", "icon": "🥈", "color": "#c0c8d4", "min_mu": 80.0, "max_mu": 130.0},
+    {"key": "gold", "label": "黄金棋士", "icon": "🥇", "color": "#f4c553", "min_mu": 130.0, "max_mu": 180.0},
+    {"key": "platinum", "label": "铂金高手", "icon": "💎", "color": "#67e8f9", "min_mu": 180.0, "max_mu": 220.0},
+    {"key": "diamond", "label": "钻石大师", "icon": "👑", "color": "#a78bfa", "min_mu": 220.0, "max_mu": 245.0},
+    {"key": "master", "label": "至尊宗师", "icon": "🔥", "color": "#fb923c", "min_mu": 245.0, "max_mu": 260.0},
+    {"key": "legend", "label": "传说牌圣", "icon": "⚡", "color": "#fde047", "min_mu": 260.0, "max_mu": 9999.0},
 )
 
 FAST_RANK_PRESETS: dict[str, dict[str, Any]] = {
@@ -154,7 +165,7 @@ def tier_for_mu(mu: float) -> dict[str, Any]:
     for idx, tier in enumerate(RANK_TIERS):
         if val < float(tier["max_mu"]) or idx == len(RANK_TIERS) - 1:
             lo = 0.0 if idx == 0 else float(tier["min_mu"])
-            hi = 300.0 if idx == len(RANK_TIERS) - 1 else float(tier["max_mu"])
+            hi = 285.0 if idx == len(RANK_TIERS) - 1 else float(tier["max_mu"])
             span = max(1.0, hi - lo)
             pct = max(0, min(100, round(100.0 * (val - lo) / span)))
             return {
@@ -171,8 +182,8 @@ def tier_for_mu(mu: float) -> dict[str, Any]:
         "label": "黄金棋士",
         "icon": "🥇",
         "color": "#f4c553",
-        "min_mu": 120.0,
-        "next_mu": 170.0,
+        "min_mu": 130.0,
+        "next_mu": 180.0,
         "progress_pct": 50,
     }
 
@@ -373,6 +384,34 @@ def _upper_ceiling_gate(mu_out: float, teacher_mu: float | None) -> float:
     return 0.5 * (1.0 + math.cos(math.pi * u))
 
 
+def high_elo_damping(
+    mu: float,
+    teacher_mu: float | None,
+    *,
+    d_min: float = HIGH_ELO_DAMP_MIN,
+) -> float:
+    """Smooth symmetric cosine step-damping factor in ``[d_min, 1.0]`` near Lv.6.
+
+    At low/mid ratings (``mu <= teacher_mu - 40``), returns ``1.0`` for fast
+    calibration.  As ``mu`` approaches and passes ``teacher_mu`` (Lv.6),
+    smoothly ramps down to ``d_min`` so high-Elo progression requires sustained
+    strong play rather than a 4-game lucky streak, without introducing any
+    upward/downward equilibrium bias or artificial rating ceiling.
+    """
+    if teacher_mu is None:
+        return 1.0
+    floor = max(0.05, min(1.0, float(d_min)))
+    lo = float(teacher_mu) - _HIGH_ELO_RAMP_LO_OFFSET
+    hi = float(teacher_mu) + _HIGH_ELO_RAMP_HI_OFFSET
+    val = float(mu)
+    if val <= lo:
+        return 1.0
+    if val >= hi:
+        return floor
+    u = (val - lo) / max(1e-9, hi - lo)
+    return floor + (1.0 - floor) * 0.5 * (1.0 + math.cos(math.pi * u))
+
+
 def update_fast_rank(
     mu: float,
     sigma: float,
@@ -389,14 +428,18 @@ def update_fast_rank(
     luck_coeff: float = TWIN_CONTROL_COEFF,
     traj_mu: float | None = None,
     placement_games: int = PLACEMENT_TRACE_GAMES,
-    teacher_mu: float | None = 256.7,
+    teacher_mu: float | None = 256.73,
+    high_elo_damp_min: float = HIGH_ELO_DAMP_MIN,
     forfeited: bool = False,
 ) -> tuple[float, float]:
     """Single-game online Glicko/Kalman logistic MAP + Laplace update.
 
-    1. **Smooth aging**: for ``career_games > 0``, inflates prior variance by
-       ``process_noise²`` (capped at ``sigma_max²``) so older games decay
-       smoothly without sliding-window eviction shocks.
+    1. **Smooth aging + high-Elo damping**: for ``career_games > 0``, inflates
+       prior variance by damped process noise ``(q * sqrt(d))²`` (capped at
+       ``sigma_max²``) and damps single-game step variance smoothly by
+       ``high_elo_damping(mu, teacher_mu)`` near/above Lv.6 so short lucky
+       streaks cannot catapult a player into high Legend while maintaining
+       exact zero equilibrium bias.
     2. **Strict sign monotonicity**: fits a strictly log-concave 1-game
        posterior with target ``y ∈ {1.0, 0.5, 0.0}`` and strictly positive
        ``margin_info_weight`` ``w > 0``:
@@ -412,12 +455,18 @@ def update_fast_rank(
        zero effect.
     """
     mu_cur = float(mu)
-    sd_cur = max(float(sigma_floor), min(float(sigma_max), float(sigma)))
-    q = max(0.0, float(process_noise))
+    damp = high_elo_damping(mu_cur, teacher_mu, d_min=high_elo_damp_min)
+    sqrt_d = math.sqrt(damp)
+    eff_q = max(0.0, float(process_noise)) * sqrt_d
+    eff_floor = max(4.0, float(sigma_floor) * sqrt_d)
+    sd_cur = max(eff_floor, min(float(sigma_max), float(sigma)))
     if int(career_games) > 0:
-        var_pred = min(float(sigma_max) ** 2, sd_cur * sd_cur + q * q)
+        var_pred = min(float(sigma_max) ** 2, sd_cur * sd_cur + eff_q * eff_q)
     else:
         var_pred = min(float(sigma_max) ** 2, sd_cur * sd_cur)
+
+    floor_var = max(16.0, eff_floor * eff_floor)
+    var_step = min(var_pred, max(floor_var, var_pred * damp))
 
     margin = int(own_score) - int(opp_score)
     y = 1.0 if margin > 0 else (0.0 if margin < 0 else 0.5)
@@ -429,7 +478,7 @@ def update_fast_rank(
         forfeited=forfeited,
     )
 
-    inv_v = 1.0 / max(16.0, var_pred)
+    inv_v_step = 1.0 / max(16.0, var_step)
     s = max(10.0, float(scale))
     inv_s = 1.0 / s
     inv_s2 = inv_s * inv_s
@@ -438,8 +487,8 @@ def update_fast_rank(
     mu_out = mu_cur
     for _ in range(24):
         p = _sigmoid((mu_out - opp_m) * inv_s)
-        grad = -(mu_out - mu_cur) * inv_v + w * (y - p) * inv_s
-        neg_h = inv_v + w * p * (1.0 - p) * inv_s2
+        grad = -(mu_out - mu_cur) * inv_v_step + w * (y - p) * inv_s
+        neg_h = inv_v_step + w * p * (1.0 - p) * inv_s2
         step = max(-80.0, min(80.0, grad / max(neg_h, 1e-9)))
         mu_next = max(-60.0, min(420.0, mu_out + step))
         if abs(mu_next - mu_out) < 1e-6:
@@ -448,9 +497,8 @@ def update_fast_rank(
         mu_out = mu_next
 
     p_out = _sigmoid((mu_out - opp_m) * inv_s)
-    neg_h_out = inv_v + w * p_out * (1.0 - p_out) * inv_s2
-    floor_var = max(16.0, float(sigma_floor) ** 2)
-    var_out = max(floor_var, 1.0 / max(neg_h_out, 1e-9))
+    neg_h_post = (1.0 / max(16.0, var_pred)) + w * p_out * (1.0 - p_out) * inv_s2
+    var_out = max(floor_var, 1.0 / max(neg_h_post, 1e-9))
 
     mu_final = mu_out
     var_final = var_out

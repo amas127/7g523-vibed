@@ -2144,6 +2144,7 @@ class _FastRankDriver:
                     "scale": float(session.config.scale),
                     "process_noise": float(session.config.process_noise),
                     "sigma_floor": float(session.config.sigma_floor),
+                    "teacher_mu": session._teacher_mu,
                     "z": float(session.config.z),
                     "started_at": datetime.now().isoformat(timespec="seconds"),
                 }

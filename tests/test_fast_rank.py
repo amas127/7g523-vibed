@@ -8,11 +8,14 @@ import pytest
 
 from seven523.placement import (
     DEFAULT_RANK_SCALE,
+    HIGH_ELO_DAMP_MIN,
     PLACEMENT_TRACE_GAMES,
+    RANK_TIERS,
     FastRankConfig,
     FastRankSession,
     Opponent,
     fit_fast_rank,
+    high_elo_damping,
     margin_info_weight,
     select_fast_opponent,
     soft_outcome,
@@ -84,7 +87,13 @@ def test_fast_rank_separates_weak_and_strong_in_4_games(tmp_path: Path) -> None:
     assert strong["human"]["sigma"] < 65.0
     assert weak["human"]["sigma"] < 65.0
     assert strong["tier"]["key"] != weak["tier"]["key"]
-    assert tier_for_mu(276.0)["key"] == "legend"
+    assert tier_for_mu(260.0)["key"] == "legend"
+    assert tier_for_mu(259.9)["key"] == "master"
+    assert tier_for_mu(245.0)["key"] == "master"
+    assert tier_for_mu(220.0)["key"] == "diamond"
+    assert tier_for_mu(180.0)["key"] == "platinum"
+    assert tier_for_mu(130.0)["key"] == "gold"
+    assert tier_for_mu(80.0)["key"] == "silver"
     assert tier_for_mu(20.0)["key"] == "bronze"
 
 
@@ -229,28 +238,29 @@ def test_profile_store_persistence_and_achievements(tmp_path: Path) -> None:
     )
     assert {a["id"] for a in res_6} == {"streak_10", "beat_universal_150m"}
 
-    # Only tier_legend remains (tier_immortal removed).
+    # Only tier_legend remains (tier_immortal removed), aligned to legend >= 260.
     rank_mid = store.update_career_rank(
-        mu=250.0, sigma=25.0, ci_half_width=49.0, games_played=5, preset="single"
+        mu=259.5, sigma=25.0, ci_half_width=49.0, games_played=5, preset="single"
     )
     assert rank_mid == []
 
     rank_legend = store.update_career_rank(
-        mu=275.0, sigma=22.0, ci_half_width=43.1, games_played=6, preset="single"
+        mu=260.0, sigma=22.0, ci_half_width=43.1, games_played=6, preset="single"
     )
     assert {a["id"] for a in rank_legend} == {"tier_legend"}
 
     saved = store.save_rank_snapshot(
-        mu=275.0, sigma=22.0, ci_half_width=43.1, games_played=6, wins=5, losses=1
+        mu=260.0, sigma=22.0, ci_half_width=43.1, games_played=6, wins=5, losses=1
     )
     assert len(saved["saved_scores"]) == 1
-    assert saved["peak_mu"] == pytest.approx(275.0)
+    assert saved["peak_mu"] == pytest.approx(260.0)
 
     store.set_player_name("雀圣")
     # Reload from disk
     reloaded = ProfileStore(p).to_dict()
     assert reloaded["player_name"] == "雀圣"
-    assert reloaded["current_rank"]["mu"] == pytest.approx(275.0)
+    assert reloaded["current_rank"]["mu"] == pytest.approx(260.0)
+    assert reloaded["current_rank"]["tier"]["key"] == "legend"
     assert len(reloaded["saved_scores"]) == 1
     assert set(reloaded["achievements"].keys()) == {
         "first_win",
@@ -394,8 +404,8 @@ def test_fast_rank_smooth_aging_forgets_old_history(tmp_path: Path) -> None:
         assert rec.delta_mu > 0.0
 
     # Smooth process-noise aging lets an improving player recover from 20 old losses
-    # all the way into Legend (> 275.0) without any hard FIFO eviction shocks.
-    assert sess_a.mu > 275.0
+    # all the way into Legend (>= 260.0) without any hard FIFO eviction shocks.
+    assert sess_a.mu >= 260.0
     assert sess_a.sigma < 45.0
 
     # ProfileStore caps persisted recent_obs audit log to RANK_WINDOW_SIZE.
@@ -611,6 +621,88 @@ def test_use_prior_preference_persists_across_restarts_and_disables_trajectory(
     assert rec["deal_luck"] == 0.0
     sdoc = json.loads((Path(rk["session_dir"]) / "session.json").read_text(encoding="utf-8"))
     assert sdoc["use_prior"] is False
+
+
+def test_rescaled_rank_tiers_contiguity_and_profile_rehydration(tmp_path: Path) -> None:
+    import json
+
+    # 1. Tiers are strictly contiguous with zero gaps or overlaps.
+    assert len(RANK_TIERS) == 7
+    for cur, nxt in zip(RANK_TIERS, RANK_TIERS[1:]):
+        assert float(cur["max_mu"]) == pytest.approx(float(nxt["min_mu"]))
+        t_cur = tier_for_mu(float(cur["max_mu"]) - 0.01)
+        assert t_cur["key"] == cur["key"]
+        assert t_cur["next_mu"] == pytest.approx(float(nxt["min_mu"]))
+    assert tier_for_mu(260.0)["next_mu"] is None
+
+    # 2. Refitted 2-player model series maps cleanly onto the 7 tiers:
+    #    Lv.1(81.4)->silver, Lv.2(142.0)->gold, Lv.3(188.9)->platinum,
+    #    Lv.4(230.4)->diamond, Lv.5(248.0)/Lv.6(256.7)->master, >Lv.6(260+)->legend.
+    assert tier_for_mu(0.0)["key"] == "bronze"
+    assert tier_for_mu(81.37)["key"] == "silver"
+    assert tier_for_mu(141.98)["key"] == "gold"
+    assert tier_for_mu(188.93)["key"] == "platinum"
+    assert tier_for_mu(230.41)["key"] == "diamond"
+    assert tier_for_mu(247.98)["key"] == "master"
+    assert tier_for_mu(256.73)["key"] == "master"
+    assert tier_for_mu(260.0)["key"] == "legend"
+
+    # 3. Existing profile.json with stale tier metadata re-hydrates automatically on load.
+    p = tmp_path / "stale_profile.json"
+    p.write_text(
+        json.dumps(
+            {
+                "schema": "seven523.profile.v1",
+                "player_name": "老玩家",
+                "current_rank": {
+                    "mu": 248.5,
+                    "sigma": 26.0,
+                    "tier": {"key": "diamond", "label": "钻石大师", "next_mu": 255.0},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    reloaded = ProfileStore(p).to_dict()
+    assert reloaded["current_rank"]["tier"]["key"] == "master"
+    assert reloaded["current_rank"]["tier"]["next_mu"] == pytest.approx(260.0)
+
+
+def test_high_elo_damping_prevents_4k_catapult_near_lv6() -> None:
+    teacher_mu = 256.73
+    # Damping curve properties: 1.0 well below Lv.6, monotonically decreases, floors at HIGH_ELO_DAMP_MIN.
+    assert high_elo_damping(150.0, teacher_mu) == pytest.approx(1.0)
+    assert high_elo_damping(216.0, teacher_mu) == pytest.approx(1.0)
+    assert HIGH_ELO_DAMP_MIN < high_elo_damping(245.0, teacher_mu) < 1.0
+    assert high_elo_damping(270.0, teacher_mu) == pytest.approx(HIGH_ELO_DAMP_MIN)
+
+    # A 4-win streak (70:30) from 250 vs Lv.5 or Lv.6 must NOT catapult to 270.
+    for opp_mu in (247.98, 256.73):
+        m, s = 250.0, 30.0
+        for k in range(4):
+            m_next, s = update_fast_rank(
+                m, s, opp_mu, 70, 30, career_games=20 + k, teacher_mu=teacher_mu
+            )
+            assert m_next > m  # strict win monotonicity preserved
+            m = m_next
+        assert m < 262.0, f"4K from 250 vs {opp_mu} jumped too far: {m:.2f}"
+
+    # Below the high-Elo zone (150 vs Lv.2), 4 wins still move rapidly for fast progression.
+    m_mid, s_mid = 150.0, 30.0
+    for k in range(4):
+        m_mid, s_mid = update_fast_rank(
+            m_mid, s_mid, 141.98, 70, 30, career_games=20 + k, teacher_mu=teacher_mu
+        )
+    assert (m_mid - 150.0) > 20.0
+
+    # Symmetric at Lv.6: winning vs losing by the same margin vs equal Lv.6 has equal |delta| (zero bias).
+    m_win, _ = update_fast_rank(
+        teacher_mu, 25.0, teacher_mu, 70, 30, career_games=20, teacher_mu=teacher_mu
+    )
+    m_loss, _ = update_fast_rank(
+        teacher_mu, 25.0, teacher_mu, 30, 70, career_games=20, teacher_mu=teacher_mu
+    )
+    assert (m_win - teacher_mu) == pytest.approx(teacher_mu - m_loss, abs=1e-4)
 
 
 def test_robust_student_t_prior_releases_superhuman_and_protects_unlucky(
