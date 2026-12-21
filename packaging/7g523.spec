@@ -31,6 +31,7 @@ hiddenimports: list[str] = [
     "seven523.web",
     "seven523.web.cli",
     "seven523.web.profile",
+    "seven523.web.replay",
     "seven523.web.server",
     "seven523.web.table",
     "seven523.web.view",

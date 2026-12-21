@@ -93,7 +93,16 @@ from dataclasses import dataclass
 
 from .elo import DEFAULT_BETA, DEFAULT_PRIOR, PlayedGame, Prior, Rating
 
-__all__ = ["MleConfig", "MleFit", "fit_mle"]
+__all__ = [
+    "ClusterCovariance",
+    "CompiledDealBootstrap",
+    "MleConfig",
+    "MleFit",
+    "cluster_sandwich_covariance",
+    "compile_deal_bootstrap",
+    "fit_deal_replicate",
+    "fit_mle",
+]
 
 _SQRT2 = math.sqrt(2.0)
 _LOG_SQRT_2PI = 0.5 * math.log(2.0 * math.pi)
@@ -166,6 +175,11 @@ def _exp_or_inf(exponent: float) -> float:
 
 def _accurate_sum(values: Iterable[float]) -> float:
     """``math.fsum`` with an overflow fallback (plain ``sum`` never raises)."""
+    if isinstance(values, (list, tuple)):
+        try:
+            return math.fsum(values)
+        except (OverflowError, ValueError):
+            return sum(values)
     materialized = list(values)
     try:
         return math.fsum(materialized)
@@ -427,6 +441,7 @@ class MleConfig:
     max_iter: int = 100
     tol: float = 1e-9
     ridge: float = 1e-9
+    margin_cuts: tuple[float, ...] = ()
 
     def __post_init__(self) -> None:
         _positive_finite(self.beta, "beta")
@@ -448,6 +463,18 @@ class MleConfig:
                 raise ValueError(
                     f"draw_margin must be None or a finite value >= 0, got {margin!r}"
                 )
+        if not isinstance(self.margin_cuts, tuple):
+            raise ValueError(
+                f"margin_cuts must be a tuple of strictly increasing positive floats, got {self.margin_cuts!r}"
+            )
+        prev_cut = 0.0
+        for cut in self.margin_cuts:
+            val = _positive_finite(cut, "margin_cuts entry")
+            if val <= prev_cut:
+                raise ValueError(
+                    f"margin_cuts must be strictly increasing positive floats, got {self.margin_cuts!r}"
+                )
+            prev_cut = val
 
 
 @dataclass(frozen=True, slots=True)
@@ -468,7 +495,8 @@ class MleFit:
     when ``draw_margin`` is a boundary or tie-rate-implied value that the data
     did not identify (no ties -> ``0``, all pairs tied -> the tie-rate value)
     and ``True`` when the margin was estimated from mixed outcomes or fixed by
-    the caller.
+    the caller.  ``cutpoints`` holds all estimated/fixed positive ordered-probit
+    thresholds ``(eps_1, eps_2, ...)`` when ``MleConfig.margin_cuts`` is active.
     """
 
     ratings: dict[str, Rating]
@@ -478,6 +506,29 @@ class MleFit:
     separation: frozenset[str]
     converged: bool = True
     margin_identified: bool = True
+    cutpoints: tuple[float, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class ClusterCovariance:
+    """Deal-clustered Huber-White sandwich covariance for a fitted Probit-MLE."""
+
+    sigmas: dict[str, float]
+    covariance: dict[tuple[str, str], float]
+    deals: int
+    valid: bool
+
+    def contrast_se(self, id_a: str, id_b: str) -> float:
+        """Deal-clustered standard error of ``mu[id_a] - mu[id_b]``."""
+        if id_a == id_b:
+            return 0.0
+        va = self.covariance.get((id_a, id_a), 0.0)
+        vb = self.covariance.get((id_b, id_b), 0.0)
+        vab = self.covariance.get((id_a, id_b), 0.0)
+        var = va + vb - 2.0 * vab
+        if not math.isfinite(var):
+            return math.inf
+        return math.sqrt(max(0.0, var))
 
 
 @dataclass(frozen=True, slots=True)
@@ -973,6 +1024,592 @@ def _prior_precision(sigma: float) -> float:
     return precision
 
 
+def _solve_newton_map(
+    pairs: Sequence[_Pair],
+    prior_mean: Sequence[float],
+    prior_precision: Sequence[float],
+    *,
+    config: MleConfig,
+    estimate_eps: bool,
+    fixed_eps: float,
+    x_init: Sequence[float] | None = None,
+    t_init: float | None = None,
+) -> tuple[list[float], float, int, bool, float, list[float], list[list[float]]]:
+    """Run damped Newton-MAP on compressed pairs, avoiding redundant final evals."""
+    x = list(prior_mean) if x_init is None else list(x_init)
+    if estimate_eps:
+        if t_init is not None and math.isfinite(t_init):
+            t = min(max(float(t_init), _T_FLOOR), _T_CEIL)
+        else:
+            t = math.log(_initial_draw_margin(pairs))
+    else:
+        t = 0.0
+
+    iterations = 0
+    converged = False
+    eval_valid = False
+    value = 0.0
+    grad: list[float] = []
+    hess: list[list[float]] = []
+
+    while iterations < config.max_iter:
+        value, grad, hess = _evaluate(
+            x,
+            t,
+            pairs,
+            prior_mean,
+            prior_precision,
+            estimate_eps=estimate_eps,
+            fixed_eps=fixed_eps,
+        )
+        eval_valid = True
+        if _projected_grad_max(grad, t, estimate_eps) <= config.tol:
+            converged = True
+            break
+        step = _newton_step(hess, grad, config.ridge)
+        if step is None:
+            step = _steepest_descent(grad)
+        decrement = -_accurate_sum([entry * move for entry, move in zip(grad, step)])
+        if decrement <= _DECREMENT_TOL * (1.0 + abs(value)):
+            # The Newton model predicts no decrease beyond round-off.
+            converged = True
+            break
+        for position in range(len(x)):
+            step[position] = min(max(step[position], -_MAX_MU_STEP), _MAX_MU_STEP)
+        if estimate_eps:
+            step[-1] = min(max(step[-1], -_MAX_T_STEP), _MAX_T_STEP)
+        slope = _accurate_sum([entry * move for entry, move in zip(grad, step)])
+        if not slope < 0.0:
+            # A clipped Newton step can lose its descent property; fall back
+            # to the (also clipped) steepest-descent direction.
+            step = _steepest_descent(grad)
+            for position in range(len(x)):
+                step[position] = min(max(step[position], -_MAX_MU_STEP), _MAX_MU_STEP)
+            if estimate_eps:
+                step[-1] = min(max(step[-1], -_MAX_T_STEP), _MAX_T_STEP)
+            slope = _accurate_sum([entry * move for entry, move in zip(grad, step)])
+            if not slope < 0.0:
+                break
+        alpha = 1.0
+        accepted = False
+        while alpha >= _ALPHA_FLOOR:
+            trial_x = [
+                x[position] + alpha * step[position] for position in range(len(x))
+            ]
+            if estimate_eps:
+                trial_t = min(max(t + alpha * step[-1], _T_FLOOR), _T_CEIL)
+            else:
+                trial_t = t
+            if trial_x == x and trial_t == t:
+                break  # zero-length step: no further progress is possible
+            trial_value = _evaluate_value_only(
+                trial_x,
+                trial_t,
+                pairs,
+                prior_mean,
+                prior_precision,
+                estimate_eps=estimate_eps,
+                fixed_eps=fixed_eps,
+            )
+            if math.isfinite(trial_value) and trial_value < value + 1e-4 * alpha * slope:
+                accepted = True
+                break
+            alpha *= 0.5
+        if not accepted:
+            break
+        x = trial_x
+        t = trial_t
+        eval_valid = False
+        iterations += 1
+
+    # Only re-evaluate if (x, t) changed since the last _evaluate (e.g. max_iter
+    # reached or max_iter == 0), skipping the redundant call on normal convergence.
+    if not eval_valid:
+        value, grad, hess = _evaluate(
+            x,
+            t,
+            pairs,
+            prior_mean,
+            prior_precision,
+            estimate_eps=estimate_eps,
+            fixed_eps=fixed_eps,
+        )
+    if not converged:
+        if _projected_grad_max(grad, t, estimate_eps) <= config.tol:
+            converged = True
+        else:
+            final_step = _newton_step(hess, grad, config.ridge)
+            if final_step is None:
+                final_step = _steepest_descent(grad)
+            decrement = -_accurate_sum(
+                [entry * move for entry, move in zip(grad, final_step)]
+            )
+            if decrement <= _DECREMENT_TOL * (1.0 + abs(value)):
+                converged = True
+    return x, t, iterations, converged, value, grad, hess
+
+
+def _classify_margin(diff: float, margin_cuts: Sequence[float]) -> int:
+    """Map ``score_left - score_right`` to symmetric ordered bin ``-M..+M``.
+
+    When ``margin_cuts`` is empty (``M = 1``), returns ``+1 / 0 / -1``.
+    When ``margin_cuts = (c_1, ..., c_m)`` (``M = m + 1``), returns:
+    ``0`` for exact ties, ``+1`` for ``0 < diff < c_1``, ..., ``+M`` for
+    ``diff >= c_m`` (and symmetric negative bins for ``diff < 0``).
+    """
+    if diff == 0.0:
+        return 0
+    sign = 1 if diff > 0.0 else -1
+    mag = abs(diff)
+    bin_idx = 1
+    for cut in margin_cuts:
+        if mag >= cut:
+            bin_idx += 1
+        else:
+            break
+    return sign * bin_idx
+
+
+def _multicut_thresholds(
+    t_vec: Sequence[float],
+    *,
+    estimate_eps1: bool,
+    fixed_eps1: float,
+    active_deltas: Sequence[bool],
+) -> tuple[list[float], list[float]]:
+    """Expand log-threshold vector into ``(eps_list, delta_list)``.
+
+    ``eps_list[0] = eps_1 >= 0`` (draw threshold); ``eps_list[r] = eps_list[r-1] + delta_r``
+    where ``delta_r = exp(t_r)`` if ``active_deltas[r-1]`` else ``0.0``.
+    """
+    eps1 = math.exp(t_vec[0]) if estimate_eps1 else fixed_eps1
+    eps_list = [eps1]
+    deltas: list[float] = []
+    pos = 1 if estimate_eps1 else 0
+    for is_active in active_deltas:
+        if is_active:
+            d_val = math.exp(t_vec[pos])
+            pos += 1
+        else:
+            d_val = 0.0
+        deltas.append(d_val)
+        eps_list.append(eps_list[-1] + d_val)
+    return eps_list, deltas
+
+
+def _evaluate_multicut_value(
+    x: Sequence[float],
+    t_vec: Sequence[float],
+    pairs: Sequence[_Pair],
+    prior_mean: Sequence[float],
+    prior_precision: Sequence[float],
+    *,
+    max_bin: int,
+    estimate_eps1: bool,
+    fixed_eps1: float,
+    active_deltas: Sequence[bool],
+) -> float:
+    """Scalar negative MAP objective for multi-threshold ordered probit."""
+    eps_list, deltas = _multicut_thresholds(
+        t_vec,
+        estimate_eps1=estimate_eps1,
+        fixed_eps1=fixed_eps1,
+        active_deltas=active_deltas,
+    )
+    eps_top = eps_list[-1]
+    log_likelihood = 0.0
+    for pair in pairs:
+        first, second = pair.first, pair.second
+        mu_first = x[first] if first >= 0 else pair.first_mu
+        mu_second = x[second] if second >= 0 else pair.second_mu
+        d = mu_first - mu_second
+        if not math.isfinite(d):
+            d = math.copysign(_TAIL_CUTOFF, d) if math.isinf(d) else 0.0
+        k = pair.kind
+        s = pair.s
+        if k == max_bin:
+            log_p = _log_gaussian_cdf((d - eps_top) / s)
+        elif k == -max_bin:
+            log_p = _log_gaussian_cdf((-d - eps_top) / s)
+        else:
+            if k == 0:
+                center = 0.0
+                half_u = eps_list[0]
+            elif k > 0:
+                delta_k = deltas[k - 1]
+                half_u = 0.5 * delta_k
+                center = eps_list[k - 1] + half_u
+            else:
+                r = -k
+                delta_r = deltas[r - 1]
+                half_u = 0.5 * delta_r
+                center = -(eps_list[r - 1] + half_u)
+            d_shift = d - center
+            width = 2.0 * half_u / s
+            if width > 2.0 * _TAIL_CUTOFF:
+                width = 2.0 * _TAIL_CUTOFF
+            if width <= 0.0:
+                log_p = -math.inf
+            else:
+                a = _clip_tail((half_u - d_shift) / s)
+                b = _clip_tail((-half_u - d_shift) / s)
+                middle = 0.5 * (a + b)
+                if width * (abs(middle) + 1.0) <= _NARROW_WIDTH:
+                    log_p = _density_expansion_log_p(middle, width)
+                else:
+                    log_p = _log_cdf_diff(a, b)
+        log_likelihood += pair.weight * log_p
+    value = -log_likelihood
+    for index in range(len(x)):
+        offset = x[index] - prior_mean[index]
+        value += 0.5 * prior_precision[index] * offset * offset
+    return value
+
+
+def _evaluate_multicut(
+    x: Sequence[float],
+    t_vec: Sequence[float],
+    pairs: Sequence[_Pair],
+    prior_mean: Sequence[float],
+    prior_precision: Sequence[float],
+    *,
+    max_bin: int,
+    estimate_eps1: bool,
+    fixed_eps1: float,
+    active_deltas: Sequence[bool],
+    include_prior: bool = True,
+) -> tuple[float, list[float], list[list[float]]]:
+    """Exact objective, gradient, and Hessian for multi-threshold ordered probit."""
+    n_free = len(x)
+    n_t = len(t_vec)
+    n_params = n_free + n_t
+    grad = [0.0] * n_params
+    hess = [[0.0] * n_params for _ in range(n_params)]
+
+    eps_list, deltas = _multicut_thresholds(
+        t_vec,
+        estimate_eps1=estimate_eps1,
+        fixed_eps1=fixed_eps1,
+        active_deltas=active_deltas,
+    )
+    t_eps1_idx = n_free if estimate_eps1 else -1
+    t_delta_idx: list[int] = []
+    cursor = n_free + (1 if estimate_eps1 else 0)
+    for is_active in active_deltas:
+        if is_active:
+            t_delta_idx.append(cursor)
+            cursor += 1
+        else:
+            t_delta_idx.append(-1)
+
+    eps1 = eps_list[0]
+    eps_top = eps_list[-1]
+    log_likelihood = 0.0
+
+    for pair in pairs:
+        first, second = pair.first, pair.second
+        mu_first = x[first] if first >= 0 else pair.first_mu
+        mu_second = x[second] if second >= 0 else pair.second_mu
+        d = mu_first - mu_second
+        if not math.isfinite(d):
+            d = math.copysign(_TAIL_CUTOFF, d) if math.isinf(d) else 0.0
+        w = pair.weight
+        k = pair.kind
+        s = pair.s
+
+        if k == max_bin or k == -max_bin:
+            sign_d = 1.0 if k > 0 else -1.0
+            log_p, g1, g2 = _decisive_terms((sign_d * d - eps_top) / s, s)
+            log_likelihood += w * log_p
+            g1 *= w
+            g2 *= w
+            terms: list[tuple[int, float]] = []
+            if first >= 0:
+                terms.append((first, sign_d))
+            if second >= 0:
+                terms.append((second, -sign_d))
+            if t_eps1_idx >= 0:
+                terms.append((t_eps1_idx, -eps1))
+            for q, tidx in enumerate(t_delta_idx):
+                if tidx >= 0:
+                    terms.append((tidx, -deltas[q]))
+            for p_i, c_i in terms:
+                grad[p_i] -= g1 * c_i
+                if p_i >= n_free:
+                    hess[p_i][p_i] -= g1 * c_i
+                for p_j, c_j in terms:
+                    hess[p_i][p_j] -= g2 * c_i * c_j
+            continue
+
+        a_terms: list[tuple[int, float]] = []
+        b_terms: list[tuple[int, float]] = []
+        if first >= 0:
+            a_terms.append((first, 1.0))
+        if second >= 0:
+            a_terms.append((second, -1.0))
+
+        if k == 0:
+            center = 0.0
+            half_u = eps1
+            if t_eps1_idx >= 0:
+                b_terms.append((t_eps1_idx, eps1))
+        elif k > 0:
+            delta_k = deltas[k - 1]
+            half_u = 0.5 * delta_k
+            center = eps_list[k - 1] + half_u
+            if t_eps1_idx >= 0:
+                a_terms.append((t_eps1_idx, -eps1))
+            for q in range(k - 1):
+                if t_delta_idx[q] >= 0:
+                    a_terms.append((t_delta_idx[q], -deltas[q]))
+            if t_delta_idx[k - 1] >= 0:
+                a_terms.append((t_delta_idx[k - 1], -0.5 * delta_k))
+                b_terms.append((t_delta_idx[k - 1], 0.5 * delta_k))
+        else:
+            r = -k
+            delta_r = deltas[r - 1]
+            half_u = 0.5 * delta_r
+            center = -(eps_list[r - 1] + half_u)
+            if t_eps1_idx >= 0:
+                a_terms.append((t_eps1_idx, eps1))
+            for q in range(r - 1):
+                if t_delta_idx[q] >= 0:
+                    a_terms.append((t_delta_idx[q], deltas[q]))
+            if t_delta_idx[r - 1] >= 0:
+                a_terms.append((t_delta_idx[r - 1], 0.5 * delta_r))
+                b_terms.append((t_delta_idx[r - 1], 0.5 * delta_r))
+
+        d_shift = d - center
+        log_p, ld, ldd, lh, lhh, ldh = _tie_terms(
+            (half_u - d_shift) / s,
+            (-half_u - d_shift) / s,
+            s,
+            2.0 * half_u / s,
+        )
+        log_likelihood += w * log_p
+        ld *= w
+        ldd *= w
+        lh *= w
+        lhh *= w
+        ldh *= w
+
+        touched: dict[int, list[float]] = {}
+        for p_i, a_val in a_terms:
+            entry = touched.get(p_i)
+            if entry is None:
+                touched[p_i] = [a_val, 0.0]
+            else:
+                entry[0] += a_val
+        for p_i, b_val in b_terms:
+            entry = touched.get(p_i)
+            if entry is None:
+                touched[p_i] = [0.0, b_val]
+            else:
+                entry[1] += b_val
+
+        touched_items = list(touched.items())
+        for p_i, (a_i, b_i) in touched_items:
+            g_i = ld * a_i + lh * b_i
+            grad[p_i] -= g_i
+            if p_i >= n_free:
+                hess[p_i][p_i] -= g_i
+            for p_j, (a_j, b_j) in touched_items:
+                h_ij = (
+                    ldd * a_i * a_j
+                    + lhh * b_i * b_j
+                    + ldh * (a_i * b_j + b_i * a_j)
+                )
+                hess[p_i][p_j] -= h_ij
+
+    value = -log_likelihood
+    if include_prior:
+        for index in range(n_free):
+            offset = x[index] - prior_mean[index]
+            value += 0.5 * prior_precision[index] * offset * offset
+            grad[index] += prior_precision[index] * offset
+            hess[index][index] += prior_precision[index]
+    return value, grad, hess
+
+
+def _projected_grad_max_vec(
+    grad: Sequence[float], n_free: int, t_vec: Sequence[float]
+) -> float:
+    top = max((abs(grad[i]) for i in range(n_free)), default=0.0)
+    for k, tv in enumerate(t_vec):
+        g_val = grad[n_free + k]
+        at_floor = tv <= _T_FLOOR + 1e-9
+        at_ceiling = tv >= _T_CEIL - 1e-9
+        if not ((at_floor and g_val > 0.0) or (at_ceiling and g_val < 0.0)):
+            top = max(top, abs(g_val))
+    return top
+
+
+def _initial_multicut_t(
+    pairs: Sequence[_Pair],
+    *,
+    max_bin: int,
+    estimate_eps1: bool,
+    fixed_eps1: float,
+    active_deltas: Sequence[bool],
+) -> list[float]:
+    total_w = _accurate_sum([pair.weight for pair in pairs])
+    if total_w <= 0.0:
+        out = [math.log(_EPS_FLOOR)] if estimate_eps1 else []
+        out.extend(math.log(20.0) for act in active_deltas if act)
+        return out
+    s_mean = _accurate_sum([pair.s * (pair.weight / total_w) for pair in pairs])
+    abs_counts = [0.0] * (max_bin + 1)
+    for pair in pairs:
+        abs_counts[abs(pair.kind)] += pair.weight
+    cum = 0.0
+    eps_targets: list[float] = []
+    for r in range(max_bin):
+        cum += abs_counts[r]
+        rate = min(max(cum / total_w, 1e-6), 0.999)
+        eps_targets.append(max(s_mean * _gaussian_ppf(0.5 * (1.0 + rate)), _EPS_FLOOR))
+    t_init: list[float] = []
+    prev_eps = eps_targets[0] if estimate_eps1 else fixed_eps1
+    if estimate_eps1:
+        t_init.append(min(max(math.log(max(prev_eps, _EPS_FLOOR)), _T_FLOOR), _T_CEIL))
+    for r, is_active in enumerate(active_deltas, start=1):
+        if is_active:
+            raw_delta = max(eps_targets[r] - prev_eps, 1.0)
+            t_init.append(min(max(math.log(raw_delta), _T_FLOOR), _T_CEIL))
+            prev_eps += raw_delta
+    return t_init
+
+
+def _solve_multicut_map(
+    pairs: Sequence[_Pair],
+    prior_mean: Sequence[float],
+    prior_precision: Sequence[float],
+    *,
+    config: MleConfig,
+    max_bin: int,
+    estimate_eps1: bool,
+    fixed_eps1: float,
+    active_deltas: Sequence[bool],
+    x_init: Sequence[float] | None = None,
+    t_init: Sequence[float] | None = None,
+) -> tuple[list[float], list[float], int, bool, float, list[float], list[list[float]]]:
+    """Damped Newton solver for multi-threshold ordered probit."""
+    n_free = len(prior_mean)
+    x = list(prior_mean) if x_init is None else list(x_init)
+    n_t = (1 if estimate_eps1 else 0) + sum(1 for a in active_deltas if a)
+    if t_init is not None and len(t_init) == n_t and all(math.isfinite(v) for v in t_init):
+        t_vec = [min(max(float(v), _T_FLOOR), _T_CEIL) for v in t_init]
+    else:
+        t_vec = _initial_multicut_t(
+            pairs,
+            max_bin=max_bin,
+            estimate_eps1=estimate_eps1,
+            fixed_eps1=fixed_eps1,
+            active_deltas=active_deltas,
+        )
+
+    iterations = 0
+    converged = False
+    eval_valid = False
+    value = 0.0
+    grad: list[float] = []
+    hess: list[list[float]] = []
+
+    while iterations < config.max_iter:
+        value, grad, hess = _evaluate_multicut(
+            x,
+            t_vec,
+            pairs,
+            prior_mean,
+            prior_precision,
+            max_bin=max_bin,
+            estimate_eps1=estimate_eps1,
+            fixed_eps1=fixed_eps1,
+            active_deltas=active_deltas,
+        )
+        eval_valid = True
+        if _projected_grad_max_vec(grad, n_free, t_vec) <= config.tol:
+            converged = True
+            break
+        step = _newton_step(hess, grad, config.ridge)
+        if step is None:
+            step = _steepest_descent(grad)
+        decrement = -_accurate_sum([entry * move for entry, move in zip(grad, step)])
+        if decrement <= _DECREMENT_TOL * (1.0 + abs(value)):
+            converged = True
+            break
+        for pos in range(n_free):
+            step[pos] = min(max(step[pos], -_MAX_MU_STEP), _MAX_MU_STEP)
+        for k in range(n_t):
+            step[n_free + k] = min(max(step[n_free + k], -_MAX_T_STEP), _MAX_T_STEP)
+        slope = _accurate_sum([entry * move for entry, move in zip(grad, step)])
+        if not slope < 0.0:
+            step = _steepest_descent(grad)
+            for pos in range(n_free):
+                step[pos] = min(max(step[pos], -_MAX_MU_STEP), _MAX_MU_STEP)
+            for k in range(n_t):
+                step[n_free + k] = min(max(step[n_free + k], -_MAX_T_STEP), _MAX_T_STEP)
+            slope = _accurate_sum([entry * move for entry, move in zip(grad, step)])
+            if not slope < 0.0:
+                break
+        alpha = 1.0
+        accepted = False
+        while alpha >= _ALPHA_FLOOR:
+            trial_x = [x[pos] + alpha * step[pos] for pos in range(n_free)]
+            trial_t = [
+                min(max(t_vec[k] + alpha * step[n_free + k], _T_FLOOR), _T_CEIL)
+                for k in range(n_t)
+            ]
+            if trial_x == x and trial_t == t_vec:
+                break
+            trial_value = _evaluate_multicut_value(
+                trial_x,
+                trial_t,
+                pairs,
+                prior_mean,
+                prior_precision,
+                max_bin=max_bin,
+                estimate_eps1=estimate_eps1,
+                fixed_eps1=fixed_eps1,
+                active_deltas=active_deltas,
+            )
+            if math.isfinite(trial_value) and trial_value < value + 1e-4 * alpha * slope:
+                accepted = True
+                break
+            alpha *= 0.5
+        if not accepted:
+            break
+        x = trial_x
+        t_vec = trial_t
+        eval_valid = False
+        iterations += 1
+
+    if not eval_valid:
+        value, grad, hess = _evaluate_multicut(
+            x,
+            t_vec,
+            pairs,
+            prior_mean,
+            prior_precision,
+            max_bin=max_bin,
+            estimate_eps1=estimate_eps1,
+            fixed_eps1=fixed_eps1,
+            active_deltas=active_deltas,
+        )
+    if not converged:
+        if _projected_grad_max_vec(grad, n_free, t_vec) <= config.tol:
+            converged = True
+        else:
+            final_step = _newton_step(hess, grad, config.ridge)
+            if final_step is None:
+                final_step = _steepest_descent(grad)
+            decrement = -_accurate_sum(
+                [entry * move for entry, move in zip(grad, final_step)]
+            )
+            if decrement <= _DECREMENT_TOL * (1.0 + abs(value)):
+                converged = True
+    return x, t_vec, iterations, converged, value, grad, hess
+
+
 def fit_mle(
     games: Iterable[PlayedGame],
     *,
@@ -1029,12 +1666,16 @@ def fit_mle(
     # in one pass, then sort the unique canonical keys so the arithmetic is
     # bit-for-bit independent of input game order while reducing Newton evals
     # from O(games) to O(unique pairs).
+    margin_cuts = config.margin_cuts
+    max_bin = 1 + len(margin_cuts)
+    n_bins = 2 * max_bin + 1
     pair_counts: dict[tuple[int, int, float, float], list[int]] = {}
     n_free = len(free_ids)
     anchor_wins = [0] * n_free
     anchor_nonwins = [0] * n_free
     n_pairs = 0
     n_ties = 0
+    abs_bin_counts = [0] * (max_bin + 1)
     idx_get = index.get
     anc_get = anchors.get
 
@@ -1053,13 +1694,17 @@ def fit_mle(
                 i_r = idx_get(right, -1)
                 mu_r = 0.0 if i_r >= 0 else anc_get(right, 0.0)
                 n_pairs += 1
-                if sc_l > sc_r:
+                if margin_cuts:
+                    kind = _classify_margin(float(sc_l) - float(sc_r), margin_cuts)
+                elif sc_l > sc_r:
                     kind = 1
                 elif sc_l < sc_r:
                     kind = -1
                 else:
                     kind = 0
+                if kind == 0:
                     n_ties += 1
+                abs_bin_counts[abs(kind)] += 1
                 # Track free-vs-anchor separation record in the same single pass
                 if i_l >= 0 and i_r < 0:
                     if kind > 0:
@@ -1079,25 +1724,31 @@ def fit_mle(
                     kind = -kind
                 bucket = pair_counts.get(key)
                 if bucket is None:
-                    bucket = [0, 0, 0]
+                    bucket = [0] * n_bins
                     pair_counts[key] = bucket
-                if kind > 0:
-                    bucket[0] += 1
-                elif kind < 0:
-                    bucket[1] += 1
-                else:
-                    bucket[2] += 1
+                bucket[kind + max_bin] += 1
 
     pairs: list[_Pair] = []
-    for key in sorted(pair_counts):
-        i_a, i_b, mu_a, mu_b = key
-        w_pos, w_neg, w_tie = pair_counts[key]
-        if w_pos:
-            pairs.append(_Pair(i_a, i_b, mu_a, mu_b, pair_s, 1, float(w_pos)))
-        if w_neg:
-            pairs.append(_Pair(i_a, i_b, mu_a, mu_b, pair_s, -1, float(w_neg)))
-        if w_tie:
-            pairs.append(_Pair(i_a, i_b, mu_a, mu_b, pair_s, 0, float(w_tie)))
+    if not margin_cuts:
+        for key in sorted(pair_counts):
+            i_a, i_b, mu_a, mu_b = key
+            bucket = pair_counts[key]
+            w_pos, w_neg, w_tie = bucket[2], bucket[0], bucket[1]
+            if w_pos:
+                pairs.append(_Pair(i_a, i_b, mu_a, mu_b, pair_s, 1, float(w_pos)))
+            if w_neg:
+                pairs.append(_Pair(i_a, i_b, mu_a, mu_b, pair_s, -1, float(w_neg)))
+            if w_tie:
+                pairs.append(_Pair(i_a, i_b, mu_a, mu_b, pair_s, 0, float(w_tie)))
+    else:
+        for key in sorted(pair_counts):
+            i_a, i_b, mu_a, mu_b = key
+            bucket = pair_counts[key]
+            for b_idx, w_val in enumerate(bucket):
+                if w_val:
+                    pairs.append(
+                        _Pair(i_a, i_b, mu_a, mu_b, pair_s, b_idx - max_bin, float(w_val))
+                    )
 
     prior_mean = [prior_for(id_).mu for id_ in free_ids]
     prior_precision = [_prior_precision(prior_for(id_).sigma) for id_ in free_ids]
@@ -1127,115 +1778,57 @@ def fit_mle(
         fixed_eps = 0.0
         reported_margin = 0.0
         margin_identified = True
-    x = list(prior_mean)
-    t = math.log(_initial_draw_margin(pairs)) if estimate_eps else 0.0
-
-    iterations = 0
-    converged = False
-    while iterations < config.max_iter:
-        value, grad, hess = _evaluate(
-            x,
-            t,
+    cutpoints: tuple[float, ...] = ()
+    if not margin_cuts:
+        x, t, iterations, converged, _value, _grad, hess = _solve_newton_map(
             pairs,
             prior_mean,
             prior_precision,
+            config=config,
             estimate_eps=estimate_eps,
             fixed_eps=fixed_eps,
         )
-        if _projected_grad_max(grad, t, estimate_eps) <= config.tol:
-            converged = True
-            break
-        step = _newton_step(hess, grad, config.ridge)
-        if step is None:
-            step = _steepest_descent(grad)
-        decrement = -_accurate_sum(entry * move for entry, move in zip(grad, step))
-        if decrement <= _DECREMENT_TOL * (1.0 + abs(value)):
-            # The Newton model predicts no decrease beyond round-off.
-            converged = True
-            break
-        for position in range(len(x)):
-            step[position] = min(max(step[position], -_MAX_MU_STEP), _MAX_MU_STEP)
-        if estimate_eps:
-            step[-1] = min(max(step[-1], -_MAX_T_STEP), _MAX_T_STEP)
-        slope = _accurate_sum(entry * move for entry, move in zip(grad, step))
-        if not slope < 0.0:
-            # A clipped Newton step can lose its descent property; fall back
-            # to the (also clipped) steepest-descent direction.
-            step = _steepest_descent(grad)
-            for position in range(len(x)):
-                step[position] = min(max(step[position], -_MAX_MU_STEP), _MAX_MU_STEP)
-            if estimate_eps:
-                step[-1] = min(max(step[-1], -_MAX_T_STEP), _MAX_T_STEP)
-            slope = _accurate_sum(entry * move for entry, move in zip(grad, step))
-            if not slope < 0.0:
-                break
-        alpha = 1.0
-        accepted = False
-        while alpha >= _ALPHA_FLOOR:
-            trial_x = [
-                x[position] + alpha * step[position] for position in range(len(x))
-            ]
-            if estimate_eps:
-                trial_t = min(max(t + alpha * step[-1], _T_FLOOR), _T_CEIL)
-            else:
-                trial_t = t
-            if trial_x == x and trial_t == t:
-                break  # zero-length step: no further progress is possible
-            trial_value = _evaluate_value_only(
-                trial_x,
-                trial_t,
-                pairs,
-                prior_mean,
-                prior_precision,
-                estimate_eps=estimate_eps,
-                fixed_eps=fixed_eps,
-            )
-            if math.isfinite(trial_value) and trial_value < value + 1e-4 * alpha * slope:
-                accepted = True
-                break
-            alpha *= 0.5
-        if not accepted:
-            break
-        x = trial_x
-        t = trial_t
-        iterations += 1
-    if estimate_eps and t >= _T_CEIL - 1e-6:
-        # The constrained optimum is the numerical ceiling: eps is not
-        # identified, so the last iterate must not be treated as converged
-        # and the ceiling value is never published as the estimate.
-        converged = False
-        margin_identified = False
-        reported_margin = _initial_draw_margin(pairs)
-    elif estimate_eps:
-        reported_margin = math.exp(t)
+        if estimate_eps and t >= _T_CEIL - 1e-6:
+            # The constrained optimum is the numerical ceiling: eps is not
+            # identified, so the last iterate must not be treated as converged
+            # and the ceiling value is never published as the estimate.
+            converged = False
+            margin_identified = False
+            reported_margin = _initial_draw_margin(pairs)
+        elif estimate_eps:
+            reported_margin = math.exp(t)
+    else:
+        active_deltas = tuple(
+            abs_bin_counts[r] > 0 and sum(abs_bin_counts[r + 1 :]) > 0
+            for r in range(1, max_bin)
+        )
+        x, t_vec, iterations, converged, _value, _grad, hess = _solve_multicut_map(
+            pairs,
+            prior_mean,
+            prior_precision,
+            config=config,
+            max_bin=max_bin,
+            estimate_eps1=estimate_eps,
+            fixed_eps1=fixed_eps,
+            active_deltas=active_deltas,
+        )
+        eps_list, _deltas = _multicut_thresholds(
+            t_vec,
+            estimate_eps1=estimate_eps,
+            fixed_eps1=fixed_eps,
+            active_deltas=active_deltas,
+        )
+        if estimate_eps and t_vec[0] >= _T_CEIL - 1e-6:
+            converged = False
+            margin_identified = False
+            reported_margin = _initial_draw_margin(pairs)
+        elif estimate_eps:
+            reported_margin = eps_list[0]
+        cutpoints = tuple(eps_list)
 
     # Laplace posterior sd: diag(inv(H)) at the optimum; H already includes the
     # prior terms.  A numerically singular Hessian becomes an infinite sd with
     # ``converged=False`` below (never a ridge-floored fabricated precision).
-    # The final evaluation also settles the convergence flag when the loop
-    # stopped on ``max_iter``: a negligible Newton decrement is the
-    # float-precision optimum, not a stall far from it.
-    value, grad, hess = _evaluate(
-        x,
-        t,
-        pairs,
-        prior_mean,
-        prior_precision,
-        estimate_eps=estimate_eps,
-        fixed_eps=fixed_eps,
-    )
-    if not converged:
-        if _projected_grad_max(grad, t, estimate_eps) <= config.tol:
-            converged = True
-        else:
-            final_step = _newton_step(hess, grad, config.ridge)
-            if final_step is None:
-                final_step = _steepest_descent(grad)
-            decrement = -_accurate_sum(
-                entry * move for entry, move in zip(grad, final_step)
-            )
-            if decrement <= _DECREMENT_TOL * (1.0 + abs(value)):
-                converged = True
     try:
         diagonal = _inverse_diagonal(hess)
     except ValueError:
@@ -1289,4 +1882,576 @@ def fit_mle(
         separation=frozenset(separated),
         converged=converged,
         margin_identified=margin_identified,
+        cutpoints=cutpoints,
     )
+
+
+def cluster_sandwich_covariance(
+    games: Iterable[PlayedGame],
+    *,
+    anchors: Mapping[str, float],
+    priors: Mapping[str, Prior] | None = None,
+    config: MleConfig = MleConfig(),
+    fit: MleFit | None = None,
+) -> ClusterCovariance:
+    """Deal-clustered Huber-White sandwich covariance ``H^-1 (sum_d g_d g_d^T) H^-1``.
+
+    Groups games by ``game.seed`` so both paired twin-deal correlation (2-player
+    swapped seats) and within-game pairwise dependence (3-4 player tables) are
+    accounted for in a single pass without running hundreds of bootstrap refits.
+    """
+    games_tuple = tuple(games)
+    anchors_dict = dict(anchors)
+    priors_dict = dict(priors or {})
+    base = (
+        fit
+        if fit is not None
+        else fit_mle(
+            games_tuple, anchors=anchors_dict, priors=priors_dict, config=config
+        )
+    )
+
+    counts: dict[str, int] = {}
+    by_deal: dict[int, list[PlayedGame]] = {}
+    for game in games_tuple:
+        by_deal.setdefault(game.seed, []).append(game)
+        for id_ in game.seats:
+            counts[id_] = counts.get(id_, 0) + 1
+    free_ids = sorted((set(counts) | set(priors_dict)) - set(anchors_dict))
+    index = {id_: pos for pos, id_ in enumerate(free_ids)}
+    n_free = len(free_ids)
+    n_deals = len(by_deal)
+
+    def _fallback(valid: bool = False) -> ClusterCovariance:
+        sigmas: dict[str, float] = {}
+        cov: dict[tuple[str, str], float] = {}
+        for id_, rating in base.ratings.items():
+            sigmas[id_] = rating.sigma
+            cov[(id_, id_)] = rating.sigma * rating.sigma if math.isfinite(rating.sigma) else math.inf
+        return ClusterCovariance(sigmas=sigmas, covariance=cov, deals=n_deals, valid=valid)
+
+    if n_free == 0 or n_deals <= 1 or not base.converged:
+        return _fallback(valid=(n_free == 0))
+
+    prior_mean = [priors_dict.get(id_, config.prior).mu for id_ in free_ids]
+    prior_precision = [
+        _prior_precision(priors_dict.get(id_, config.prior).sigma) for id_ in free_ids
+    ]
+    pair_s = _pair_scale(config.beta)
+    margin_cuts = config.margin_cuts
+    max_bin = 1 + len(margin_cuts)
+    n_bins = 2 * max_bin + 1
+
+    deal_pair_lists: list[list[_Pair]] = []
+    global_counts: dict[tuple[int, int, float, float], list[int]] = {}
+    n_pairs = 0
+    n_ties = 0
+    abs_bin_counts = [0] * (max_bin + 1)
+    idx_get = index.get
+    anc_get = anchors_dict.get
+
+    for seed in sorted(by_deal):
+        dmap: dict[tuple[int, int, float, float], list[int]] = {}
+        for game in by_deal[seed]:
+            seats = game.seats
+            scores = game.scores
+            n_seats = len(seats)
+            for first in range(n_seats):
+                left = seats[first]
+                sc_l = scores[first]
+                i_l = idx_get(left, -1)
+                mu_l = 0.0 if i_l >= 0 else anc_get(left, 0.0)
+                for second in range(first + 1, n_seats):
+                    right = seats[second]
+                    sc_r = scores[second]
+                    i_r = idx_get(right, -1)
+                    mu_r = 0.0 if i_r >= 0 else anc_get(right, 0.0)
+                    n_pairs += 1
+                    if margin_cuts:
+                        kind = _classify_margin(float(sc_l) - float(sc_r), margin_cuts)
+                    elif sc_l > sc_r:
+                        kind = 1
+                    elif sc_l < sc_r:
+                        kind = -1
+                    else:
+                        kind = 0
+                    if kind == 0:
+                        n_ties += 1
+                    abs_bin_counts[abs(kind)] += 1
+                    if (i_l, mu_l) <= (i_r, mu_r):
+                        key = (i_l, i_r, mu_l, mu_r)
+                    else:
+                        key = (i_r, i_l, mu_r, mu_l)
+                        kind = -kind
+                    for target_map in (dmap, global_counts):
+                        b = target_map.get(key)
+                        if b is None:
+                            b = [0] * n_bins
+                            target_map[key] = b
+                        b[kind + max_bin] += 1
+        d_list: list[_Pair] = []
+        for key in sorted(dmap):
+            i_a, i_b, mu_a, mu_b = key
+            for b_idx, w_val in enumerate(dmap[key]):
+                if w_val:
+                    d_list.append(
+                        _Pair(i_a, i_b, mu_a, mu_b, pair_s, b_idx - max_bin, float(w_val))
+                    )
+        deal_pair_lists.append(d_list)
+
+    all_pairs: list[_Pair] = []
+    for key in sorted(global_counts):
+        i_a, i_b, mu_a, mu_b = key
+        for b_idx, w_val in enumerate(global_counts[key]):
+            if w_val:
+                all_pairs.append(
+                    _Pair(i_a, i_b, mu_a, mu_b, pair_s, b_idx - max_bin, float(w_val))
+                )
+
+    x_hat = [
+        base.ratings[id_].mu if id_ in base.ratings else prior_mean[pos]
+        for pos, id_ in enumerate(free_ids)
+    ]
+    if config.draw_margin is not None:
+        estimate_eps = False
+        fixed_eps = max(float(config.draw_margin), _EPS_FLOOR)
+    elif n_ties == 0:
+        estimate_eps = False
+        fixed_eps = 0.0
+    elif n_ties == n_pairs:
+        estimate_eps = False
+        fixed_eps = _initial_draw_margin(all_pairs)
+    else:
+        estimate_eps = True
+        fixed_eps = 0.0
+
+    if not margin_cuts:
+        t_hat = math.log(max(base.draw_margin, _EPS_FLOOR)) if estimate_eps else 0.0
+        _val, _g, hess = _evaluate(
+            x_hat,
+            t_hat,
+            all_pairs,
+            prior_mean,
+            prior_precision,
+            estimate_eps=estimate_eps,
+            fixed_eps=fixed_eps,
+        )
+        n_params = len(hess)
+
+        def _deal_grad(dpairs: Sequence[_Pair]) -> list[float]:
+            _, g_d, _ = _evaluate(
+                x_hat,
+                t_hat,
+                dpairs,
+                [0.0] * n_free,
+                [0.0] * n_free,
+                estimate_eps=estimate_eps,
+                fixed_eps=fixed_eps,
+            )
+            return g_d
+    else:
+        active_deltas = tuple(
+            abs_bin_counts[r] > 0 and sum(abs_bin_counts[r + 1 :]) > 0
+            for r in range(1, max_bin)
+        )
+        t_vec: list[float] = []
+        if base.cutpoints and len(base.cutpoints) == max_bin:
+            if estimate_eps:
+                t_vec.append(math.log(max(base.cutpoints[0], _EPS_FLOOR)))
+            for r, is_active in enumerate(active_deltas, start=1):
+                if is_active:
+                    t_vec.append(
+                        math.log(max(base.cutpoints[r] - base.cutpoints[r - 1], _EPS_FLOOR))
+                    )
+        else:
+            t_vec = _initial_multicut_t(
+                all_pairs,
+                max_bin=max_bin,
+                estimate_eps1=estimate_eps,
+                fixed_eps1=fixed_eps,
+                active_deltas=active_deltas,
+            )
+        _val, _g, hess = _evaluate_multicut(
+            x_hat,
+            t_vec,
+            all_pairs,
+            prior_mean,
+            prior_precision,
+            max_bin=max_bin,
+            estimate_eps1=estimate_eps,
+            fixed_eps1=fixed_eps,
+            active_deltas=active_deltas,
+            include_prior=True,
+        )
+        n_params = len(hess)
+
+        def _deal_grad(dpairs: Sequence[_Pair]) -> list[float]:
+            _, g_d, _ = _evaluate_multicut(
+                x_hat,
+                t_vec,
+                dpairs,
+                prior_mean,
+                prior_precision,
+                max_bin=max_bin,
+                estimate_eps1=estimate_eps,
+                fixed_eps1=fixed_eps,
+                active_deltas=active_deltas,
+                include_prior=False,
+            )
+            return g_d
+
+    lower = _cholesky(hess)
+    inv_cols: list[list[float]] = []
+    try:
+        for i in range(n_free):
+            e_i = [0.0] * n_params
+            e_i[i] = 1.0
+            if lower is not None:
+                inv_cols.append(_cholesky_solve(lower, e_i))
+            else:
+                inv_cols.append(_solve(hess, e_i))
+    except ValueError:
+        return _fallback(valid=False)
+
+    proj_by_deal: list[list[float]] = []
+    for dpairs in deal_pair_lists:
+        g_d = _deal_grad(dpairs)
+        proj_by_deal.append(
+            [
+                _accurate_sum([inv_cols[i][p] * g_d[p] for p in range(n_params)])
+                for i in range(n_free)
+            ]
+        )
+
+    dof_scale = float(n_deals) / float(n_deals - 1)
+    sigmas: dict[str, float] = {}
+    cov: dict[tuple[str, str], float] = {}
+    for id_ in anchors_dict:
+        sigmas[id_] = 0.0
+        cov[(id_, id_)] = 0.0
+    for i, id_i in enumerate(free_ids):
+        if counts.get(id_i, 0) == 0:
+            sd_p = priors_dict.get(id_i, config.prior).sigma
+            sigmas[id_i] = sd_p
+            cov[(id_i, id_i)] = sd_p * sd_p
+            continue
+        for j in range(i, n_free):
+            id_j = free_ids[j]
+            if counts.get(id_j, 0) == 0:
+                continue
+            v_ij = dof_scale * _accurate_sum([u[i] * u[j] for u in proj_by_deal])
+            cov[(id_i, id_j)] = v_ij
+            cov[(id_j, id_i)] = v_ij
+        var_ii = cov.get((id_i, id_i), 0.0)
+        sigmas[id_i] = math.sqrt(max(0.0, var_ii)) if math.isfinite(var_ii) else math.inf
+
+    return ClusterCovariance(
+        sigmas=sigmas,
+        covariance=cov,
+        deals=n_deals,
+        valid=True,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class CompiledDealBootstrap:
+    """Pre-compressed deal table for fast warm-started deal-clustered bootstrap.
+
+    Each deal (all games sharing one ``seed``) is compressed once into dense
+    integer pair-slot counts so bootstrap replicates avoid re-scanning
+    ``PlayedGame`` lists, re-hashing ids, re-sorting pair keys, or computing
+    unused Laplace ``sigma`` inverses.  Supports both standard 3-outcome
+    probit and multi-threshold ``margin_cuts`` ordered probit.
+    """
+
+    free_ids: tuple[str, ...]
+    anchors: dict[str, float]
+    prior_mean: tuple[float, ...]
+    prior_precision: tuple[float, ...]
+    pair_keys: tuple[tuple[int, int, float, float], ...]
+    pair_s: float
+    max_bin: int
+    deal_pairs: tuple[tuple[tuple[int, int, int], ...], ...]
+    deal_n_pairs: tuple[int, ...]
+    deal_n_ties: tuple[int, ...]
+    deal_free_seen: tuple[tuple[int, ...], ...]
+    config: MleConfig
+    baseline: MleFit
+    baseline_x: tuple[float, ...]
+    baseline_t: float | None
+    baseline_t_vec: tuple[float, ...] | None
+
+
+def compile_deal_bootstrap(
+    games: Sequence[PlayedGame],
+    *,
+    anchors: Mapping[str, float],
+    priors: Mapping[str, Prior] | None = None,
+    config: MleConfig = MleConfig(),
+    baseline: MleFit | None = None,
+) -> CompiledDealBootstrap:
+    """Pre-compress sorted-seed deals and capture baseline warm-start coordinates."""
+    games_tuple = tuple(games)
+    anchors_dict = dict(anchors)
+    priors_dict = dict(priors or {})
+    base = (
+        baseline
+        if baseline is not None
+        else fit_mle(
+            games_tuple, anchors=anchors_dict, priors=priors_dict, config=config
+        )
+    )
+
+    by_deal: dict[int, list[PlayedGame]] = {}
+    all_seat_ids: set[str] = set()
+    for game in games_tuple:
+        by_deal.setdefault(game.seed, []).append(game)
+        all_seat_ids.update(game.seats)
+    sorted_deals = [by_deal[seed] for seed in sorted(by_deal)]
+
+    free_ids = tuple(sorted((all_seat_ids | set(priors_dict)) - set(anchors_dict)))
+    index = {id_: pos for pos, id_ in enumerate(free_ids)}
+    prior_mean = tuple(priors_dict.get(id_, config.prior).mu for id_ in free_ids)
+    prior_precision = tuple(
+        _prior_precision(priors_dict.get(id_, config.prior).sigma) for id_ in free_ids
+    )
+    pair_s = _pair_scale(config.beta)
+    margin_cuts = config.margin_cuts
+    max_bin = 1 + len(margin_cuts)
+    n_bins = 2 * max_bin + 1
+    idx_get = index.get
+    anc_get = anchors_dict.get
+
+    raw_deal_maps: list[dict[tuple[int, int, float, float], list[int]]] = []
+    deal_n_pairs: list[int] = []
+    deal_n_ties: list[int] = []
+    deal_free_seen: list[tuple[int, ...]] = []
+    all_keys: set[tuple[int, int, float, float]] = set()
+
+    for deal_games in sorted_deals:
+        dmap: dict[tuple[int, int, float, float], list[int]] = {}
+        d_pairs = 0
+        d_ties = 0
+        seen_in_deal: set[int] = set()
+        for game in deal_games:
+            seats = game.seats
+            scores = game.scores
+            n_seats = len(seats)
+            for first in range(n_seats):
+                left = seats[first]
+                sc_l = scores[first]
+                i_l = idx_get(left, -1)
+                if i_l >= 0:
+                    seen_in_deal.add(i_l)
+                mu_l = 0.0 if i_l >= 0 else anc_get(left, 0.0)
+                for second in range(first + 1, n_seats):
+                    right = seats[second]
+                    sc_r = scores[second]
+                    i_r = idx_get(right, -1)
+                    if i_r >= 0:
+                        seen_in_deal.add(i_r)
+                    mu_r = 0.0 if i_r >= 0 else anc_get(right, 0.0)
+                    d_pairs += 1
+                    if margin_cuts:
+                        kind = _classify_margin(float(sc_l) - float(sc_r), margin_cuts)
+                    elif sc_l > sc_r:
+                        kind = 1
+                    elif sc_l < sc_r:
+                        kind = -1
+                    else:
+                        kind = 0
+                    if kind == 0:
+                        d_ties += 1
+                    if (i_l, mu_l) <= (i_r, mu_r):
+                        key = (i_l, i_r, mu_l, mu_r)
+                    else:
+                        key = (i_r, i_l, mu_r, mu_l)
+                        kind = -kind
+                    bucket = dmap.get(key)
+                    if bucket is None:
+                        bucket = [0] * n_bins
+                        dmap[key] = bucket
+                        all_keys.add(key)
+                    bucket[kind + max_bin] += 1
+        raw_deal_maps.append(dmap)
+        deal_n_pairs.append(d_pairs)
+        deal_n_ties.append(d_ties)
+        deal_free_seen.append(tuple(sorted(seen_in_deal)))
+
+    pair_keys = tuple(sorted(all_keys))
+    slot_of = {key: pos for pos, key in enumerate(pair_keys)}
+    deal_pairs = tuple(
+        tuple(
+            (slot_of[key], b_idx, w_val)
+            for key, bucket in sorted(dmap.items(), key=lambda kv: slot_of[kv[0]])
+            for b_idx, w_val in enumerate(bucket)
+            if w_val
+        )
+        for dmap in raw_deal_maps
+    )
+
+    baseline_x = tuple(
+        base.ratings[id_].mu if id_ in base.ratings else prior_mean[pos]
+        for pos, id_ in enumerate(free_ids)
+    )
+    baseline_t = (
+        math.log(max(base.draw_margin, _EPS_FLOOR))
+        if (config.draw_margin is None and base.margin_identified and base.draw_margin > 0.0)
+        else None
+    )
+    baseline_t_vec: tuple[float, ...] | None = None
+    if margin_cuts and base.cutpoints and len(base.cutpoints) == max_bin:
+        tv: list[float] = []
+        if config.draw_margin is None and base.margin_identified and base.cutpoints[0] > 0.0:
+            tv.append(math.log(max(base.cutpoints[0], _EPS_FLOOR)))
+        for r in range(1, max_bin):
+            delta_r = base.cutpoints[r] - base.cutpoints[r - 1]
+            if delta_r > 0.0:
+                tv.append(math.log(max(delta_r, _EPS_FLOOR)))
+        baseline_t_vec = tuple(tv)
+    return CompiledDealBootstrap(
+        free_ids=free_ids,
+        anchors=anchors_dict,
+        prior_mean=prior_mean,
+        prior_precision=prior_precision,
+        pair_keys=pair_keys,
+        pair_s=pair_s,
+        max_bin=max_bin,
+        deal_pairs=deal_pairs,
+        deal_n_pairs=tuple(deal_n_pairs),
+        deal_n_ties=tuple(deal_n_ties),
+        deal_free_seen=tuple(deal_free_seen),
+        config=config,
+        baseline=base,
+        baseline_x=baseline_x,
+        baseline_t=baseline_t,
+        baseline_t_vec=baseline_t_vec,
+    )
+
+
+def fit_deal_replicate(
+    compiled: CompiledDealBootstrap,
+    deal_multiplicities: Mapping[int, int] | Sequence[int],
+    *,
+    warm_start: bool = True,
+) -> dict[str, float]:
+    """Fit one bootstrap replicate directly from deal multiplicities.
+
+    Accepts either a mapping ``{deal_idx: mult}`` or a dense sequence of
+    length ``len(compiled.deal_pairs)`` where entry ``d`` is the multiplicity
+    of deal ``d``.  Returns ``{id: mu}`` for every anchor and free id.
+    """
+    n_slots = len(compiled.pair_keys)
+    max_bin = compiled.max_bin
+    n_bins = 2 * max_bin + 1
+    weights = [0] * (n_slots * n_bins)
+    n_pairs = 0
+    n_ties = 0
+    seen_free = [False] * len(compiled.free_ids)
+    abs_bin_counts = [0] * (max_bin + 1)
+
+    d_pairs = compiled.deal_pairs
+    d_np = compiled.deal_n_pairs
+    d_nt = compiled.deal_n_ties
+    d_seen = compiled.deal_free_seen
+
+    if isinstance(deal_multiplicities, Mapping):
+        iter_deals = deal_multiplicities.items()
+    else:
+        iter_deals = enumerate(deal_multiplicities)
+
+    for deal_idx, mult in iter_deals:
+        if mult <= 0:
+            continue
+        n_pairs += mult * d_np[deal_idx]
+        n_ties += mult * d_nt[deal_idx]
+        for free_i in d_seen[deal_idx]:
+            seen_free[free_i] = True
+        for slot, b_idx, w_val in d_pairs[deal_idx]:
+            add_w = mult * w_val
+            weights[slot * n_bins + b_idx] += add_w
+            abs_bin_counts[abs(b_idx - max_bin)] += add_w
+
+    pair_s = compiled.pair_s
+    pairs: list[_Pair] = []
+    margin_cuts = compiled.config.margin_cuts
+    if not margin_cuts:
+        for slot, (i_a, i_b, mu_a, mu_b) in enumerate(compiled.pair_keys):
+            base_off = slot * 3
+            w_neg = weights[base_off]
+            w_tie = weights[base_off + 1]
+            w_pos = weights[base_off + 2]
+            if w_pos:
+                pairs.append(_Pair(i_a, i_b, mu_a, mu_b, pair_s, 1, float(w_pos)))
+            if w_neg:
+                pairs.append(_Pair(i_a, i_b, mu_a, mu_b, pair_s, -1, float(w_neg)))
+            if w_tie:
+                pairs.append(_Pair(i_a, i_b, mu_a, mu_b, pair_s, 0, float(w_tie)))
+    else:
+        for slot, (i_a, i_b, mu_a, mu_b) in enumerate(compiled.pair_keys):
+            base_off = slot * n_bins
+            for b_idx in range(n_bins):
+                w_val = weights[base_off + b_idx]
+                if w_val:
+                    pairs.append(
+                        _Pair(i_a, i_b, mu_a, mu_b, pair_s, b_idx - max_bin, float(w_val))
+                    )
+
+    cfg = compiled.config
+    if cfg.draw_margin is not None:
+        estimate_eps = False
+        fixed_eps = max(float(cfg.draw_margin), _EPS_FLOOR)
+    elif n_ties == 0:
+        estimate_eps = False
+        fixed_eps = 0.0
+    elif n_ties == n_pairs:
+        estimate_eps = False
+        fixed_eps = _initial_draw_margin(pairs)
+    else:
+        estimate_eps = True
+        fixed_eps = 0.0
+
+    x_init = (
+        [
+            compiled.baseline_x[i] if seen_free[i] else compiled.prior_mean[i]
+            for i in range(len(compiled.free_ids))
+        ]
+        if warm_start
+        else None
+    )
+
+    if not margin_cuts:
+        t_init = compiled.baseline_t if (warm_start and estimate_eps) else None
+        x, _t, _iters, _conv, _val, _grad, _hess = _solve_newton_map(
+            pairs,
+            compiled.prior_mean,
+            compiled.prior_precision,
+            config=cfg,
+            estimate_eps=estimate_eps,
+            fixed_eps=fixed_eps,
+            x_init=x_init,
+            t_init=t_init,
+        )
+    else:
+        active_deltas = tuple(
+            abs_bin_counts[r] > 0 and sum(abs_bin_counts[r + 1 :]) > 0
+            for r in range(1, max_bin)
+        )
+        t_init_vec = compiled.baseline_t_vec if warm_start else None
+        x, _tv, _iters, _conv, _val, _grad, _hess = _solve_multicut_map(
+            pairs,
+            compiled.prior_mean,
+            compiled.prior_precision,
+            config=cfg,
+            max_bin=max_bin,
+            estimate_eps1=estimate_eps,
+            fixed_eps1=fixed_eps,
+            active_deltas=active_deltas,
+            x_init=x_init,
+            t_init=t_init_vec,
+        )
+
+    out: dict[str, float] = dict(compiled.anchors)
+    for pos, id_ in enumerate(compiled.free_ids):
+        out[id_] = x[pos] if seen_free[pos] else compiled.prior_mean[pos]
+    return out

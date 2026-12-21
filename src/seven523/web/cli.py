@@ -2,8 +2,8 @@
 
 The browser table runs the same pool, prior and artifact layout as the
 ``7g523-elo`` CLI, so a placement session started here is the same session the
-terminal tool would write: ``traces/sessions/<id>/``.  Free-play traces go to
-``traces/web/<run-id>/`` and replay with ``7g523-play --replay``.
+terminal tool would write: ``traces/ranked/<id>/``.  Free-play traces go to
+``traces/free/<run-id>/`` and replay with ``7g523-play --replay``.
 """
 
 from __future__ import annotations
@@ -47,13 +47,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--sessions-dir",
-        default="traces/sessions",
-        help="定级会话目录的父目录（默认 traces/sessions）",
+        default="traces/ranked",
+        help="排位赛会话目录的父目录（默认 traces/ranked）",
     )
     parser.add_argument(
         "--trace-dir",
-        default="traces/web",
-        help="自由对战 trace 的父目录（默认 traces/web）",
+        default="traces/free",
+        help="自由对战 trace 的父目录（默认 traces/free）",
     )
     parser.add_argument(
         "--profile",
@@ -118,7 +118,10 @@ def main(
                 subjects = doc.get("subjects") or []
                 if subjects and all(
                     isinstance(s, Mapping)
-                    and (s.get("universal") is True or s.get("spec") == "random")
+                    and (
+                        s.get("universal") is True
+                        or s.get("spec") in ("random", "strongest")
+                    )
                     and not str(s.get("spec") or "").startswith("rolloutt:")
                     for s in subjects
                 ):

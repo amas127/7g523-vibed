@@ -53,7 +53,14 @@ from ..placement import (
     new_session_id,
     session_player_labels,
 )
-from ..policies import Policy, buildable_by_grammar, is_npz_spec, policy_from_spec
+from ..placement.fast_rank import score_trace_with_policy, twin_deal_luck
+from ..policies import (
+    SCRIPTED_SPECS,
+    Policy,
+    buildable_by_grammar,
+    is_npz_spec,
+    policy_from_spec,
+)
 from ..prior import TracePrior
 from ..record import policy_seed
 from ..rules import DEFAULT_RULES, RULES_REVISION, Rules
@@ -61,12 +68,15 @@ from ..study import load_manifest
 from ..trace import (
     build_trace,
     initial_snapshot,
+    load_trace,
+    rules_from_json,
     save_trace,
     step_record,
     trace_filename,
 )
 from ..universal import rules_for_table
 from .profile import AccountManager, ProfileStore
+from .replay import build_replay_document
 from .view import (
     card_json,
     combo_json,
@@ -138,7 +148,7 @@ def npnet_available() -> bool:
 
 def spec_requires_torch(spec: str | None) -> bool:
     """Whether ``spec`` requires PyTorch (``.pt`` or non-grammar search spec)."""
-    if not spec or spec == "random" or is_npz_spec(spec):
+    if not spec or spec in SCRIPTED_SPECS or is_npz_spec(spec):
         return False
     return spec.startswith("ckpt:") or not buildable_by_grammar(spec)
 
@@ -172,9 +182,9 @@ class WebConfig:
     prior: Path | None = None
     device: str = "cpu"
     #: Placement sessions land here, one ``session-<stamp>/`` directory each.
-    sessions_dir: Path = Path("traces/sessions")
+    sessions_dir: Path = Path("traces/ranked")
     #: Free-play traces land under ``free_traces_dir/<run-id>/``.
-    free_traces_dir: Path = Path("traces/web")
+    free_traces_dir: Path = Path("traces/free")
     #: Persistent career profile, saved rank scores, and achievements JSON.
     profile_path: Path = Path("traces/profile.json")
     #: Server RNG seed for dealing; ``None`` is random.
@@ -218,6 +228,7 @@ class TableSession:
         prior: TracePrior | None,
         search_configs: Mapping[str, Mapping[str, Any]] | None = None,
         opponent_labels: Mapping[str, str] | None = None,
+        opponent_mu_by_players: Mapping[str, Mapping[str, float]] | None = None,
         rules: Rules = DEFAULT_RULES,
         rng: random.Random | None = None,
         run_id: str | None = None,
@@ -238,6 +249,16 @@ class TableSession:
             for id_, label in (opponent_labels or {}).items()
             if str(label).strip()
         }
+        #: Optional per-player-count (N=2/3/4) calibrated ratings per opponent id.
+        self.opponent_mu_by_players: dict[str, dict[str, float]] = {}
+        for id_, by_n in (opponent_mu_by_players or {}).items():
+            parsed = {
+                str(n_key): float(mu_val)
+                for n_key, mu_val in by_n.items()
+                if mu_val is not None
+            }
+            if parsed:
+                self.opponent_mu_by_players[str(id_)] = parsed
         self.anchors = {str(key): float(value) for key, value in anchors.items()}
         self.prior = prior
         self.rng = rng or random.Random(web_config.seed)
@@ -245,6 +266,9 @@ class TableSession:
         self.opponent_by_id = {opponent.id: opponent for opponent in self.opponents}
         self.account_manager = AccountManager(web_config.profile_path)
         self._universal_spec_cache: dict[str, bool] = {}
+        self._best_model_cache: dict[
+            tuple[int, int, bool], tuple[Any, str, str] | None
+        ] = {}
         self.lock = threading.RLock()
         self.manifest_warnings: list[str] = []
         # Crash recovery: settle any ranked game left in-flight by a hard exit.
@@ -344,6 +368,31 @@ class TableSession:
             and isinstance(entry.get("label"), str)
             and entry["label"].strip()
         }
+        opponent_mu_by_players: dict[str, dict[str, float]] = {}
+        top_levels_by_players = manifest.get("levels_by_players")
+        if isinstance(top_levels_by_players, Mapping):
+            for n_key, lvl_map in top_levels_by_players.items():
+                if not isinstance(lvl_map, Mapping):
+                    continue
+                for opp_id, mu_val in lvl_map.items():
+                    if isinstance(mu_val, (int, float)):
+                        opponent_mu_by_players.setdefault(str(opp_id), {})[
+                            str(n_key)
+                        ] = float(mu_val)
+        for entry in manifest.get("subjects") or []:
+            if not isinstance(entry, Mapping) or entry.get("id") is None:
+                continue
+            by_p = entry.get("mu_by_players")
+            if isinstance(by_p, Mapping):
+                parsed = {
+                    str(n_key): float(mu_val)
+                    for n_key, mu_val in by_p.items()
+                    if isinstance(mu_val, (int, float))
+                }
+                if parsed:
+                    opponent_mu_by_players.setdefault(str(entry["id"]), {}).update(
+                        parsed
+                    )
         prior = None
         if web_config.prior is not None:
             prior = TracePrior.load(web_config.prior)
@@ -354,6 +403,7 @@ class TableSession:
             prior=prior,
             search_configs=search_configs,
             opponent_labels=opponent_labels,
+            opponent_mu_by_players=opponent_mu_by_players,
         )
         session.manifest_warnings = [str(warning.message) for warning in caught]
         return session
@@ -392,8 +442,7 @@ class TableSession:
         #: Effective free-play search parameters for the live game.
         self.search: dict[str, float] = {}
         self.free_search_enabled = False
-        #: The built opponent policy of the live free game (the live estimate
-        #: readout asks it for the raw critic/outcome heads).
+        #: The built opponent policy of the live free game.
         self.free_policy: Policy | None = None
         #: Whether the live free game opted into the model estimate panel.
         self.show_estimate = False
@@ -408,7 +457,7 @@ class TableSession:
 
     def _is_universal_spec(self, spec: str | None) -> bool:
         """Torch-free cached check for whether ``spec`` plays arbitrary ``(N, H)`` tables."""
-        if not spec or spec == "random":
+        if not spec or spec in SCRIPTED_SPECS:
             return True
         if spec in self._universal_spec_cache:
             return self._universal_spec_cache[spec]
@@ -448,7 +497,7 @@ class TableSession:
         """Whether the active search plugin can wrap ``spec`` on classic 2x7."""
         if self.web_config.search is None or self.web_config.policy_factory is None:
             return False
-        if not spec or spec == "random":
+        if not spec or spec in SCRIPTED_SPECS:
             return False
         if self._is_universal_spec(spec):
             return False
@@ -469,7 +518,7 @@ class TableSession:
         """Whether ``free_play_policy`` should route ``spec`` through ``policy_factory``."""
         if self.web_config.policy_factory is None:
             return False
-        if not spec or spec == "random":
+        if not spec or spec in SCRIPTED_SPECS:
             return True
         if self._is_universal_spec(spec):
             return False
@@ -495,6 +544,11 @@ class TableSession:
                         else {}
                     ),
                     "mu": opponent.mu,
+                    **(
+                        {"mu_by_players": dict(self.opponent_mu_by_players[opponent.id])}
+                        if opponent.id in self.opponent_mu_by_players
+                        else {}
+                    ),
                     "sigma": opponent.sigma,
                     "anchor": bool(opponent.anchor),
                     "spec": opponent.spec,
@@ -524,7 +578,7 @@ class TableSession:
                 },
                 "rank_tiers": list(RANK_TIERS),
                 "ranking_presets": list(FAST_RANK_PRESETS.values()),
-                "profile": self.profile_store.to_dict(),
+                "profile": self._profile_with_career_records(),
                 "account_state": self.accounts_document(),
                 "opponents": opponents,
                 "anchors": dict(self.anchors),
@@ -993,13 +1047,14 @@ class TableSession:
                     raise WebError("排位池含 .npz 对手，需要 numpy 推理运行时")
 
         prior_mu = 145.0
-        prior_sigma = 85.0
+        prior_sigma = 100.0
         prior_games = 0
         seat_start = 0
         continued = False
         last_opponent_id: str | None = None
         last_soft_score: float | None = None
         initial_obs: list[tuple[float, float]] = []
+        initial_traj_mus: list[float] = []
         if bool(request.get("continue_career", False)):
             prof = self.profile_store.to_dict()
             cr = prof.get("current_rank")
@@ -1007,7 +1062,7 @@ class TableSession:
                 prior_mu = float(request["continue_mu"])
                 raw_sd = request.get("continue_sigma")
                 base_sd = float(raw_sd) if isinstance(raw_sd, (int, float)) else 30.0
-                prior_sigma = max(18.0, min(85.0, base_sd))
+                prior_sigma = max(18.0, min(100.0, base_sd))
                 prior_games = int(cr.get("games_played") or 0) if isinstance(cr, Mapping) else 0
                 seat_start = prior_games % 2
                 continued = True
@@ -1026,6 +1081,11 @@ class TableSession:
                     and isinstance(x.get("opp_mu"), (int, float))
                     and isinstance(x.get("y"), (int, float))
                 ][-RANK_WINDOW_SIZE:]
+                parsed_trajs = [
+                    float(v)
+                    for v in (cr.get("recent_traj_mus") or [])
+                    if isinstance(v, (int, float))
+                ][-RANK_WINDOW_SIZE:]
                 if parsed_obs and (
                     len(parsed_obs) >= prior_games or len(parsed_obs) >= RANK_WINDOW_SIZE
                 ):
@@ -1033,12 +1093,14 @@ class TableSession:
                     # RANK_WINDOW_SIZE games with the neutral base prior so old
                     # history ages out cleanly.
                     prior_mu = 145.0
-                    prior_sigma = 85.0
+                    prior_sigma = 100.0
                     initial_obs = parsed_obs
+                    if use_prior:
+                        initial_traj_mus = parsed_trajs
                 else:
                     prior_mu = float(cr["mu"])
                     base_sd = float(cr.get("sigma") or 32.0)
-                    prior_sigma = max(18.0, min(85.0, base_sd))
+                    prior_sigma = max(18.0, min(100.0, base_sd))
 
         # Rank mode always draws a fresh random seed; user-supplied seeds are ignored.
         seed = self.rng.randrange(1 << 32)
@@ -1054,6 +1116,7 @@ class TableSession:
             last_soft_score=last_soft_score,
             window_size=RANK_WINDOW_SIZE,
             initial_obs=initial_obs,
+            initial_traj_mus=initial_traj_mus,
         )
         self.mode = "ranking"
         self.show_estimate = False
@@ -1133,8 +1196,9 @@ class TableSession:
                     if combo.kind == ComboKind.SMALL_BOMB and len(combo.cards) == 3:
                         trick_small_bomb_ranks.add(combo.cards[0].rank)
                     if (
-                        view.incumbent is not None
-                        and view.incumbent.is_bomb
+                        combo.kind == ComboKind.BIG_BOMB
+                        and view.incumbent is not None
+                        and view.incumbent.kind == ComboKind.BIG_BOMB
                         and view.last_player != self.human_seat
                     ):
                         self.game_feats["counter_bomb"] = True
@@ -1412,11 +1476,12 @@ class TableSession:
         return None
 
     def free_play_estimate(self) -> dict[str, Any] | None:
-        """The opponent model's live one-pass readout for the human's seat.
+        """Best available neural model's live one-pass readout for the human's seat.
 
-        ``None`` unless the free-play request opted in and the built policy
-        carries a value/outcome readout (a neural ``ckpt:`` opponent; the
-        search wrapper delegates to its base policy).  Unified jump-shaped
+        Always prefers the strongest compatible model in ``self.opponents``
+        (e.g. ``Lv.6 万象宗师``) rather than the opponent the player happens to
+        be fighting against; falls back to ``self.free_policy`` only when no
+        playable neural model is configured in the roster.  Unified jump-shaped
         critics (e.g. ``arcsin`` with ``win_jump=1.0`` whose raw target range
         is ``[-(1+win_jump), +(1+win_jump)]``) are rescaled back to point
         margin units and bounded to the mathematically reachable final margin
@@ -1426,7 +1491,11 @@ class TableSession:
         """
         if not self.show_estimate or self.mode != "free" or self.view is None:
             return None
-        reader = getattr(self.free_policy, "value_and_outcome", None)
+        best = self._best_model_policy(
+            self.active_rules, require_score_actions=False, optional=True
+        )
+        eval_policy = best[0] if best is not None else self.free_policy
+        reader = getattr(eval_policy, "value_and_outcome", None)
         if reader is None:
             return None
         try:
@@ -1434,7 +1503,7 @@ class TableSession:
         except Exception:  # noqa: BLE001 - a readout never breaks the table
             return None
         raw_val = float(value)
-        agent = self._unwrap_agent(self.free_policy)
+        agent = self._unwrap_agent(eval_policy)
         vf_outcome = bool(getattr(agent, "vf_outcome", False))
         rew_mode = str(getattr(agent, "reward_shaping", "terminal") or "terminal")
         win_jump = float(getattr(agent, "win_jump", 0.0) or 0.0)
@@ -1525,9 +1594,16 @@ class TableSession:
             "margin": expected_score - avg_score,
         }
 
+    def _profile_with_career_records(
+        self, doc: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        out = dict(doc) if doc is not None else self.profile_store.to_dict()
+        out["career_records"] = self.account_manager.list_career_records()
+        return out
+
     def profile_document(self) -> dict[str, Any]:
         with self.lock:
-            return self.profile_store.to_dict()
+            return self._profile_with_career_records()
 
     def accounts_document(self) -> dict[str, Any]:
         with self.lock:
@@ -1550,7 +1626,10 @@ class TableSession:
             except ValueError as exc:
                 raise WebError(str(exc), status=400) from exc
             store.resolve_pending_ranked_game(reason="crash_recovery")
-            return {"account_state": state, "profile": store.to_dict()}
+            return {
+                "account_state": state,
+                "profile": self._profile_with_career_records(store.to_dict()),
+            }
 
     def account_login(self, request: Mapping[str, Any]) -> dict[str, Any]:
         with self.lock:
@@ -1562,14 +1641,20 @@ class TableSession:
             except ValueError as exc:
                 raise WebError(str(exc), status=400) from exc
             store.resolve_pending_ranked_game(reason="crash_recovery")
-            return {"account_state": state, "profile": store.to_dict()}
+            return {
+                "account_state": state,
+                "profile": self._profile_with_career_records(store.to_dict()),
+            }
 
     def account_logout(self) -> dict[str, Any]:
         with self.lock:
             self._guard_account_switch()
             state, store = self.account_manager.logout()
             store.resolve_pending_ranked_game(reason="crash_recovery")
-            return {"account_state": state, "profile": store.to_dict()}
+            return {
+                "account_state": state,
+                "profile": self._profile_with_career_records(store.to_dict()),
+            }
 
     def account_password(self, request: Mapping[str, Any]) -> dict[str, Any]:
         with self.lock:
@@ -1579,7 +1664,10 @@ class TableSession:
                 state = self.account_manager.set_password(cur_pw, new_pw)
             except ValueError as exc:
                 raise WebError(str(exc), status=400) from exc
-            return {"account_state": state, "profile": self.profile_store.to_dict()}
+            return {
+                "account_state": state,
+                "profile": self._profile_with_career_records(),
+            }
 
     def account_delete(self, request: Mapping[str, Any]) -> dict[str, Any]:
         with self.lock:
@@ -1590,23 +1678,30 @@ class TableSession:
                 state, store = self.account_manager.delete_account(username, password)
             except ValueError as exc:
                 raise WebError(str(exc), status=400) from exc
-            return {"account_state": state, "profile": store.to_dict()}
+            return {
+                "account_state": state,
+                "profile": self._profile_with_career_records(store.to_dict()),
+            }
 
     def save_profile_action(self, request: Mapping[str, Any]) -> dict[str, Any]:
         with self.lock:
             action = str(request.get("action") or "save_rank")
             if action == "set_name":
-                return self.profile_store.set_player_name(str(request.get("player_name") or ""))
+                doc = self.profile_store.set_player_name(str(request.get("player_name") or ""))
+                return self._profile_with_career_records(doc)
             if action == "sync":
                 client_doc = request.get("profile")
                 if isinstance(client_doc, Mapping):
-                    return self.profile_store.merge_client_profile(client_doc)
-                return self.profile_store.to_dict()
+                    doc = self.profile_store.merge_client_profile(client_doc)
+                    return self._profile_with_career_records(doc)
+                return self._profile_with_career_records()
             if action == "save_rank":
+                active_acct = self.account_manager.active_username
+                cur_name = self.profile_store.to_dict().get("player_name")
                 if self.mode == "ranking" and self.ranking_session is not None and self.ranking_session.records:
                     rep = self.ranking_session.report()
                     h = rep["human"]
-                    return self.profile_store.save_rank_snapshot(
+                    doc = self.profile_store.save_rank_snapshot(
                         mu=float(h["mu"]),
                         sigma=float(h["sigma"]),
                         ci_half_width=float(h["ci_half_width"]),
@@ -1616,25 +1711,239 @@ class TableSession:
                         wins=int(h["wins"]),
                         losses=int(h["losses"]),
                         draws=int(h["draws"]),
+                        account=active_acct,
+                        player_name=cur_name,
                     )
+                    return self._profile_with_career_records(doc)
                 raw_mu = request.get("mu")
                 if isinstance(raw_mu, (int, float)):
                     raw_sd = request.get("sigma", 30.0)
                     raw_hw = request.get("ci_half_width", float(raw_sd) * 1.96)
-                    return self.profile_store.save_rank_snapshot(
+                    doc = self.profile_store.save_rank_snapshot(
                         mu=float(raw_mu),
                         sigma=float(raw_sd),
                         ci_half_width=float(raw_hw),
                         games_played=int(request.get("games_played") or 0),
                         label=str(request.get("label") or ""),
                         preset=str(request.get("preset") or "quick"),
+                        account=active_acct,
+                        player_name=cur_name,
                     )
+                    return self._profile_with_career_records(doc)
                 raise WebError("没有可保存的排位成绩")
             raise WebError(f"未知档案操作：{action!r}")
 
     def reset_profile(self) -> dict[str, Any]:
         with self.lock:
-            return self.profile_store.reset()
+            return self._profile_with_career_records(self.profile_store.reset())
+
+    def _resolve_replay_path(self, raw_path: str) -> Path:
+        raw = str(raw_path or "").strip()
+        if not raw:
+            raise WebError("未指定回放文件", status=400)
+        candidates = [Path(raw)]
+        if not Path(raw).is_absolute():
+            candidates.append(self.web_config.free_traces_dir.parent / raw)
+        resolved: Path | None = None
+        for cand in candidates:
+            try:
+                r = cand.resolve()
+            except OSError:
+                continue
+            if r.is_file():
+                resolved = r
+                break
+        if resolved is None:
+            raise WebError("找不到该对局的回放文件（可能已被移动或清理）", status=404)
+        if resolved.suffix.lower() != ".json":
+            raise WebError("仅支持读取 .json 对局回放文件", status=400)
+        allowed_roots = (
+            self.web_config.free_traces_dir.resolve(),
+            self.web_config.sessions_dir.resolve(),
+            (self.web_config.free_traces_dir.parent / "web").resolve(),
+            (self.web_config.sessions_dir.parent / "sessions").resolve(),
+        )
+        in_allowed = any(
+            resolved == root or root in resolved.parents for root in allowed_roots
+        )
+        if not in_allowed and self.trace_path:
+            try:
+                if resolved == Path(self.trace_path).resolve():
+                    in_allowed = True
+            except OSError:
+                pass
+        if not in_allowed:
+            raise WebError("拒绝访问回放目录之外的文件", status=403)
+        return resolved
+
+    def _best_model_policy(
+        self,
+        rules: Rules,
+        *,
+        require_score_actions: bool = False,
+        optional: bool = False,
+    ) -> tuple[Any, str, str] | None:
+        """Build (and cache) the highest-rated playable neural model for ``rules``."""
+        cache_key = (
+            int(rules.num_players),
+            int(rules.hand_size),
+            bool(require_score_actions),
+        )
+        if cache_key in self._best_model_cache:
+            cached = self._best_model_cache[cache_key]
+            if cached is not None or optional:
+                return cached
+            raise WebError("当前环境缺少可用的神经模型，无法生成 AI 出牌建议", status=503)
+
+        is_classic = rules.num_players == 2 and rules.hand_size == 7
+        ranked_opps = sorted(self.opponents, key=lambda o: float(o.mu), reverse=True)
+        required_attr = "score_actions" if require_score_actions else "value_and_outcome"
+        found: tuple[Any, str, str] | None = None
+        for opp in ranked_opps:
+            spec = opp.spec or ""
+            if not spec or spec in SCRIPTED_SPECS:
+                continue
+            if not is_classic and not self._is_universal_spec(spec):
+                continue
+            raw_spec = (
+                "ckpt:" + spec[len("rolloutt:") :]
+                if spec.startswith("rolloutt:")
+                else spec
+            )
+            if is_npz_spec(raw_spec):
+                if not npnet_available():
+                    continue
+            elif not torch_available():
+                continue
+            try:
+                if self.web_config.policy_factory is not None:
+                    pol = self.web_config.policy_factory(raw_spec, rules, 0, {})
+                else:
+                    pol = policy_from_spec(
+                        raw_spec, rules, seed=0, device=self.web_config.device
+                    )
+            except Exception:
+                continue
+            if hasattr(pol, required_attr):
+                found = (pol, opp.id, self.opponent_label(opp.id))
+                break
+        self._best_model_cache[cache_key] = found
+        if found is not None or optional:
+            return found
+        raise WebError("当前环境缺少可用的神经模型，无法生成 AI 出牌建议", status=503)
+
+    def _strongest_advisor_policy(
+        self, rules: Rules, *, optional: bool = False
+    ) -> tuple[Any, str, str] | None:
+        """Build the highest-rated playable neural policy compatible with ``rules``."""
+        return self._best_model_policy(
+            rules, require_score_actions=True, optional=optional
+        )
+
+    def _score_ranked_trace(self, trace: Mapping[str, Any]) -> float | None:
+        """Score a ranked game trajectory using our strongest available model."""
+        raw_rules = trace.get("rules")
+        rules = rules_from_json(raw_rules) if isinstance(raw_rules, Mapping) else self.rules
+        best = self._best_model_policy(rules, require_score_actions=True, optional=True)
+        if best is None:
+            return None
+        return score_trace_with_policy(trace, best[0])
+
+    def _twin_deal_luck(self, seed: int, seat: int) -> float | None:
+        """Run a Duplicate-Bridge mirror deal (best model vs itself) on ``(seed, seat)``."""
+        best = self._best_model_policy(
+            self.rules, require_score_actions=False, optional=True
+        )
+        if best is None:
+            return None
+        return twin_deal_luck(seed, seat, best[0], self.rules)
+
+    def _best_teacher_mu(self) -> float | None:
+        best = self._best_model_policy(
+            self.rules, require_score_actions=True, optional=True
+        )
+        if best is not None:
+            opp = self.opponent_by_id.get(best[1])
+            if opp is not None:
+                return float(opp.mu)
+        return max((float(o.mu) for o in self.opponents), default=None)
+
+    def load_replay(self, request: Mapping[str, Any]) -> dict[str, Any]:
+        """Load and reconstruct a saved trace JSON for interactive replay."""
+        with self.lock:
+            raw_advisor = request.get("with_advisor", False)
+            if raw_advisor == "auto":
+                advisor_factory = lambda r: self._strongest_advisor_policy(r, optional=True)
+            elif bool(raw_advisor):
+                advisor_factory = self._strongest_advisor_policy
+            else:
+                advisor_factory = None
+            uploaded_trace = request.get("trace")
+            if uploaded_trace is not None:
+                if not isinstance(uploaded_trace, Mapping):
+                    raise WebError("回放文件格式无效：需要 JSON 对象", status=400)
+                filename = str(request.get("filename") or "").strip() or None
+                try:
+                    return build_replay_document(
+                        uploaded_trace,
+                        trace_path=filename,
+                        label_for_opponent=self.opponent_label,
+                        require_integrity=True,
+                        advisor_factory=advisor_factory,
+                    )
+                except WebError:
+                    raise
+                except (ValueError, KeyError, TypeError) as exc:
+                    raise WebError(str(exc), status=400) from exc
+
+            trace_id = str(request.get("trace_id") or "").strip()
+            raw_path = str(request.get("trace_path") or "").strip()
+            meta_mode: str | None = None
+            meta_opp_id = ""
+            meta_opp_label = ""
+            recent = self.profile_store.to_dict().get("recent_traces") or []
+            matched: Mapping[str, Any] | None = None
+            if trace_id:
+                for entry in recent:
+                    if isinstance(entry, Mapping) and str(entry.get("id") or "") == trace_id:
+                        matched = entry
+                        break
+                if matched is None:
+                    raise WebError("未在当前档案中找到该对局记录", status=404)
+                if not raw_path:
+                    raw_path = str(matched.get("trace_path") or "").strip()
+            elif raw_path:
+                for entry in recent:
+                    if (
+                        isinstance(entry, Mapping)
+                        and str(entry.get("trace_path") or "").strip() == raw_path
+                    ):
+                        matched = entry
+                        break
+            elif self.trace_path:
+                raw_path = str(self.trace_path)
+
+            if matched is not None:
+                meta_mode = str(matched.get("mode") or "") or None
+                meta_opp_id = str(matched.get("opponent_id") or "")
+                meta_opp_label = str(matched.get("opponent_label") or "")
+
+            path = self._resolve_replay_path(raw_path)
+            try:
+                trace_doc = load_trace(path)
+                return build_replay_document(
+                    trace_doc,
+                    trace_path=str(path),
+                    mode=meta_mode,
+                    opponent_id=meta_opp_id,
+                    opponent_label=meta_opp_label,
+                    label_for_opponent=self.opponent_label,
+                    advisor_factory=advisor_factory,
+                )
+            except WebError:
+                raise
+            except (ValueError, KeyError, json.JSONDecodeError) as exc:
+                raise WebError(f"回放文件解析失败：{exc}", status=400) from exc
 
     def ranking_progress(self) -> dict[str, Any] | None:
         session = self.ranking_session
@@ -1698,7 +2007,7 @@ class TableSession:
                 "tricks_completed": self.tricks_completed,
                 "log": list(self.log),
                 "ranking": self.ranking_progress(),
-                "profile": self.profile_store.to_dict(),
+                "profile": self._profile_with_career_records(),
                 "account": self.account_manager.state_dict()["current"],
                 "newly_unlocked": list(self.newly_unlocked),
                 "result": self.result,
@@ -1774,6 +2083,9 @@ class _FastRankDriver:
             rules=table.rules,
             rng=random.Random(seed),
             trace_prior=table.prior if use_prior else None,
+            trajectory_scorer=table._score_ranked_trace if use_prior else None,
+            twin_luck_fn=table._twin_deal_luck if use_prior else None,
+            teacher_mu=table._best_teacher_mu(),
             device=table.web_config.device,
             policy_factory=policy_factory,
         )
@@ -1907,6 +2219,7 @@ class _FastRankDriver:
             last_opponent_id=rec.opponent_id,
             last_soft_score=rec.soft_score,
             latest_obs=(float(scheduled.opponent.mu), float(rec.soft_score)),
+            latest_traj_mu=rec.traj_mu,
             reset_obs=(not session.config.continued_from_career and len(session.records) == 1),
         )
         seen_ids = {a["id"] for a in newly}

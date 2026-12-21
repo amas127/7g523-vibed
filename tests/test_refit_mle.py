@@ -1804,3 +1804,32 @@ def test_transitivity_leave_one_bank_out_sees_conflicting_banks(tmp_path, capsys
     assert zs[0] * zs[1] < 0.0
     assert math.isfinite(pair["z"])
     assert transitivity["max_abs_z"] == pytest.approx(abs(pair["z"]))
+
+
+def test_cli_margin_cuts_and_sandwich_ci(tmp_path, capsys):
+    rows = []
+    for seed in range(30):
+        rows.append(_row(seed, ("strong", "random"), (85, 15) if seed % 3 else (60, 40)))
+        rows.append(_row(seed, ("random", "strong"), (40, 60) if seed % 4 else (50, 50)))
+    games = _write_jsonl(tmp_path / "games.jsonl", rows)
+    assert (
+        refit.main(
+            [
+                "--games",
+                str(games),
+                "--margin-cuts",
+                "30",
+                "--bootstrap",
+                "0",
+                "--sandwich-ci",
+                "--json",
+            ]
+        )
+        == 0
+    )
+    doc = _strict_load(capsys.readouterr().out)
+    assert doc["converged"] is True
+    assert doc["ci_source"] == "deal-sandwich(deals=30)"
+    lo, hi = doc["ci"]["strong"]
+    assert lo < doc["levels"]["strong"] < hi
+

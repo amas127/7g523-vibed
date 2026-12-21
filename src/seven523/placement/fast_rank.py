@@ -18,10 +18,12 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from ..game import Game
 from ..policies import Policy, buildable_by_grammar, policy_from_spec
 from ..prior import TracePrior, session_mean
 from ..record import policy_seed
 from ..rules import DEFAULT_RULES, Rules
+from ..trace import rules_from_json, state_from_snapshot
 from .estimator import nearest_level
 from .opponents import Opponent, session_player_labels
 from .session import ScheduledGame
@@ -32,13 +34,18 @@ __all__ = [
     "FAST_RANK_SCHEMA",
     "RANK_TIERS",
     "RANK_WINDOW_SIZE",
+    "TWIN_CONTROL_CLIP",
+    "TWIN_CONTROL_COEFF",
     "FastRankConfig",
     "FastRankRecord",
     "FastRankSession",
     "fit_fast_rank",
+    "score_trace_with_policy",
     "select_fast_opponent",
     "soft_outcome",
     "tier_for_mu",
+    "trajectory_score_to_mu",
+    "twin_deal_luck",
 ]
 
 FAST_RANK_SCHEMA = "seven523.fast-rank-session"
@@ -48,6 +55,13 @@ VERSION = 1
 #: Fixed sliding-window size (in ranked games) for rating estimation so old
 #: history ages out and never holds back an improving player.
 RANK_WINDOW_SIZE = 20
+
+#: Conservative Duplicate-Bridge twin-deal control-variate shrinkage ``c`` and
+#: symmetric cap ``M``.  Because ``twin(Lv.6 vs Lv.6) - 0.5`` is strictly
+#: symmetric around 0 under seat exchangeability, ``clip(c * delta, -M, +M)``
+#: has exact expectation 0 for every human policy (including superhuman play).
+TWIN_CONTROL_COEFF = 0.18
+TWIN_CONTROL_CLIP = 0.14
 
 #: Seven display tiers spanning the RandomBot=0 .. Lv.8 (273.2+) scale.
 RANK_TIERS: tuple[dict[str, Any], ...] = (
@@ -137,75 +151,273 @@ def _sigmoid(x: float) -> float:
     return z / (1.0 + z)
 
 
+#: Empirically calibrated mapping from best-model mean move score (0..100,
+#: using ``100 * exp((logit - max_logit) / 2.5)`` on multi-option human turns)
+#: to skill ``mu`` on the RandomBot=0 .. Lv.6=256.7 ladder scale.
+_TRAJ_SCORE_MU_KNOTS: tuple[tuple[float, float], ...] = (
+    (20.0, -40.0),
+    (36.2, 0.0),
+    (50.7, 81.4),
+    (60.7, 142.0),
+    (66.8, 188.9),
+    (77.6, 230.4),
+    (89.7, 248.0),
+    (100.0, 260.0),
+)
+
+
+def trajectory_score_to_mu(avg_score: float) -> float:
+    """Map a best-model mean move score (0..100) to calibrated skill ``mu``."""
+    x = max(0.0, min(100.0, float(avg_score)))
+    knots = _TRAJ_SCORE_MU_KNOTS
+    if x <= knots[0][0]:
+        return knots[0][1]
+    for (x0, y0), (x1, y1) in zip(knots, knots[1:]):
+        if x <= x1:
+            t = (x - x0) / max(1e-9, x1 - x0)
+            return y0 + t * (y1 - y0)
+    return knots[-1][1]
+
+
+def score_trace_with_policy(
+    trace: Mapping[str, Any], policy: Any
+) -> float | None:
+    """Score the human's decision trajectory in ``trace`` with ``policy``.
+
+    Evaluates every multi-option human decision using ``policy.score_actions``
+    (our strongest available model, independent of the opponent played) and
+    maps the mean move score to calibrated skill ``mu``.
+    """
+    scorer = getattr(policy, "score_actions", None)
+    if scorer is None:
+        return None
+    raw_rules = trace.get("rules")
+    raw_initial = trace.get("initial")
+    raw_steps = trace.get("steps")
+    if not isinstance(raw_rules, Mapping) or not isinstance(raw_initial, Mapping):
+        return None
+    if not isinstance(raw_steps, Sequence) or not raw_steps:
+        return None
+    rules = rules_from_json(raw_rules)
+    game = Game(rules)
+    state = state_from_snapshot(raw_initial, rules)
+    human_seat = int(trace.get("human_seat", 0))
+    turn_scores: list[float] = []
+    for raw_step in raw_steps:
+        if state.done or not isinstance(raw_step, Mapping):
+            break
+        seat = int(raw_step["seat"])
+        action_id = int(raw_step["action"])
+        suit_raw = raw_step.get("suit")
+        suit = None if suit_raw is None else int(suit_raw)
+        if seat == human_seat and seat == state.current:
+            view = game.view(state, seat)
+            action_scores, _val, _pref_suit = scorer(view)
+            if len(action_scores) > 1 and action_id in action_scores:
+                max_logit = max(logit for logit, _prob in action_scores.values())
+                actual_logit = float(action_scores[action_id][0])
+                delta = actual_logit - float(max_logit)
+                turn_scores.append(100.0 * math.exp(delta / 2.5))
+        state, _ = game.step(state, action_id, suit=suit)
+    if not turn_scores:
+        return None
+    avg_score = sum(turn_scores) / len(turn_scores)
+    return float(trajectory_score_to_mu(avg_score))
+
+
 def soft_outcome(
     own_score: int, opp_score: int, margin_weight: float = 0.35
 ) -> float:
-    """Blend binary win/loss/draw with continuous normalized point margin."""
+    """Blend binary win/loss/draw with calibrated ``tanh`` point margin.
+
+    Using ``tanh(margin / 28)`` preserves close-game vs blowout discrimination
+    without compressing typical ~28-point wins toward 0.5, keeping the logistic
+    scale aligned with the ``probit-MLE (beta=100)`` opponent ladder.
+    """
     win_bit = 1.0 if own_score > opp_score else (0.0 if own_score < opp_score else 0.5)
-    margin_norm = max(-1.0, min(1.0, float(own_score - opp_score) / 100.0))
+    margin_norm = math.tanh(float(own_score - opp_score) / 28.0)
     w = max(0.0, min(1.0, float(margin_weight)))
     y = (1.0 - w) * win_bit + w * (0.5 + 0.5 * margin_norm)
     return max(0.02, min(0.98, y))
+
+
+def twin_deal_luck(
+    seed: int,
+    seat: int,
+    policy: Any,
+    rules: Rules = DEFAULT_RULES,
+    *,
+    margin_weight: float = 0.35,
+) -> float | None:
+    """Duplicate-Bridge mirror-game control variate on the exact same deal.
+
+    Plays ``policy`` against itself on ``(seed, seat)`` and returns
+    ``soft_outcome(own, opp) - 0.5``.  By seat symmetry, the expectation over
+    random deals is identically ``0.0`` regardless of the human's policy.
+    """
+    act_fn = getattr(policy, "act", None)
+    if act_fn is None or rules.num_players != 2 or seat not in (0, 1):
+        return None
+    game = Game(rules)
+    state = game.new(random.Random(int(seed)))
+    while not state.done:
+        view = game.view(state, state.current)
+        aid, suit = act_fn(view)
+        state, _ = game.step(state, int(aid), suit=suit)
+    y_mirror = soft_outcome(
+        int(state.scores[seat]),
+        int(state.scores[1 - seat]),
+        margin_weight=margin_weight,
+    )
+    return float(y_mirror - 0.5)
+
+
+def _outcome_log_lik(
+    mu: float, obs: Sequence[tuple[float, float]], inv_s: float
+) -> float:
+    total = 0.0
+    for opp_mu, y in obs:
+        z = (mu - float(opp_mu)) * inv_s
+        if z > 20.0:
+            log1p_exp = z
+        elif z < -20.0:
+            log1p_exp = math.exp(z)
+        else:
+            log1p_exp = math.log1p(math.exp(z))
+        total += float(y) * z - log1p_exp
+    return total
+
+
+def _upper_ceiling_gate(mu_out: float, teacher_mu: float | None) -> float:
+    """Smoothly fade downward trajectory pull to 0 near/above the teacher's rating."""
+    if teacher_mu is None:
+        return 1.0
+    hi = float(teacher_mu)
+    lo = hi - 40.0
+    if mu_out >= hi:
+        return 0.0
+    if mu_out <= lo:
+        return 1.0
+    u = (mu_out - lo) / max(1e-9, hi - lo)
+    return 0.5 * (1.0 + math.cos(math.pi * u))
 
 
 def fit_fast_rank(
     obs: Sequence[tuple[float, float]],
     *,
     prior_mu: float = 145.0,
-    prior_sigma: float = 85.0,
-    scale: float = 42.0,
+    prior_sigma: float = 100.0,
+    scale: float = 65.0,
     trace_mu: float | None = None,
     trace_sigma: float | None = None,
+    teacher_mu: float | None = 256.7,
+    trace_df: float = 2.5,
 ) -> tuple[float, float]:
-    """Concave Newton-Raphson MAP + Laplace posterior SD over soft outcomes.
+    """Robust MAP + Laplace posterior SD over luck-adjusted soft outcomes.
 
-    ``obs`` is a sequence of ``(opponent_mu, soft_score_y)`` pairs.
+    ``obs`` is a sequence of ``(opponent_mu, y)`` pairs (where ``y`` may carry a
+    zero-mean control-variate adjustment without asymmetric boundary clipping).
+
+    When ``trace_mu`` is supplied, uses a **one-sided heavy-tailed Student-t**
+    trajectory prior with a smooth teacher-ceiling release gate solved by
+    multi-start IRLS:
+    - Left tail (``trace_mu > mu``): Gaussian protection for strong players who
+      run into unlucky deals.
+    - Right tail (``mu > trace_mu``): redescending Student-t prior multiplied by
+      the teacher-ceiling gate so a player who consistently outperforms the
+      reference model experiences **zero downward drag** and no rating ceiling.
     """
     p_mu = float(prior_mu)
     p_var = max(16.0, float(prior_sigma) ** 2)
     inv_p_var = 1.0 / p_var
 
-    use_trace = trace_mu is not None and trace_sigma is not None and float(trace_sigma) > 0.0
-    if use_trace:
-        assert trace_mu is not None and trace_sigma is not None
-        # Cap trace influence so actual match scores always dominate.
-        eff_t_sd = max(float(trace_sigma), 55.0)
-        t_mu = float(trace_mu)
-        inv_t_var = 1.0 / (eff_t_sd * eff_t_sd)
-    else:
-        t_mu = 0.0
-        inv_t_var = 0.0
-
     s = max(10.0, float(scale))
     inv_s = 1.0 / s
     inv_s2 = inv_s * inv_s
 
-    mu = p_mu
-    neg_h = inv_p_var + inv_t_var
+    # 1. Exact concave Newton-Raphson for outcome-only MAP.
+    mu_out = p_mu
     for _ in range(24):
-        grad = -(mu - p_mu) * inv_p_var
+        grad = -(mu_out - p_mu) * inv_p_var
         neg_h = inv_p_var
-        if use_trace:
-            grad -= (mu - t_mu) * inv_t_var
-            neg_h += inv_t_var
         for opp_mu, y in obs:
-            p = _sigmoid((mu - float(opp_mu)) * inv_s)
+            p = _sigmoid((mu_out - float(opp_mu)) * inv_s)
             grad += (float(y) - p) * inv_s
             neg_h += p * (1.0 - p) * inv_s2
-        step = grad / max(neg_h, 1e-9)
-        # Damped step for rock-solid convergence across extreme win/loss streaks.
-        step = max(-60.0, min(60.0, step))
-        mu_next = max(-60.0, min(360.0, mu + step))
-        if abs(mu_next - mu) < 1e-5:
-            mu = mu_next
+        step = max(-60.0, min(60.0, grad / max(neg_h, 1e-9)))
+        mu_next = max(-60.0, min(420.0, mu_out + step))
+        if abs(mu_next - mu_out) < 1e-5:
+            mu_out = mu_next
             break
-        mu = mu_next
+        mu_out = mu_next
 
-    # Recompute exact Hessian at converged MAP point.
-    neg_h = inv_p_var + inv_t_var
+    use_trace = (
+        trace_mu is not None
+        and trace_sigma is not None
+        and float(trace_sigma) > 0.0
+    )
+    if not use_trace:
+        neg_h = inv_p_var
+        for opp_mu, _y in obs:
+            p = _sigmoid((mu_out - float(opp_mu)) * inv_s)
+            neg_h += p * (1.0 - p) * inv_s2
+        return float(mu_out), float(1.0 / math.sqrt(max(neg_h, 1e-9)))
+
+    assert trace_mu is not None and trace_sigma is not None
+    t_mu = float(trace_mu)
+    t_sd = max(float(trace_sigma), 48.0)
+    t_var = t_sd * t_sd
+    nu = max(1.0, float(trace_df))
+    gate_eff = _upper_ceiling_gate(mu_out, teacher_mu)
+
+    def _log_post(mu: float) -> float:
+        lp = -0.5 * ((mu - p_mu) ** 2) * inv_p_var + _outcome_log_lik(mu, obs, inv_s)
+        d = mu - t_mu
+        if d <= 0.0:
+            lp -= 0.5 * (d * d) / t_var
+        elif gate_eff > 0.0:
+            lp -= gate_eff * 0.5 * (nu + 1.0) * math.log1p((d * d) / (nu * t_var))
+        return lp
+
+    def _solve_irls(start_mu: float) -> float:
+        mu = float(start_mu)
+        for _ in range(32):
+            grad = -(mu - p_mu) * inv_p_var
+            neg_h = inv_p_var
+            for opp_mu, y in obs:
+                p = _sigmoid((mu - float(opp_mu)) * inv_s)
+                grad += (float(y) - p) * inv_s
+                neg_h += p * (1.0 - p) * inv_s2
+            d = mu - t_mu
+            if d <= 0.0:
+                w = 1.0 / t_var
+            else:
+                w = gate_eff * (nu + 1.0) / (nu * t_var + d * d)
+            grad -= w * d
+            neg_h += w
+            step = max(-60.0, min(60.0, grad / max(neg_h, 1e-9)))
+            mu_next = max(-60.0, min(420.0, mu + step))
+            if abs(mu_next - mu) < 1e-5:
+                mu = mu_next
+                break
+            mu = mu_next
+        return mu
+
+    # Multi-start IRLS from prior_mu, outcome-only MAP, and trace_mu to guarantee
+    # the global maximum even when the Student-t posterior is bimodal.
+    candidates = (_solve_irls(p_mu), _solve_irls(mu_out), _solve_irls(t_mu))
+    mu = max(candidates, key=_log_post)
+
+    # Local positive-definite curvature at the global MAP point.
+    neg_h = inv_p_var
     for opp_mu, _y in obs:
         p = _sigmoid((mu - float(opp_mu)) * inv_s)
         neg_h += p * (1.0 - p) * inv_s2
+    d = mu - t_mu
+    if d <= 0.0:
+        neg_h += 1.0 / t_var
+    else:
+        neg_h += gate_eff * (nu + 1.0) / (nu * t_var + d * d)
     sigma = 1.0 / math.sqrt(max(neg_h, 1e-9))
     return float(mu), float(sigma)
 
@@ -276,10 +488,10 @@ class FastRankConfig:
     min_games: int = 3
     target_sigma: float = 27.0
     z: float = 1.96
-    scale: float = 42.0
+    scale: float = 65.0
     margin_weight: float = 0.35
     prior_mu: float = 145.0
-    prior_sigma: float = 85.0
+    prior_sigma: float = 100.0
     prior_games: int = 0
     seat_start: int = 0
     human_id: str = "human"
@@ -288,6 +500,7 @@ class FastRankConfig:
     last_soft_score: float | None = None
     window_size: int = RANK_WINDOW_SIZE
     initial_obs: tuple[tuple[float, float], ...] = ()
+    initial_traj_mus: tuple[float, ...] = ()
 
     def __post_init__(self) -> None:
         if self.games < 1 or self.games > 50:
@@ -314,7 +527,7 @@ class FastRankConfig:
         *,
         games: int | None = None,
         prior_mu: float = 145.0,
-        prior_sigma: float = 85.0,
+        prior_sigma: float = 100.0,
         prior_games: int = 0,
         seat_start: int = 0,
         continued_from_career: bool = False,
@@ -322,6 +535,7 @@ class FastRankConfig:
         last_soft_score: float | None = None,
         window_size: int = RANK_WINDOW_SIZE,
         initial_obs: Sequence[tuple[float, float]] = (),
+        initial_traj_mus: Sequence[float] = (),
     ) -> "FastRankConfig":
         meta = FAST_RANK_PRESETS.get(preset) or FAST_RANK_PRESETS["single"]
         g = int(games) if games is not None else int(meta["games"])
@@ -341,6 +555,7 @@ class FastRankConfig:
             last_soft_score=last_soft_score,
             window_size=max(1, int(window_size)),
             initial_obs=tuple((float(m), float(y)) for m, y in initial_obs),
+            initial_traj_mus=tuple(float(v) for v in initial_traj_mus),
         )
 
 
@@ -366,6 +581,8 @@ class FastRankRecord:
     prior_off_reason: str | None = None
     forfeited: bool = False
     forfeit_reason: str | None = None
+    deal_luck: float = 0.0
+    traj_mu: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -378,6 +595,8 @@ class FastRankRecord:
             "result": self.result,
             "margin": self.margin,
             "soft_score": round(self.soft_score, 4),
+            "deal_luck": round(self.deal_luck, 4),
+            "traj_mu": round(self.traj_mu, 2) if self.traj_mu is not None else None,
             "mu_before": round(self.mu_before, 2),
             "mu_after": round(self.mu_after, 2),
             "delta_mu": round(self.delta_mu, 2),
@@ -404,6 +623,9 @@ class FastRankSession:
         rules: Rules = DEFAULT_RULES,
         rng: random.Random | None = None,
         trace_prior: TracePrior | None = None,
+        trajectory_scorer: Callable[[Mapping[str, Any]], float | None] | None = None,
+        twin_luck_fn: Callable[[int, int], float | None] | None = None,
+        teacher_mu: float | None = None,
         policy_factory: Callable[[Opponent, int], Policy] | None = None,
         device: str = "cpu",
         created_at: str | None = None,
@@ -418,6 +640,13 @@ class FastRankSession:
         self.session_id = session_id
         self.rng = rng or random.Random()
         self.trace_prior = trace_prior
+        self.trajectory_scorer = trajectory_scorer
+        self.twin_luck_fn = twin_luck_fn
+        self._teacher_mu: float | None = (
+            float(teacher_mu)
+            if teacher_mu is not None
+            else max(float(o.mu) for o in self.opponents)
+        )
         self.policy_factory = policy_factory
         self.device = device
         self.created_at = created_at or datetime.now().isoformat(timespec="seconds")
@@ -434,14 +663,30 @@ class FastRankSession:
         ][-win_n:]
         self._records: list[FastRankRecord] = []
         self._rows: list[tuple[dict[str, Any], float]] = []
-        self._trace_mu: float | None = None
-        self._trace_sigma: float | None = None
+        self._model_traj_mus: list[float] = [
+            float(v)
+            for v in self.config.initial_traj_mus
+            if math.isfinite(float(v))
+        ][-win_n:]
+        if self._model_traj_mus:
+            self._trace_mu: float | None = sum(self._model_traj_mus) / len(
+                self._model_traj_mus
+            )
+            self._trace_sigma: float | None = max(
+                25.0, 58.0 / math.sqrt(len(self._model_traj_mus))
+            )
+        else:
+            self._trace_mu = None
+            self._trace_sigma = None
         if self._obs:
             self._mu_hat, self._sigma_hat = fit_fast_rank(
                 self._obs,
                 prior_mu=self.config.prior_mu,
                 prior_sigma=self.config.prior_sigma,
                 scale=self.config.scale,
+                trace_mu=self._trace_mu,
+                trace_sigma=self._trace_sigma,
+                teacher_mu=self._teacher_mu,
             )
         else:
             self._mu_hat = float(self.config.prior_mu)
@@ -583,38 +828,81 @@ class FastRankSession:
         theirs = int(scores[1 - scheduled.seat])
         margin = own - theirs
         result = "win" if margin > 0 else ("loss" if margin < 0 else "draw")
-        y = soft_outcome(own, theirs, margin_weight=self.config.margin_weight)
+        y_raw = soft_outcome(own, theirs, margin_weight=self.config.margin_weight)
         mu_before = self._mu_hat
 
+        # Duplicate-Bridge twin-deal control variate (disabled on forfeit so
+        # rage-quitting a bad deal can never earn luck credit).
+        deal_luck = 0.0
+        y = y_raw
+        if not forfeited and self.twin_luck_fn is not None:
+            try:
+                raw_luck = self.twin_luck_fn(int(scheduled.seed), int(scheduled.seat))
+            except Exception:
+                raw_luck = None
+            if raw_luck is not None and math.isfinite(float(raw_luck)):
+                deal_luck = float(raw_luck)
+                adj = max(
+                    -TWIN_CONTROL_CLIP,
+                    min(TWIN_CONTROL_CLIP, TWIN_CONTROL_COEFF * deal_luck),
+                )
+                # Symmetric adjustment only (no asymmetric clamping on y) to keep
+                # E[y] strictly unbiased for every player strength.
+                y = y_raw - adj
+
         prior_off_reason: str | None = None
+        scored_by_model = False
+        game_traj_mu: float | None = None
         if forfeited:
-            if self.trace_prior is not None:
+            if self.trace_prior is not None or self.trajectory_scorer is not None:
                 prior_off_reason = "中途退出/断线判负，不计入轨迹先验，按负局计入排位分。"
                 if self.prior_off_reason is None:
                     self.prior_off_reason = prior_off_reason
-        elif self.trace_prior is not None and self._is_search_rung(scheduled.opponent):
-            prior_off_reason = (
-                f"第 {scheduled.index + 1} 局对手 {scheduled.opponent.id!r} 为搜索档位，"
-                "该局不计入轨迹先验通道，仍完整计入得分与胜负估计。"
-            )
-            if self.prior_off_reason is None:
-                self.prior_off_reason = prior_off_reason
-        elif self.trace_prior is not None:
-            try:
-                row = self.trace_prior.features(dict(trace), verify=False)
-                self._rows.append((row, scheduled.opponent.mu))
-                self._rows = self._rows[-int(self.config.window_size) :]
-                self._trace_mu = session_mean(
-                    self.trace_prior.doc,
-                    [r for r, _ in self._rows],
-                    opponent_elos=[m for _, m in self._rows],
-                )
-                tp = self.trace_prior.prior_for_session(self._trace_mu, len(self._rows))
-                self._trace_sigma = float(tp.sigma)
-            except Exception:
-                # Never break ranking if a trace prior misses a feature on a new model.
-                self._trace_mu = None
-                self._trace_sigma = None
+        else:
+            if self.trajectory_scorer is not None:
+                try:
+                    model_mu = self.trajectory_scorer(dict(trace))
+                except Exception:
+                    model_mu = None
+                if model_mu is not None and math.isfinite(float(model_mu)):
+                    game_traj_mu = float(model_mu)
+                    self._model_traj_mus.append(game_traj_mu)
+                    self._model_traj_mus = self._model_traj_mus[
+                        -int(self.config.window_size) :
+                    ]
+                    self._trace_mu = sum(self._model_traj_mus) / len(
+                        self._model_traj_mus
+                    )
+                    self._trace_sigma = max(
+                        25.0, 58.0 / math.sqrt(len(self._model_traj_mus))
+                    )
+                    scored_by_model = True
+            if not scored_by_model and self.trace_prior is not None:
+                if self._is_search_rung(scheduled.opponent):
+                    prior_off_reason = (
+                        f"第 {scheduled.index + 1} 局对手 {scheduled.opponent.id!r} 为搜索档位，"
+                        "该局不计入轨迹先验通道，仍完整计入得分与胜负估计。"
+                    )
+                    if self.prior_off_reason is None:
+                        self.prior_off_reason = prior_off_reason
+                else:
+                    try:
+                        row = self.trace_prior.features(dict(trace), verify=False)
+                        self._rows.append((row, scheduled.opponent.mu))
+                        self._rows = self._rows[-int(self.config.window_size) :]
+                        self._trace_mu = session_mean(
+                            self.trace_prior.doc,
+                            [r for r, _ in self._rows],
+                            opponent_elos=[m for _, m in self._rows],
+                        )
+                        tp = self.trace_prior.prior_for_session(
+                            self._trace_mu, len(self._rows)
+                        )
+                        self._trace_sigma = float(tp.sigma)
+                    except Exception:
+                        # Never break ranking if a trace prior misses a feature on a new model.
+                        self._trace_mu = None
+                        self._trace_sigma = None
 
         self._obs.append((float(scheduled.opponent.mu), y))
         self._obs = self._obs[-int(self.config.window_size) :]
@@ -625,6 +913,7 @@ class FastRankSession:
             scale=self.config.scale,
             trace_mu=self._trace_mu,
             trace_sigma=self._trace_sigma,
+            teacher_mu=self._teacher_mu,
         )
         self._mu_hat = mu_after
         self._sigma_hat = sigma_after
@@ -649,6 +938,8 @@ class FastRankSession:
             prior_off_reason=prior_off_reason,
             forfeited=bool(forfeited),
             forfeit_reason=forfeit_reason,
+            deal_luck=deal_luck,
+            traj_mu=game_traj_mu,
         )
         self._records.append(rec)
         self._stopped_reason = self._stop_check()
@@ -722,7 +1013,7 @@ class FastRankSession:
             "continued_from_career": bool(self.config.continued_from_career),
             "games_played": len(self._records),
             "games_total": self.target_games,
-            "use_prior": self.trace_prior is not None,
+            "use_prior": self.trace_prior is not None or self.trajectory_scorer is not None,
             "prior_off_reason": self.prior_off_reason,
             "stopped_reason": self._stopped_reason,
             "estimate": {

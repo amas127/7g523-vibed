@@ -85,8 +85,8 @@ def _table(
     web_config = WebConfig(
         manifest=tmp_path / "manifest.json",
         prior=None,
-        sessions_dir=tmp_path / "sessions",
-        free_traces_dir=tmp_path / "web",
+        sessions_dir=tmp_path / "ranked",
+        free_traces_dir=tmp_path / "free",
         profile_path=tmp_path / "profile.json",
         seed=0,
         policy_factory=policy_factory,
@@ -468,33 +468,49 @@ class _ReadoutBot(RandomBot):
 def test_free_play_estimate_panel_is_opt_in(tmp_path, monkeypatch):
     import seven523.web.table as table_module
 
+    class _BestReadoutBot(RandomBot):
+        def value_and_outcome(self, view):
+            return 0.25, 0.8
+
     monkeypatch.setattr(table_module, "torch_available", lambda: True)
     table = _table(
         tmp_path,
         opponents=(
             Opponent("random", 0.0, anchor=True),
             Opponent("wrapped", 100.0, spec="ckpt:runs/w2m/agent.pt"),
+            Opponent("best", 260.0, spec="ckpt:runs/best/agent.pt"),
         ),
         policy_factory=lambda spec, rules, seed, search: (
-            _ReadoutBot(random.Random(seed))
-            if spec.startswith("ckpt:")
-            else RandomBot(random.Random(seed))
+            _BestReadoutBot(random.Random(seed))
+            if "best" in spec
+            else (
+                _ReadoutBot(random.Random(seed))
+                if spec.startswith("ckpt:")
+                else RandomBot(random.Random(seed))
+            )
         ),
     )
     base = {"mode": "free", "opponent_id": "wrapped", "seat": 0, "seed": 7}
     # Default off: the snapshot carries no estimate.
     table.start(base)
     assert table.snapshot()["model_estimate"] is None
-    # Opt in: the critic margin converts to points and the outcome head maps
-    # to a win probability; the flag must be a strict boolean.
+    # Opt in: uses our best model ("best", mu=260) instead of the opponent ("wrapped", mu=100).
     table.start({**base, "estimate": True})
-    assert table.snapshot()["model_estimate"] == {"margin": 12.5, "win_prob": 0.75}
+    assert table.snapshot()["model_estimate"] == {"margin": 25.0, "win_prob": 0.9}
     with pytest.raises(Exception) as bad:
         table.start({**base, "estimate": "yes"})
     assert "布尔" in str(bad.value)
-    # The random anchor has no model readout; the panel is simply absent.
+    # Even when fighting random, value prediction still uses our best model.
     table.start({**base, "opponent_id": "random", "estimate": True})
-    assert table.snapshot()["model_estimate"] is None
+    assert table.snapshot()["model_estimate"] == {"margin": 25.0, "win_prob": 0.9}
+
+    # When the roster contains no neural models at all, the panel is simply absent.
+    random_only = _table(
+        tmp_path / "rand_only",
+        opponents=(Opponent("random", 0.0, anchor=True),),
+    )
+    random_only.start({**base, "opponent_id": "random", "estimate": True})
+    assert random_only.snapshot()["model_estimate"] is None
 
 
 def test_free_play_estimate_rescales_unified_arcsin_critic_and_clamps(
@@ -702,8 +718,8 @@ def _web_config(tmp_path: Path, manifest: Path, **overrides) -> WebConfig:
     fields: dict = {
         "manifest": manifest,
         "prior": None,
-        "sessions_dir": tmp_path / "sessions",
-        "free_traces_dir": tmp_path / "web",
+        "sessions_dir": tmp_path / "ranked",
+        "free_traces_dir": tmp_path / "free",
         "seed": 0,
     }
     fields.update(overrides)
@@ -1040,8 +1056,8 @@ def test_cli_defaults():
     args = build_parser().parse_args([])
     assert args.manifest == "packaging/bundle/manifest.json"
     assert args.prior == "artifacts/human-elo/prior.json"
-    assert args.sessions_dir == "traces/sessions"
-    assert args.trace_dir == "traces/web"
+    assert args.sessions_dir == "traces/ranked"
+    assert args.trace_dir == "traces/free"
     assert args.host == "127.0.0.1" and args.port == 8765
     assert args.plugin is None
     assert args.no_plugin is False
@@ -1365,7 +1381,7 @@ def test_account_manager_lifecycle_and_privacy(tmp_path: Path) -> None:
     assert s_a.to_dict()["stats"]["total_steps"] == 18
     assert "3x7" in s_a.to_dict()["stats"]["by_table"]
     assert len(s_a.to_dict()["recent_traces"]) == 1
-    assert "beat_universal_150m" in s_a.to_dict()["achievements"]
+    assert "first_win" in s_a.to_dict()["achievements"]
 
     # Duplicate username rejected (case-insensitive)
     with pytest.raises(ValueError):
@@ -1713,7 +1729,8 @@ def test_new_ingame_achievements_profile_and_tracker(tmp_path: Path) -> None:
         "missed_big_bomb",
     }
 
-    on_loss_lv4 = store.record_game_outcome(
+    # Free play loss vs lv4 unlocks big_dig & counter_bomb, but NOT decisive_blow (ranked-only).
+    on_loss_lv4_free = store.record_game_outcome(
         won=False,
         draw=False,
         human_score=40,
@@ -1721,6 +1738,7 @@ def test_new_ingame_achievements_profile_and_tracker(tmp_path: Path) -> None:
         hand_size=7,
         opponent_id="lv4",
         opponent_mu=251.6,
+        is_ranked=False,
         game_feats={
             "decisive_blow": True,
             "desperate_comeback": True,
@@ -1728,22 +1746,40 @@ def test_new_ingame_achievements_profile_and_tracker(tmp_path: Path) -> None:
             "counter_bomb": True,
         },
     )
-    assert {a["id"] for a in on_loss_lv4} == {"decisive_blow", "big_dig", "counter_bomb"}
+    assert {a["id"] for a in on_loss_lv4_free} == {"big_dig", "counter_bomb"}
 
-    # Winning 3P vs lv4 or 2P vs lv3 must NOT unlock desperate_comeback.
-    on_win_3p = store.record_game_outcome(
-        won=True,
+    # Ranked loss vs lv4 unlocks decisive_blow, not desperate_comeback (needs win).
+    on_loss_lv4_ranked = store.record_game_outcome(
+        won=False,
         draw=False,
-        human_score=60,
-        num_players=3,
+        human_score=40,
+        num_players=2,
         hand_size=7,
         opponent_id="lv4",
         opponent_mu=251.6,
+        is_ranked=True,
+        game_feats={
+            "decisive_blow": True,
+            "desperate_comeback": True,
+        },
+    )
+    assert {a["id"] for a in on_loss_lv4_ranked} == {"decisive_blow"}
+
+    # Winning free 2P vs lv4 or ranked 2P vs lv3 must NOT unlock desperate_comeback.
+    on_win_free_lv4 = store.record_game_outcome(
+        won=True,
+        draw=False,
+        human_score=60,
+        num_players=2,
+        hand_size=7,
+        opponent_id="lv4",
+        opponent_mu=251.6,
+        is_ranked=False,
         game_feats={"desperate_comeback": True},
     )
-    assert {a["id"] for a in on_win_3p} == {"first_win"}
+    assert {a["id"] for a in on_win_free_lv4} == {"first_win"}
 
-    on_win_2p_lv3 = store.record_game_outcome(
+    on_win_ranked_lv3 = store.record_game_outcome(
         won=True,
         draw=False,
         human_score=60,
@@ -1751,11 +1787,12 @@ def test_new_ingame_achievements_profile_and_tracker(tmp_path: Path) -> None:
         hand_size=7,
         opponent_id="lv3",
         opponent_mu=218.0,
+        is_ranked=True,
         game_feats={"desperate_comeback": True},
     )
-    assert on_win_2p_lv3 == []
+    assert on_win_ranked_lv3 == []
 
-    on_win_2p_lv4 = store.record_game_outcome(
+    on_win_ranked_lv4 = store.record_game_outcome(
         won=True,
         draw=False,
         human_score=60,
@@ -1763,9 +1800,10 @@ def test_new_ingame_achievements_profile_and_tracker(tmp_path: Path) -> None:
         hand_size=7,
         opponent_id="lv4",
         opponent_mu=251.6,
+        is_ranked=True,
         game_feats={"desperate_comeback": True},
     )
-    assert {a["id"] for a in on_win_2p_lv4} == {"desperate_comeback"}
+    assert {a["id"] for a in on_win_ranked_lv4} == {"desperate_comeback"}
 
     # 2. TableSession._make_on_turn live tracking for missed_big_bomb, bomb_barrage, decisive_blow, desperate_comeback.
     table = _table(tmp_path)
@@ -1851,8 +1889,8 @@ def test_new_ingame_achievements_profile_and_tracker(tmp_path: Path) -> None:
     assert match3.state.scores == (0, 45)
     assert table.game_feats["desperate_comeback"] is True
 
-    # Test counter_bomb + big_dig: opponent plays 3x4 small bomb, human counters with 3x9 small bomb
-    # and goes out with empty draw pile, digging 30 pts (three Ks) from opponent's hand!
+    # Test small-bomb counter does NOT trigger counter_bomb (谁是老大 requires BIG_BOMB over BIG_BOMB),
+    # while going out with empty draw pile still triggers big_dig (30 pts from three Ks).
     bomb_4_id = next(
         i
         for i, a in enumerate(game.catalog)
@@ -1889,8 +1927,50 @@ def test_new_ingame_achievements_profile_and_tracker(tmp_path: Path) -> None:
     match4.step(bomb_4_id)
     match4.step(bomb_9_id)
     assert match4.done
-    assert table.game_feats["counter_bomb"] is True
+    assert table.game_feats["counter_bomb"] is False
     assert table.game_feats["big_dig"] is True
+
+    # Test BIG_BOMB over BIG_BOMB triggers counter_bomb (谁是老大)!
+    big_bomb_4_id = next(
+        i
+        for i, a in enumerate(game.catalog)
+        if not a.is_pass and a.kind.value == "big_bomb" and a.ranks == (Rank.R4,)
+    )
+    big_bomb_9_id = next(
+        i
+        for i, a in enumerate(game.catalog)
+        if not a.is_pass and a.kind.value == "big_bomb" and a.ranks == (Rank.R9,)
+    )
+    init_state5 = GameState(
+        hands=(
+            frozenset({c9_s, c9_h, c9_d, c9_c, c6_s}),
+            frozenset(
+                {
+                    Card(Rank.R4, Suit.SPADE),
+                    Card(Rank.R4, Suit.HEART),
+                    Card(Rank.R4, Suit.CLUB),
+                    Card(Rank.R4, Suit.DIAMOND),
+                    Card(Rank.R6, Suit.HEART),
+                }
+            ),
+        ),
+        draw_pile=(c8_s,),
+        scores=(0, 0),
+        trick_points=0,
+        trick_cards=(),
+        revealed=(c6_s, Card(Rank.R4, Suit.DIAMOND)),
+        current=1,
+        incumbent=None,
+        last_player=None,
+        collected=0,
+        phase=Phase.PLAY,
+    )
+    match5 = Match(DEFAULT_RULES, [None, None], state=init_state5)
+    table.human_seat = 0
+    table.begin_match(match5)
+    match5.step(big_bomb_4_id)
+    match5.step(big_bomb_9_id)
+    assert table.game_feats["counter_bomb"] is True
 
 
 
@@ -2023,3 +2103,158 @@ def test_http_quit_beacon_forfeits_live_ranked_game(tmp_path: Path) -> None:
     finally:
         httpd.shutdown()
         httpd.server_close()
+
+
+def test_game_replay_reconstructs_frames_and_enforces_path_safety(tmp_path: Path) -> None:
+    table = _table(tmp_path)
+
+    # 1. Play a full 3-player 7-card free game and verify frame-by-frame replay via trace_id.
+    table.start(
+        {
+            "mode": "free",
+            "opponent_id": "random",
+            "num_players": 3,
+            "hand_size": 7,
+            "seat": 1,
+            "seed": 19,
+        }
+    )
+    while table.phase == "human":
+        _first_legal(table)
+    assert table.phase == "game_over"
+    final_scores = list(table.snapshot()["scores"])
+    recent = table.profile_store.to_dict()["recent_traces"]
+    assert len(recent) == 1
+    tr_id = recent[0]["id"]
+    tr_path = recent[0]["trace_path"]
+    assert tr_path
+
+    replay = table.load_replay({"trace_id": tr_id})
+    assert replay["num_players"] == 3
+    assert replay["hand_size"] == 7
+    assert replay["human_seat"] == 1
+    assert replay["names"][1] == "你"
+    assert replay["final_scores"] == final_scores
+    assert replay["total_steps"] > 0
+    assert len(replay["frames"]) == replay["total_steps"] + 1
+    assert replay["trick_starts"][0] == 0
+    # Frame 0 carries all 3 seats' full opening hands (for open-hand replay toggle).
+    assert len(replay["frames"][0]["hands"]) == 3
+    assert all(len(h) == 7 for h in replay["frames"][0]["hands"])
+    assert replay["frames"][0]["action"] is None
+    # Final frame reconciles with final scores and marks done.
+    assert replay["frames"][-1]["done"] is True
+    assert replay["frames"][-1]["scores"] == final_scores
+    assert replay["integrity_verified"] is True
+    assert all(1 <= entry["step"] <= replay["total_steps"] for entry in replay["log"])
+
+    # 2. HTTP POST /api/replay works for trace_path, uploaded trace JSON, and blocks tampering/outside files.
+    outside_json = tmp_path / "secret.json"
+    outside_json.write_text("{}", encoding="utf-8")
+    valid_trace_doc = json.loads(Path(tr_path).read_text(encoding="utf-8"))
+    assert "integrity" in valid_trace_doc
+
+    tampered_score = json.loads(json.dumps(valid_trace_doc))
+    tampered_score["final_scores"][0] += 5
+
+    missing_integrity = json.loads(json.dumps(valid_trace_doc))
+    missing_integrity.pop("integrity", None)
+
+    httpd, base = _serve(table)
+    try:
+        code, body = _post(base, "/api/replay", {"trace_path": tr_path})
+        assert code == 200
+        assert body["total_steps"] == replay["total_steps"]
+        assert body["final_scores"] == final_scores
+        assert body["integrity_verified"] is True
+
+        # Explorer-imported valid trace succeeds and reports integrity_verified=True.
+        # In a random-only environment, with_advisor="auto" degrades gracefully (advisor=None),
+        # while explicit with_advisor=True returns 503.
+        code_up, body_up = _post(
+            base,
+            "/api/replay",
+            {"trace": valid_trace_doc, "filename": "match.json", "with_advisor": "auto"},
+        )
+        assert code_up == 200
+        assert body_up["integrity_verified"] is True
+        assert body_up["final_scores"] == final_scores
+        assert body_up["advisor"] is None
+
+        code_req_adv, _ = _post(
+            base,
+            "/api/replay",
+            {"trace": valid_trace_doc, "filename": "match.json", "with_advisor": True},
+        )
+        assert code_req_adv == 503
+
+        # Tampered trace (checksum mismatch) is rejected.
+        code_tamper, err_tamper = _post(
+            base, "/api/replay", {"trace": tampered_score, "filename": "hacked.json"}
+        )
+        assert code_tamper == 400
+        assert "校验失败" in err_tamper["error"]
+
+        # Uploaded trace missing integrity block is rejected.
+        code_no_sig, err_no_sig = _post(
+            base, "/api/replay", {"trace": missing_integrity, "filename": "unsigned.json"}
+        )
+        assert code_no_sig == 400
+        assert "校验失败" in err_no_sig["error"]
+
+        # Even without integrity (legacy local trace), engine replay still catches altered scores.
+        tampered_local_path = Path(tr_path).with_name("tampered_legacy.json")
+        tampered_legacy = json.loads(json.dumps(missing_integrity))
+        tampered_legacy["final_scores"][0] += 5
+        tampered_local_path.write_text(
+            json.dumps(tampered_legacy, ensure_ascii=False), encoding="utf-8"
+        )
+        code_eng, err_eng = _post(
+            base, "/api/replay", {"trace_path": str(tampered_local_path)}
+        )
+        assert code_eng == 400
+        assert "校验失败" in err_eng["error"]
+
+        code_403, err_403 = _post(base, "/api/replay", {"trace_path": str(outside_json)})
+        assert code_403 == 403
+        assert "拒绝" in err_403["error"]
+
+        code_404, _ = _post(base, "/api/replay", {"trace_id": "nonexistent-trace"})
+        assert code_404 == 404
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_career_records_shared_across_accounts(tmp_path: Path) -> None:
+    table = _table(tmp_path)
+
+    # Guest saves a career record
+    table.save_profile_action({"action": "set_name", "player_name": "游客甲"})
+    table.save_profile_action({"action": "save_rank", "mu": 195.0, "sigma": 28.0, "games_played": 3})
+
+    # Register Account A (without importing guest) and record a career milestone
+    table.account_register({"username": "Alice", "password": "", "import_guest": False})
+    table.save_profile_action({"action": "set_name", "player_name": "爱丽丝"})
+    table.save_profile_action({"action": "save_rank", "mu": 240.0, "sigma": 22.0, "games_played": 6})
+
+    # Register Account B and record a career milestone
+    table.account_register({"username": "Bob", "password": "", "import_guest": False})
+    prof_b = table.save_profile_action(
+        {"action": "save_rank", "mu": 278.0, "sigma": 20.0, "games_played": 10}
+    )
+
+    # Account B sees career_records from Bob, Alice, AND Guest!
+    records = prof_b["career_records"]
+    assert len(records) == 3
+    by_acct = {r["account"]: r for r in records}
+    assert set(by_acct.keys()) == {None, "Alice", "Bob"}
+    assert by_acct[None]["player_name"] == "游客甲"
+    assert by_acct["Alice"]["player_name"] == "爱丽丝"
+    assert by_acct["Bob"]["mu"] == pytest.approx(278.0)
+
+    # Switching back to Guest still sees all 3 accounts' career records
+    out_guest = table.account_logout()
+    assert len(out_guest["profile"]["career_records"]) == 3
+
+

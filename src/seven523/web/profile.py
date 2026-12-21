@@ -39,19 +39,19 @@ _PBKDF2_ITERS = 120_000
 
 ACHIEVEMENTS: tuple[dict[str, str], ...] = (
     {"id": "first_win", "title": "初露锋芒", "icon": "✨", "desc": "赢得一场对局"},
-    {"id": "streak_10", "title": "势不可挡", "icon": "⚡", "desc": "在排位赛中达成 10 连胜"},
+    {"id": "streak_10", "title": "势不可挡", "icon": "⚡", "desc": "在排位赛中达成 6 连胜"},
     {"id": "high_score_100", "title": "席卷分牌", "icon": "💰", "desc": "对阵 Lv.4 及以上对手单局得分 100 分"},
-    {"id": "decisive_blow", "title": "一锤定音", "icon": "🔨", "desc": "对阵 Lv.4 及以上对手，0 分时单墩斩获超过 50 分"},
-    {"id": "bomb_barrage", "title": "狂轰乱炸", "icon": "💣", "desc": "单局打出至少 4 次炸弹"},
-    {"id": "desperate_comeback", "title": "绝境翻盘", "icon": "⚔️", "desc": "在 2 人牌桌对阵 Lv.4 及以上对手，0 分且剩余分牌 55 分时逆转取胜"},
-    {"id": "missed_big_bomb", "title": "擦肩而过", "icon": "💨", "desc": "打出三张小炸弹后，补牌摸到第 4 张同点数牌"},
+    {"id": "decisive_blow", "title": "一锤定音", "icon": "🔨", "desc": "在排位赛中对阵 Lv.4 及以上对手时，在自己 0 分的情况下单墩斩获超过 50 分"},
+    {"id": "bomb_barrage", "title": "狂轰乱炸", "icon": "💣", "desc": "单局打出至少 4 次小/大炸弹"},
+    {"id": "desperate_comeback", "title": "绝境翻盘", "icon": "⚔️", "desc": "在排位赛中对阵 Lv.4 及以上对手时，在自己 0 分且对手 45 分的情况下逆转取胜"},
+    {"id": "missed_big_bomb", "title": "擦肩而过", "icon": "💨", "desc": "打出小炸弹后，补牌摸到第 4 张同点数牌"},
     {"id": "big_dig", "title": "满载撬底", "icon": "⛏️", "desc": "对阵 Lv.4 及以上对手，通过撬底单次收走 ≥ 30 分"},
-    {"id": "counter_bomb", "title": "炸上加炸", "icon": "💥", "desc": "对阵 Lv.4 及以上对手，用更大的炸弹反压对手的炸弹"},
+    {"id": "counter_bomb", "title": "谁是老大", "icon": "💥", "desc": "对阵 Lv.4 及以上对手时，用更大的大炸弹反压对手的大炸弹"},
     {
         "id": "beat_universal_150m",
         "title": "弑神者",
         "icon": "🌟",
-        "desc": "击败 Lv.6 万象宗师",
+        "desc": "在排位赛中击败 Lv.6 万象宗师",
     },
     {"id": "multiplayer_win", "title": "多人称王", "icon": "🎲", "desc": "在 4 人牌桌击败 Lv.4 及以上对手夺冠"},
     {"id": "tier_legend", "title": "传说牌圣", "icon": "⚡", "desc": "排位等级达到传说牌圣"},
@@ -537,16 +537,17 @@ class ProfileStore:
                     st["best_opponent_mu"] = round(float(opponent_mu), 2)
                     st["best_opponent_id"] = str(opponent_id)
                 self._unlock("first_win", newly)
-                if is_ranked and int(st.get("ranked_streak") or 0) >= 10:
+                if is_ranked and int(st.get("ranked_streak") or 0) >= 6:
                     self._unlock("streak_10", newly)
                 if score_val >= 100 and opp_level is not None and opp_level >= 4:
                     self._unlock("high_score_100", newly)
-                if opp_level == 6:
+                if is_ranked and opp_level == 6:
                     self._unlock("beat_universal_150m", newly)
                 if int(num_players) == 4 and opp_level is not None and opp_level >= 4:
                     self._unlock("multiplayer_win", newly)
                 if (
-                    game_feats
+                    is_ranked
+                    and game_feats
                     and game_feats.get("desperate_comeback")
                     and int(num_players) == 2
                     and opp_level is not None
@@ -571,7 +572,8 @@ class ProfileStore:
 
             if game_feats:
                 if (
-                    game_feats.get("decisive_blow")
+                    is_ranked
+                    and game_feats.get("decisive_blow")
                     and opp_level is not None
                     and opp_level >= 4
                 ):
@@ -643,6 +645,7 @@ class ProfileStore:
         last_opponent_id: str | None = None,
         last_soft_score: float | None = None,
         latest_obs: tuple[float, float] | None = None,
+        latest_traj_mu: float | None = None,
         reset_obs: bool = False,
     ) -> list[dict[str, Any]]:
         newly: list[dict[str, Any]] = []
@@ -667,6 +670,7 @@ class ProfileStore:
             )
             if reset_obs:
                 recent_obs: list[dict[str, float]] = []
+                recent_traj_mus: list[float] = []
             else:
                 recent_obs = [
                     {
@@ -678,6 +682,11 @@ class ProfileStore:
                     and isinstance(x.get("opp_mu"), (int, float))
                     and isinstance(x.get("y"), (int, float))
                 ]
+                recent_traj_mus = [
+                    round(float(v), 2)
+                    for v in (prev.get("recent_traj_mus") or [])
+                    if isinstance(v, (int, float))
+                ]
             if latest_obs is not None:
                 recent_obs.append(
                     {
@@ -685,7 +694,10 @@ class ProfileStore:
                         "y": round(float(latest_obs[1]), 4),
                     }
                 )
+            if latest_traj_mu is not None:
+                recent_traj_mus.append(round(float(latest_traj_mu), 2))
             recent_obs = recent_obs[-RANK_WINDOW_SIZE:]
+            recent_traj_mus = recent_traj_mus[-RANK_WINDOW_SIZE:]
             self._doc["current_rank"] = {
                 "mu": mu_f,
                 "sigma": sd_f,
@@ -697,6 +709,7 @@ class ProfileStore:
                 "last_opponent_id": eff_last_opp,
                 "last_soft_score": eff_last_y,
                 "recent_obs": recent_obs,
+                "recent_traj_mus": recent_traj_mus,
                 "updated_at": _now_iso(),
                 "history": hist,
             }
@@ -719,6 +732,8 @@ class ProfileStore:
         wins: int = 0,
         losses: int = 0,
         draws: int = 0,
+        account: str | None = None,
+        player_name: str | None = None,
     ) -> dict[str, Any]:
         with self._lock:
             self.update_career_rank(
@@ -731,9 +746,12 @@ class ProfileStore:
             mu_f = round(float(mu), 2)
             hw_f = round(float(ci_half_width), 2)
             tier = tier_for_mu(mu_f)
+            eff_name = str(player_name or self._doc.get("player_name") or "牌桌挑战者").strip()[:24]
             entry = {
-                "id": f"rk-{datetime.now().strftime('%Y%m%d-%H%M%S')}-{len(self._doc['saved_scores']) + 1}",
+                "id": f"rk-{datetime.now().strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(3)}",
                 "saved_at": _now_iso(),
+                "account": str(account).strip() if account else None,
+                "player_name": eff_name,
                 "label": str(label or f"{tier['label']} · {mu_f:.0f}").strip()[:48],
                 "mu": mu_f,
                 "sigma": round(float(sigma), 2),
@@ -824,9 +842,9 @@ class ProfileStore:
             total_points = int(pending.get("total_points") or 100)
             preset = str(pending.get("preset") or "single")
             prior_mu = float(pending.get("prior_mu") or 145.0)
-            prior_sigma = float(pending.get("prior_sigma") or 85.0)
+            prior_sigma = float(pending.get("prior_sigma") or 100.0)
             prior_games = int(pending.get("prior_games") or 0)
-            scale = float(pending.get("scale") or 42.0)
+            scale = float(pending.get("scale") or 65.0)
             z = float(pending.get("z") or 1.96)
 
             forfeit_scores = [0, total_points] if seat == 0 else [total_points, 0]
@@ -951,6 +969,48 @@ class AccountManager:
             store = ProfileStore(self.accounts_dir / f"{slug}.json")
             self._stores[slug] = store
         return store
+
+    def list_career_records(self, limit: int = 60) -> list[dict[str, Any]]:
+        """Aggregate career rank records across guest and all local accounts."""
+        with self._lock:
+            by_id: dict[str, dict[str, Any]] = {}
+            extra: list[dict[str, Any]] = []
+
+            def _collect(store: ProfileStore, account_name: str | None) -> None:
+                doc = store.to_dict()
+                fallback_name = str(doc.get("player_name") or account_name or "牌桌挑战者")
+                for raw in doc.get("saved_scores") or []:
+                    if not isinstance(raw, Mapping):
+                        continue
+                    item = dict(raw)
+                    item["account"] = item.get("account") or account_name
+                    item["player_name"] = str(item.get("player_name") or fallback_name)
+                    rid = str(item.get("id") or "")
+                    dedup_key = (
+                        rid,
+                        str(item.get("saved_at") or ""),
+                        item.get("mu"),
+                        int(item.get("games_played") or 0),
+                    )
+                    if rid:
+                        # Prefer registered account entry over imported guest duplicate.
+                        if dedup_key not in by_id or (
+                            account_name is not None and not by_id[dedup_key].get("account")
+                        ):
+                            by_id[dedup_key] = item
+                    else:
+                        extra.append(item)
+
+            _collect(self._guest_store, None)
+            for meta in (self._registry.get("accounts") or {}).values():
+                slug = str(meta.get("slug") or "")
+                uname = str(meta.get("username") or "")
+                if slug and uname:
+                    _collect(self._store_for_slug(slug), uname)
+
+            merged = list(by_id.values()) + extra
+            merged.sort(key=lambda r: str(r.get("saved_at") or ""), reverse=True)
+            return merged[: max(1, int(limit))]
 
     @property
     def active_username(self) -> str | None:

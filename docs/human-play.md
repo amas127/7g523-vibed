@@ -47,7 +47,7 @@ uv run 7g523-desktop --browser   # 桌面启动器回退至系统浏览器
     - `2 人局`：显示预估终局分差与你的胜率（正分差 = 你领先）。
     - `3–4 人局`：按通用价值头校准显示预估终局得分、预估名次与夺冠概率（均势基准为 `1/N`，例如 4 人局为 `25%`）。
   - **发牌种子**：可选整数，用于复现同一副牌。
-- 每局结算后自动写入可回放 trace（网页端位于 `traces/web/`，桌面端位于 `<data_dir>/traces/web/`），可在「对局详情」中查看种子、步数与回放路径。
+- 每局结算后自动写入可回放 trace（网页端位于 `traces/free/`，桌面端位于 `<data_dir>/traces/free/`），可在「对局详情」中查看种子、步数与回放路径。
 
 ### 1.3 排位赛（Just Rank）
 
@@ -74,23 +74,23 @@ uv run 7g523-desktop --browser   # 桌面启动器回退至系统浏览器
 - 注册时可勾选导入当前游客的排位分、战绩、Trace 统计与成就；各账号数据按 `accounts/<slug>.json` 独立隔离。
 - **荣誉殿堂**提供 3 个标签页：
   - **成就徽章**（共 **12** 枚）
-  - **排位存档**（保存的成绩快照，点击即可从该快照继续排位）
-  - **对局统计**（按牌桌人数 `2人局 / 3人局 / 4人局` 汇总总战绩与均分，点击行可展开查看各档对手细分战绩 + 最近 20 局精简战绩表，悬停行可查看步数与 Trace 路径）
+  - **生涯记录**（跨账号共享的排位荣誉墙，展示所有本地账号与游客点击「记录生涯」保存的排位里程碑）
+  - **对局统计**（按牌桌人数 `2人局 / 3人局 / 4人局` 汇总总战绩与均分，点击行可展开查看各档对手细分战绩 + 最近 20 局精简战绩表，支持点击「回放」进入交互式复盘，支持明牌切换、逐手/逐墩跳转与自动播放）
 
 **12 枚成就徽章（`src/seven523/web/profile.py`）：**
 
 | 成就 | 图标 | ID | 解锁条件 |
 |---|---|---|---|
 | 初露锋芒 | ✨ | `first_win` | 赢得一场对局 |
-| 势不可挡 | ⚡ | `streak_10` | 在排位赛中达成 10 连胜 |
+| 势不可挡 | ⚡ | `streak_10` | 在排位赛中达成 6 连胜 |
 | 席卷分牌 | 💰 | `high_score_100` | 对阵 Lv.4 及以上对手单局得分 100 分 |
-| 一锤定音 | 🔨 | `decisive_blow` | 对阵 Lv.4 及以上对手，0 分时单墩斩获超过 50 分 |
-| 狂轰乱炸 | 💣 | `bomb_barrage` | 单局打出至少 4 次炸弹 |
-| 绝境翻盘 | ⚔️ | `desperate_comeback` | 在 2 人牌桌对阵 Lv.4 及以上对手，0 分且剩余分牌 55 分时逆转取胜 |
-| 擦肩而过 | 💨 | `missed_big_bomb` | 打出三张小炸弹后，补牌摸到第 4 张同点数牌 |
+| 一锤定音 | 🔨 | `decisive_blow` | 在排位赛中对阵 Lv.4 及以上对手时，在自己 0 分的情况下单墩斩获超过 50 分 |
+| 狂轰乱炸 | 💣 | `bomb_barrage` | 单局打出至少 4 次小/大炸弹 |
+| 绝境翻盘 | ⚔️ | `desperate_comeback` | 在排位赛中对阵 Lv.4 及以上对手时，在自己 0 分且对手 45 分的情况下逆转取胜 |
+| 擦肩而过 | 💨 | `missed_big_bomb` | 打出小炸弹后，补牌摸到第 4 张同点数牌 |
 | 满载撬底 | ⛏️ | `big_dig` | 对阵 Lv.4 及以上对手，通过撬底单次收走 ≥ 30 分 |
-| 炸上加炸 | 💥 | `counter_bomb` | 对阵 Lv.4 及以上对手，用更大的炸弹反压对手的炸弹 |
-| 弑神者 | 🌟 | `beat_universal_150m` | 击败 Lv.6 万象宗师 |
+| 谁是老大 | 💥 | `counter_bomb` | 对阵 Lv.4 及以上对手时，用更大的大炸弹反压对手的大炸弹 |
+| 弑神者 | 🌟 | `beat_universal_150m` | 在排位赛中击败 Lv.6 万象宗师 |
 | 多人称王 | 🎲 | `multiplayer_win` | 在 4 人牌桌击败 Lv.4 及以上对手夺冠 |
 | 传说牌圣 | ⚡ | `tier_legend` | 排位等级达到传说牌圣 |
 
@@ -139,6 +139,6 @@ uv run --group train 7g523-elo
 uv run --group train 7g523-elo --simulate random --games 10 --seed 0
 ```
 
-- 默认读取 `traces/pool10/manifest.json` 与 `artifacts/human-elo/prior.json`（先验 v2/R1），产物写入 `traces/sessions/<session-id>/`（`session.json`、`rungs.json`、`report.json` 及每局 trace）。
+- 默认读取 `traces/pool10/manifest.json` 与 `artifacts/human-elo/prior.json`（先验 v2/R1），产物写入 `traces/ranked/<session-id>/`（`session.json`、`rungs.json`、`report.json` 及每局 trace）。
 - `--games` 控制局数，`--stop-ci 50 --min-games 8` 可提前停止；跨 `rules_id` 的旧 manifest 会被门禁拒绝（[ADR-0013](./adr/0013-drift-free-rating-channel.md)）。
 - 研究背景与历史实验见 [`experiments/human-elo-10-games-research.md`](./experiments/human-elo-10-games-research.md) 与 [`experiments/prior-v2-confirmation.md`](./experiments/prior-v2-confirmation.md)。

@@ -556,3 +556,233 @@ def test_open_native_window_closing_never_vetoes_close(monkeypatch: pytest.Monke
     assert fake_win.events.closing.handlers[0]() is True
     assert calls == ["closed"]
 
+
+def test_ai_suggestion_replay_scores_all_legal_combos_with_strongest_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+    import seven523.web.table as table_mod
+
+    bundle_dir = ROOT / "packaging" / "bundle"
+    monkeypatch.setattr(table_mod, "torch_available", lambda: False)
+    monkeypatch.chdir(bundle_dir)
+
+    cfg = WebConfig(
+        manifest=bundle_dir / "manifest.json",
+        prior=bundle_dir / "prior.json",
+        sessions_dir=tmp_path / "sessions",
+        free_traces_dir=tmp_path / "web",
+        profile_path=tmp_path / "profile.json",
+        seed=0,
+    )
+    table = TableSession.from_config(cfg)
+    table.start(
+        {
+            "mode": "free",
+            "opponent_id": "lv3",
+            "num_players": 2,
+            "hand_size": 7,
+            "seat": 0,
+            "seed": 42,
+        }
+    )
+    while table.phase == "human":
+        aid = table.snapshot()["legal"][0]["action_id"]
+        table.apply_action({"action_id": aid, "suit": None})
+    assert table.phase == "game_over"
+    tr_path = table.trace_path
+    assert tr_path is not None
+
+    trace_doc = json.loads(Path(tr_path).read_text(encoding="utf-8"))
+    replay = table.load_replay(
+        {"trace": trace_doc, "filename": "match.json", "with_advisor": "auto"}
+    )
+    adv = replay["advisor"]
+    assert adv is not None
+    assert adv["model_id"] == "lv6"
+    assert adv["model_label"] == "Lv.6 万象宗师"
+    assert adv["human_total_turns"] > 0
+    assert 0.0 <= adv["human_avg_score"] <= 100.0
+    assert len(adv["human_turns"]) == adv["human_total_turns"]
+
+    saw_multi_candidate_spread = False
+    for step_idx in range(replay["total_steps"]):
+        advice = replay["frames"][step_idx]["advice"]
+        assert advice is not None
+        cands = advice["candidates"]
+        assert len(cands) >= 1
+        assert cands[0]["score"] == 100
+        assert sum(c["prob"] for c in cands) == pytest.approx(1.0, abs=1e-2)
+        assert sum(1 for c in cands if c["actual"]) == 1
+        scores = [c["score"] for c in cands]
+        assert scores == sorted(scores, reverse=True)
+        if len(cands) >= 2 and len(set(scores)) >= 2:
+            saw_multi_candidate_spread = True
+    assert saw_multi_candidate_spread
+    assert "advice" not in replay["frames"][-1]
+
+
+def test_best_model_used_for_value_prediction_and_trajectory_scoring(
+    tmp_path: Path,
+) -> None:
+    """Free-play value estimate and ranked trajectory scoring always use Lv.6."""
+    from seven523.game import Game
+    from seven523.placement import FastRankConfig, FastRankSession
+    from seven523.policies import RandomBot, policy_from_spec
+    from seven523.rules import DEFAULT_RULES
+    from seven523.trace import build_trace, initial_snapshot, step_record
+    from seven523.web import TableSession, WebConfig
+
+    bundle_dir = ROOT / "packaging" / "bundle"
+    if not (bundle_dir / "manifest.json").is_file():
+        pytest.skip("packaging/bundle not present")
+
+    cfg = WebConfig(
+        manifest=bundle_dir / "manifest.json",
+        prior=bundle_dir / "prior.json",
+        sessions_dir=tmp_path / "sessions",
+        free_traces_dir=tmp_path / "web",
+        profile_path=tmp_path / "profile.json",
+        seed=0,
+    )
+    table = TableSession.from_config(cfg)
+
+    # 1. Value prediction against Lv.1 must match Lv.6's critic readout, not Lv.1's.
+    table.start(
+        {
+            "mode": "free",
+            "opponent_id": "lv1",
+            "num_players": 2,
+            "hand_size": 7,
+            "seat": 0,
+            "seed": 17,
+            "estimate": True,
+        }
+    )
+    est_vs_lv1 = table.free_play_estimate()
+    assert est_vs_lv1 is not None
+    assert table.view is not None
+    best_entry = table._best_model_policy(DEFAULT_RULES, require_score_actions=False)
+    assert best_entry is not None
+    lv6_pol, best_id, _ = best_entry
+    assert best_id == "lv6"
+    lv6_raw, _ = lv6_pol.value_and_outcome(table.view)
+    lv1_raw, _ = table.free_policy.value_and_outcome(table.view)  # type: ignore[union-attr]
+    # Lv.6 and Lv.1 disagree on the opening hand; estimate must match Lv.6.
+    assert abs(lv6_raw - lv1_raw) > 1e-4
+    expected_margin = max(-100.0, min(100.0, (lv6_raw / 2.0) * 100.0))
+    assert est_vs_lv1["margin"] == pytest.approx(expected_margin, abs=1e-4)
+
+    # 2. Trajectory scoring uses Lv.6 regardless of opponent (here both play vs Lv.1):
+    #    strong Lv.6-like decisions must score dramatically higher mu than random moves.
+    lv1_spec = next(o.spec for o in table.opponents if o.id == "lv1")
+    assert lv1_spec is not None
+
+    def _play_trace(subject_pol) -> dict:
+        opp_pol = policy_from_spec(lv1_spec, DEFAULT_RULES, seed=99)
+        pols = [subject_pol, opp_pol]
+        g = Game(DEFAULT_RULES)
+        st = g.new(random.Random(123))
+        rec = {"initial": initial_snapshot(st), "steps": []}
+        while not st.done:
+            seat = st.current
+            v = g.view(st, seat)
+            aid, suit = pols[seat].act(v)
+            new_st, res = g.step(st, aid, suit=suit)
+            rec["steps"].append(
+                step_record(seat, aid, suit, text="", state=new_st, result=res)
+            )
+            st = new_st
+        return build_trace(
+            DEFAULT_RULES,
+            seed=123,
+            human_seat=0,
+            players=["human", "ai:lv1"],
+            created_at="2026-01-01T00:00:00",
+            initial=rec["initial"],
+            steps=rec["steps"],
+            final_scores=list(st.scores),
+        )
+
+    good_trace = _play_trace(lv6_pol)
+    bad_trace = _play_trace(RandomBot(random.Random(123)))
+    good_mu = table._score_ranked_trace(good_trace)
+    bad_mu = table._score_ranked_trace(bad_trace)
+    assert good_mu is not None and bad_mu is not None
+    assert good_mu >= 255.0
+    assert bad_mu < 80.0
+    assert good_mu - bad_mu > 180.0
+
+    # 3. FastRankSession rewards the stronger trajectory even for identical final scores.
+    def _commit_with_trace(name: str, tr: dict) -> float:
+        sess = FastRankSession(
+            opponents=table.opponents,
+            anchors=table.anchors,
+            directory=tmp_path / name,
+            session_id=name,
+            config=FastRankConfig.from_preset("single"),
+            rng=random.Random(5),
+            trajectory_scorer=table._score_ranked_trace,
+        )
+        sess.begin()
+        sched = sess.next_game()
+        assert sched is not None
+        scores = (55, 45) if sched.seat == 0 else (45, 55)
+        rec = sess.commit_game(
+            sched,
+            scores=scores,
+            trace=tr,
+            trace_path=tmp_path / name / "g0.json",
+        )
+        return rec.mu_after
+
+    mu_good = _commit_with_trace("rank_good", good_trace)
+    mu_bad = _commit_with_trace("rank_bad", bad_trace)
+    assert mu_good > mu_bad + 20.0
+
+    # 4. Duplicate-Bridge twin-deal control variate with real Lv.6 is strictly
+    #    antisymmetric across seat 0 vs seat 1 (exact E[delta] = 0).
+    l0 = table._twin_deal_luck(123, 0)
+    l1 = table._twin_deal_luck(123, 1)
+    assert l0 is not None and l1 is not None
+    assert l0 + l1 == pytest.approx(0.0, abs=1e-9)
+
+
+def test_manifest_and_config_expose_per_player_ratings(tmp_path: Path) -> None:
+    """Bundled manifest exposes distinct monotonic N=2/3/4 ratings via /api/config."""
+    from seven523.web import TableSession, WebConfig
+
+    bundle_dir = ROOT / "packaging" / "bundle"
+    if not (bundle_dir / "manifest.json").is_file():
+        pytest.skip("packaging/bundle not present")
+
+    cfg = WebConfig(
+        manifest=bundle_dir / "manifest.json",
+        prior=bundle_dir / "prior.json",
+        sessions_dir=tmp_path / "ranked",
+        free_traces_dir=tmp_path / "free",
+        profile_path=tmp_path / "profile.json",
+        seed=0,
+    )
+    table = TableSession.from_config(cfg)
+    doc = table.config_document()
+    by_id = {entry["id"]: entry for entry in doc["opponents"]}
+    order = ("lv1", "lv2", "lv3", "lv4", "lv5", "lv6")
+
+    for mid in order:
+        assert mid in by_id
+        by_p = by_id[mid].get("mu_by_players")
+        assert isinstance(by_p, dict)
+        assert set(by_p.keys()) >= {"2", "3", "4"}
+        assert by_p["2"] == pytest.approx(by_id[mid]["mu"], abs=1e-6)
+        assert by_p["2"] > by_p["3"] > by_p["4"] > 0.0
+
+    for n_key in ("2", "3", "4"):
+        mus = [by_id[mid]["mu_by_players"][n_key] for mid in order]
+        assert mus == sorted(mus), f"ratings for N={n_key} not monotonic: {mus}"
+        assert mus[-1] > mus[0]
+
+
+
+
+

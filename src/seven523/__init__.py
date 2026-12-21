@@ -45,7 +45,7 @@ from .combos import Combo, ComboKind, beats, classify
 from .env import Seven523Env, observation_dim
 from .game import Deal, Game, GameState, Phase, Play, StepResult, View, seat_outcome
 from .match import Match
-from .policies import Policy, RandomBot, make_scripted_policies
+from .policies import Policy, RandomBot, StrongestComboBot, make_scripted_policies
 from .rules import DEFAULT_RULES, Rules
 
 __all__ = [
@@ -70,6 +70,7 @@ __all__ = [
     "Rules",
     "Seven523Env",
     "StepResult",
+    "StrongestComboBot",
     "Suit",
     "View",
     "action_mask",

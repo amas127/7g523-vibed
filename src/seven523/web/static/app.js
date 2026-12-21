@@ -58,7 +58,19 @@ const S = {
     acct: false,
     resultDetails: false,
   },
+  replay: {
+    data: null,
+    step: 0,
+    revealAll: true,
+    showAdvisor: true,
+    source: null,
+    playing: false,
+    speed: 1,
+    returnTo: "career",
+  },
 };
+
+let replayTimer = null;
 
 function advToggleHTML(key, label, bodyHTML, extraClass) {
   const open = Boolean(S.advOpen && S.advOpen[key]);
@@ -107,7 +119,7 @@ function applyAccountPayload(data) {
 }
 
 function isRandomSpec(spec) {
-  return !spec || spec === "random";
+  return !spec || spec === "random" || spec === "strongest";
 }
 
 function isUniversalOpponent(entry) {
@@ -323,9 +335,11 @@ function revealSlot(snap, seat) {
   if (firstTrickOver(snap)) return "";
   const entry = (snap.revealed || []).find((r) => r.seat === seat);
   if (!entry) return "";
-  const played = new Set(
-    (snap.plays || []).flatMap((play) => (play.cards || []).map((card) => card.label))
-  );
+  const played = Array.isArray(snap.played_labels)
+    ? new Set(snap.played_labels)
+    : new Set(
+        (snap.plays || []).flatMap((play) => (play.cards || []).map((card) => card.label))
+      );
   const isPlayed = played.has(entry.card.label);
   const first = starterSeat(snap) === seat;
   const caption = first ? "亮牌 · 先手" : "亮牌";
@@ -407,12 +421,20 @@ function relativeSeatRole(rel, n) {
   return `顺位+${rel}`;
 }
 
-function seatBox(snap, seat, compact, roleTag) {
-  const count = (snap.hand_counts || [])[seat] || 0;
-  const last = lastPlayOf(snap, seat);
-  const backsCount = Math.min(count, compact ? 3 : 7);
-  const backs = Array.from({ length: backsCount }, () => `<div class="card back"></div>`).join("");
-  const isTurn = snap.current === seat && snap.phase === "human";
+function seatBox(snap, seat, compact, roleTag, opts) {
+  const openCards = opts && opts.openCards ? sortHandCards(opts.openCards) : null;
+  const count = openCards ? openCards.length : ((snap.hand_counts || [])[seat] || 0);
+  const last = opts && "lastPlay" in opts ? opts.lastPlay : lastPlayOf(snap, seat);
+  const handBlock = count > 0
+    ? `<div class="oppo-cards">${
+        openCards
+          ? cardsRow(openCards, "mini")
+          : Array.from({ length: count }, () => `<div class="card mini back"></div>`).join("")
+      }</div>`
+    : "";
+  const isTurn = opts && "activeTurn" in opts
+    ? Boolean(opts.activeTurn)
+    : (snap.current === seat && snap.phase === "human");
   return (
     `<div class="seat-box ${compact ? "compact" : ""} ${isTurn ? "active-turn" : ""}">` +
     `<div class="seat-score"><b>${snap.scores[seat]}</b><small>分</small></div>` +
@@ -423,21 +445,22 @@ function seatBox(snap, seat, compact, roleTag) {
     `</div>` +
     `</div>` +
     revealSlot(snap, seat) +
-    (backs ? `<div class="oppo-cards">${backs}</div>` : "") +
+    handBlock +
     `</div>`
   );
 }
 
-function renderOpponentsBar(snap) {
+function renderOpponentsBar(snap, seatOptsFn) {
   const n = Number(snap.num_players || 2);
   const h = Number(snap.human_seat || 0);
   if (n <= 2) {
-    return seatBox(snap, 1 - h, false, "");
+    const oppSeat = 1 - h;
+    return seatBox(snap, oppSeat, false, "", seatOptsFn ? seatOptsFn(oppSeat) : null);
   }
   const items = [];
   for (let rel = 1; rel < n; rel++) {
     const sIdx = (h + rel) % n;
-    items.push(seatBox(snap, sIdx, true, relativeSeatRole(rel, n)));
+    items.push(seatBox(snap, sIdx, true, relativeSeatRole(rel, n), seatOptsFn ? seatOptsFn(sIdx) : null));
   }
   return `<div class="opp-strip">${items.join("")}</div>`;
 }
@@ -1157,21 +1180,41 @@ function renderHome() {
     `<p>查看成就徽章、历史排位记录和对局统计。</p>` +
     `<div class="mode-foot">查看档案 →</div>` +
     `</button>` +
+    `<button class="mode-card" data-nav="replay_file">` +
+    `<div class="mode-head"><h2>复盘回放</h2></div>` +
+    `<p>打开本地单局回放文件（.json），支持逐手复盘与最强模型出牌评分。</p>` +
+    `<div class="mode-foot">选择文件 →</div>` +
+    `</button>` +
     `</div>` +
+    `<input type="file" id="replay-file-input" accept=".json,application/json" hidden>` +
     `</div></div>`
   );
 }
 
+function opponentMuForPlayers(opp, numPlayers) {
+  if (!opp) return 0;
+  const byP = opp.mu_by_players;
+  const key = String(numPlayers || 2);
+  if (byP && byP[key] != null && Number.isFinite(Number(byP[key]))) {
+    return Number(byP[key]);
+  }
+  return Number(opp.mu || 0);
+}
+
 function renderFreeSetup() {
   const s = S.setup;
+  const nP = Math.max(2, Math.min(4, Number(s.numPlayers || 2)));
+  const hS = Math.max(5, Math.min(9, Number(s.handSize || 7)));
   const allOpps = ((S.cfg && S.cfg.opponents) || []).slice();
   const univOpps = allOpps.filter((o) => isUniversalOpponent(o));
   const opps = (univOpps.length ? univOpps : allOpps).sort(
-    (a, b) => Number(b.mu || 0) - Number(a.mu || 0)
+    (a, b) => opponentMuForPlayers(b, nP) - opponentMuForPlayers(a, nP)
   );
-  const nP = Math.max(2, Math.min(4, Number(s.numPlayers || 2)));
-  const hS = Math.max(5, Math.min(9, Number(s.handSize || 7)));
-  const maxMu = Math.max(200, ...opps.map((o) => Number(o.mu || 0)));
+  const hasPerPlayerMu = opps.some(
+    (o) => o.mu_by_players && o.mu_by_players[String(nP)] != null
+  );
+  const maxMu = Math.max(100, ...opps.map((o) => opponentMuForPlayers(o, nP)));
+  const topOppId = opps.length ? opps[0].id : null;
   let hasUnavailableLadder = false;
 
   const ladderCards = opps
@@ -1181,10 +1224,10 @@ function renderFreeSetup() {
       const unavailable = !oppIsRandom && !playable;
       if (unavailable) hasUnavailableLadder = true;
       const selected = s.opponent === opp.id;
-      const mu = Number(opp.mu || 0);
+      const mu = opponentMuForPlayers(opp, nP);
       const ratingText = oppIsRandom ? "基准" : `评分 ${round2(mu)}`;
       const pct = Math.max(6, Math.min(100, Math.round((100 * Math.max(0, mu)) / maxMu)));
-      const isTop = mu >= 260;
+      const isTop = !oppIsRandom && opp.id === topOppId && mu > 0;
       const label = oppLabel(opp);
       return (
         `<button class="opp-card ${isTop ? "featured" : ""} ${selected ? "selected" : ""}" data-opp="${esc(opp.id)}" title="${esc(label)}" ${unavailable ? "disabled" : ""}>` +
@@ -1234,7 +1277,7 @@ function renderFreeSetup() {
     topNav("自由对战", true) +
     `<div class="setup-grid">` +
     `<div class="setup-card">` +
-    `<div class="section-label"><span>选择对手</span><span class="badge">${opps.length} 档难度</span></div>` +
+    `<div class="section-label"><span>选择对手</span><span class="badge">${hasPerPlayerMu ? `${nP}人桌评分 · ` : ""}${opps.length} 档难度</span></div>` +
     `<div class="opp-grid">${ladderCards}</div>` +
     (hasUnavailableLadder ? `<div class="hint-note bad">部分模型需要 PyTorch 运行时，或使用导出的 <code>.npz</code> 模型。</div>` : "") +
     `</div>` +
@@ -1268,7 +1311,7 @@ function renderPlaceSetup() {
     `<div class="seg">` +
     `<button data-prior="1" class="${s.usePrior ? "on" : ""}" ${prior ? "" : "disabled"}>开启（推荐）</button>` +
     `<button data-prior="0" class="${s.usePrior ? "" : "on"}">仅看得分</button>` +
-    `</div></div>`;
+    `</div><small>结合出牌质量评定排位分，奖励更优决策、降低发牌运气影响。</small></div>`;
 
   const tier = (cr && cr.tier) || {};
   const stats = (prof && prof.stats) || {};
@@ -1373,6 +1416,9 @@ function renderResult() {
     unlockBannerHTML(result.newly_unlocked || snap.newly_unlocked) +
     `<div class="actions">` +
     `<button class="btn lg primary" data-nav="rematch">再来一局</button>` +
+    (result.trace_path || snap.trace_path
+      ? `<button class="btn lg" data-replay-path="${esc(result.trace_path || snap.trace_path)}">复盘回放</button>`
+      : "") +
     `<button class="btn lg" data-nav="free_setup">换对手 / 规则</button>` +
     `<button class="btn lg ghost" data-nav="home">返回首页</button>` +
     `</div>` +
@@ -1413,6 +1459,9 @@ function renderRankingRound() {
     `<table class="games"><thead><tr><th>局</th><th>对手</th><th>比分</th><th>结果</th><th>分数变化</th></tr></thead><tbody>${rows}</tbody></table>` +
     `<div class="actions">` +
     `<button class="btn lg primary" data-nav="continue">继续下一局</button>` +
+    (snap.trace_path
+      ? `<button class="btn lg" data-replay-path="${esc(snap.trace_path)}">复盘回放</button>`
+      : "") +
     `<button class="btn lg" data-nav="quit">先停在这里</button>` +
     `</div>` +
     `</div></div></div>`
@@ -1478,7 +1527,10 @@ function renderRankingSummary() {
     `<table class="games"><thead><tr><th>局</th><th>对手</th><th>比分</th><th>结果</th><th>分数轨迹</th></tr></thead><tbody>${rows}</tbody></table>` +
     `<div class="actions">` +
     `<button class="btn lg primary" data-nav="extend-ranking" ${S.busy ? "disabled" : ""}>再来一局</button>` +
-    `<button class="btn lg" data-nav="save-rank" ${saved || S.busy ? "disabled" : ""}>${saved ? "✓ 已存为快照" : "保存成绩快照"}</button>` +
+    (snap.trace_path
+      ? `<button class="btn lg" data-replay-path="${esc(snap.trace_path)}">复盘回放</button>`
+      : "") +
+    `<button class="btn lg" data-nav="save-rank" ${saved || S.busy ? "disabled" : ""}>${saved ? "✓ 已记录生涯" : "记录生涯"}</button>` +
     `<button class="btn lg ghost" data-nav="home">返回首页</button>` +
     `</div>` +
     `</div></div></div>`
@@ -1643,7 +1695,7 @@ function renderCareer() {
   const tier = (cr && cr.tier) || { icon: "🎯", label: "尚未定级", color: "#ffe28a" };
   const catalog = prof.achievement_catalog || [];
   const unlockedMap = prof.achievements || {};
-  const savedScores = prof.saved_scores || [];
+  const careerRecords = prof.career_records || prof.saved_scores || [];
   const recentTraces = prof.recent_traces || [];
   const byPlayers = buildStatsByPlayers(stats, recentTraces);
   const activeUser = S.accountState && S.accountState.active_account;
@@ -1667,18 +1719,23 @@ function renderCareer() {
     })
     .join("");
 
-  const savedRows = savedScores.length
-    ? savedScores
-        .map(
-          (item) =>
-            `<tr><td>${esc(item.saved_at || "")}</td>` +
+  const savedRows = careerRecords.length
+    ? careerRecords
+        .map((item) => {
+          const acctTag = item.account
+            ? `<span class="badge sky">@${esc(item.account)}</span>`
+            : `<span class="badge">游客</span>`;
+          const isMe = (item.account || null) === (activeUser || null);
+          return (
+            `<tr class="${isMe ? "career-row-me" : ""}"><td>${esc((item.saved_at || "").replace("T", " "))}</td>` +
+            `<td><b>${esc(item.player_name || "牌桌挑战者")}</b> ${acctTag}</td>` +
             `<td>${esc((item.tier && item.tier.icon) || "🏅")} ${esc(item.label || "")}</td>` +
             `<td><b>${fmt(item.mu)}</b></td>` +
-            `<td>${item.games_played || 0} 局 (${item.wins || 0}胜 ${item.losses || 0}负)</td>` +
-            `<td><button class="btn sm" data-continue-saved-mu="${esc(item.mu)}" data-continue-saved-sd="${esc(item.sigma || 30)}">继续排位</button></td></tr>`
-        )
+            `<td>${item.games_played || 0} 局 (${item.wins || 0}胜 ${item.losses || 0}负)</td></tr>`
+          );
+        })
         .join("")
-    : `<tr><td colspan="5" class="muted-cell">尚未保存排位成绩；完成排位后点击「保存本次成绩」即可记录。</td></tr>`;
+    : `<tr><td colspan="5" class="muted-cell">暂无生涯记录；完成排位后点击「记录生涯」即可写入跨账号荣誉墙。</td></tr>`;
 
   const playerKeys = Object.keys(byPlayers).sort((a, b) => Number(a) - Number(b));
   const playerStatRows = playerKeys.length
@@ -1771,29 +1828,31 @@ function renderCareer() {
           const modeZh = tr.mode === "ranking" || tr.mode === "placement" ? "排位" : "自由";
           const scoreStr = tr.opp_score != null ? `${tr.human_score}:${tr.opp_score}` : `${tr.human_score}分`;
           const tip = `步数 ${tr.steps || 0}${tr.trace_path ? ` · ${tr.trace_path}` : ""}`;
+          const canReplay = Boolean(tr.trace_path);
           return (
             `<tr title="${esc(tip)}"><td>${esc((tr.played_at || "").replace("T", " "))}</td>` +
             `<td><span class="badge">${modeZh}</span></td>` +
             `<td>${esc(tr.table || "2x7")}</td>` +
             `<td>${esc(tr.opponent_label || oppLabel(tr.opponent_id))}</td>` +
             `<td>${scoreStr}</td>` +
-            `<td class="${resCls}"><b>${resZh}</b></td></tr>`
+            `<td class="${resCls}"><b>${resZh}</b></td>` +
+            `<td>${canReplay ? `<button class="btn sm ghost" data-replay-id="${esc(tr.id || "")}" data-replay-path="${esc(tr.trace_path)}">回放</button>` : `<span class="muted-cell">—</span>`}</td></tr>`
           );
         })
         .join("")
-    : `<tr><td colspan="6" class="muted-cell">暂无对局记录</td></tr>`;
+    : `<tr><td colspan="7" class="muted-cell">暂无对局记录</td></tr>`;
 
   let tabBody = "";
   if (tab === "ranks") {
     tabBody =
       `<div class="setup-card">` +
-      `<div class="table-scroll"><table class="games"><thead><tr><th>保存时间</th><th>段位</th><th>排位分</th><th>局数</th><th>操作</th></tr></thead><tbody>${savedRows}</tbody></table></div>` +
+      `<div class="table-scroll stats-scroll"><table class="games"><thead><tr><th>记录时间</th><th>玩家 / 账号</th><th>段位</th><th>排位分</th><th>局数</th></tr></thead><tbody>${savedRows}</tbody></table></div>` +
       `</div>`;
   } else if (tab === "stats") {
     tabBody =
       `<div class="setup-card">` +
       `<div class="table-scroll stats-scroll"><table class="games stats-table"><thead><tr><th>牌桌人数 / 对手</th><th class="num">局数</th><th class="num">胜/负/平</th><th class="num">胜率</th><th class="num">均分</th></tr></thead><tbody>${playerStatRows}</tbody></table></div>` +
-      `<div class="table-scroll stats-scroll stats-traces-scroll"><table class="games"><thead><tr><th>时间</th><th>模式</th><th>牌桌</th><th>对手</th><th>比分</th><th>结果</th></tr></thead><tbody>${traceRows}</tbody></table></div>` +
+      `<div class="table-scroll stats-scroll stats-traces-scroll"><table class="games"><thead><tr><th>时间</th><th>模式</th><th>牌桌</th><th>对手</th><th>比分</th><th>结果</th><th>复盘</th></tr></thead><tbody>${traceRows}</tbody></table></div>` +
       `</div>`;
   } else {
     tabBody =
@@ -1834,11 +1893,294 @@ function renderCareer() {
     `</div>` +
     `<div class="tab-bar" role="tablist">` +
     `<button class="tab-btn ${tab === "achievements" ? "on" : ""}" data-career-tab="achievements">成就徽章 (${Object.keys(unlockedMap).length}/${catalog.length})</button>` +
-    `<button class="tab-btn ${tab === "ranks" ? "on" : ""}" data-career-tab="ranks">排位存档 (${savedScores.length})</button>` +
+    `<button class="tab-btn ${tab === "ranks" ? "on" : ""}" data-career-tab="ranks">生涯记录 (${careerRecords.length})</button>` +
     `<button class="tab-btn ${tab === "stats" ? "on" : ""}" data-career-tab="stats">对局统计</button>` +
     `</div>` +
     tabBody +
     `</div></div>`
+  );
+}
+
+/* -- screen: interactive replay viewer --------------------------------------- */
+
+function replaySnapshotFor(data, frame) {
+  return {
+    mode: data.mode,
+    phase: frame.done ? "game_over" : "human",
+    human_seat: data.human_seat,
+    num_players: data.num_players,
+    hand_size: data.hand_size,
+    rules: { total_points: data.total_points || 100 },
+    names: data.names,
+    scores: frame.scores,
+    hand_counts: frame.hand_counts,
+    draw_count: frame.draw_count,
+    trick_points: frame.trick_points,
+    trick_cards: frame.trick_cards,
+    incumbent: frame.incumbent,
+    last_player: frame.last_player,
+    current: frame.current,
+    revealed: data.revealed,
+    played_labels: frame.played_labels,
+    tricks_completed: frame.trick_index,
+    log: (data.log || []).slice(0, frame.log_len),
+    plays: [],
+  };
+}
+
+function replayBanner(data, frame, rSnap) {
+  const act = frame.action;
+  if (!act) {
+    const starter = starterSeat(rSnap);
+    const who = starter != null ? esc(data.names[starter] || "座位" + starter) : "";
+    return `<div class="last-event-banner">开局发牌${who ? ` · ${who}先出` : ""}（共 ${data.total_steps} 步）</div>`;
+  }
+  const actor = esc(data.names[act.seat] || "座位" + act.seat);
+  if (act.trick_over) {
+    const winner = esc(data.names[act.winner] || "座位" + act.winner);
+    const refill = (act.refilled || []).map((s) => esc(data.names[s] || "座位" + s)).join("、");
+    return (
+      `<div class="last-event-banner trick-win">` +
+      `${actor} ${act.pass ? "过" : `打出 ${esc(act.text)}`} · ◆ ${winner} 收走 ${act.points} 分` +
+      (act.dug ? "（撬底！）" : refill ? `（补牌：${refill}）` : "") +
+      `</div>`
+    );
+  }
+  return (
+    `<div class="last-event-banner">` +
+    `${actor} ${act.pass ? "过" : `打出 <b>${esc(act.text)}</b>`}` +
+    (data.forfeited && frame.step === data.total_steps ? " · 中途退出判负" : "") +
+    `</div>`
+  );
+}
+
+function renderReplayLog(data, step) {
+  const entries = data.log || [];
+  if (!entries.length) {
+    return `<div class="empty-note">本局暂无出牌步骤。</div>`;
+  }
+  const mistakeSet = new Set(
+    (S.replay.showAdvisor && data.advisor && data.advisor.human_mistake_steps) || []
+  );
+  return entries
+    .map((entry) => {
+      const isActive = entry.step === step;
+      const isFuture = entry.step > step;
+      const isMistake = entry.type === "play" && mistakeSet.has(entry.step);
+      const cls = ["line", "replay-log-item"];
+      if (entry.type === "trick") cls.push("trick");
+      if (isActive) cls.push("active");
+      if (isFuture) cls.push("future");
+      if (entry.type === "trick") {
+        const who = esc(data.names[entry.winner] || "座位" + entry.winner);
+        return (
+          `<button type="button" class="${cls.join(" ")}" data-replay-step="${entry.step}">` +
+          `<span class="step-num-tag">#${entry.step}</span>` +
+          `<span>◆ ${who} 收 ${entry.points} 分${entry.dug ? "（撬底）" : ""}</span>` +
+          `</button>`
+        );
+      }
+      const who = esc(data.names[entry.seat] || "座位" + entry.seat);
+      return (
+        `<button type="button" class="${cls.join(" ")}" data-replay-step="${entry.step}">` +
+        `<span class="step-num-tag">#${entry.step}</span>` +
+        `<span class="seat">${who}</span>` +
+        `<span style="flex:1">${esc(entry.text)}</span>` +
+        (isMistake ? `<span class="adv-mistake-dot" title="与最强模型分歧较大，点击跳转查看">!</span>` : "") +
+        `</button>`
+      );
+    })
+    .join("");
+}
+
+function advisorScoreTier(score) {
+  if (score >= 85) return "top";
+  if (score >= 60) return "good";
+  if (score >= 35) return "mid";
+  return "low";
+}
+
+function renderAdvisorPanel(data, frame) {
+  const adv = data.advisor;
+  if (!adv || !S.replay.showAdvisor) return "";
+  const modelLabel = adv.model_label || oppLabel(adv.model_id) || "最强模型";
+  const advice = frame.advice;
+  const humanTurns = adv.human_turns || [];
+  const mistakes = adv.human_mistake_steps || [];
+  const navBar =
+    `<div class="adv-turn-nav">` +
+    `<button class="btn sm ghost" data-replay-act="prev-my-turn" ${!humanTurns.length ? "disabled" : ""}>← 我的上一手</button>` +
+    `<button class="btn sm ghost" data-replay-act="next-my-turn" ${!humanTurns.length ? "disabled" : ""}>我的下一手 →</button>` +
+    (mistakes.length
+      ? `<button class="btn sm ghost adv-mistake-btn" data-replay-act="next-mistake" title="跳到下一个与 AI 分歧较大的回合">失误 (${mistakes.length})</button>`
+      : "") +
+    `</div>`;
+
+  const hintHTML =
+    `<div class="adv-hint">不透视对手手牌与剩余牌堆，由最强模型按自身牌风独立评分，仅供参考。</div>`;
+
+  if (!advice) {
+    const avgStr = adv.human_avg_score != null ? `${Number(adv.human_avg_score).toFixed(1)} / 100` : "—";
+    const mistakePills = mistakes.length
+      ? `<div class="adv-mistake-list">` +
+        mistakes
+          .map(
+            (st) =>
+              `<button type="button" class="btn sm ghost" data-replay-step="${Math.max(0, st - 1)}">第 ${st} 手</button>`
+          )
+          .join("") +
+        `</div>`
+      : `<div class="empty-note" style="padding:6px 0">整局发挥稳健，无明显低分失误。</div>`;
+    return (
+      `<section class="panel advisor-panel">` +
+      `<h2><span>${esc(modelLabel)} · 复盘总评</span></h2>` +
+      hintHTML +
+      navBar +
+      `<div class="metric"><span>你的平均决策分</span><b>${avgStr}</b></div>` +
+      `<div class="metric"><span>接近最优手数</span><b>${adv.human_optimal_count || 0} / ${adv.human_total_turns || 0}</b></div>` +
+      `<div class="adv-subhead">关键改进点（点击跳转至出牌前）</div>` +
+      mistakePills +
+      `</section>`
+    );
+  }
+
+  const actorName = data.names[advice.seat] || `座位${advice.seat}`;
+  const isHumanTurn = advice.seat === data.human_seat;
+  const winPct = Math.round(Number(advice.win_prob || 0) * 100);
+  const candidates = advice.candidates || [];
+  const rows = candidates
+    .map((c, idx) => {
+      const tier = advisorScoreTier(Number(c.score || 0));
+      const probPct = Math.round(Number(c.prob || 0) * 100);
+      return (
+        `<div class="adv-cand ${c.actual ? "is-actual" : ""} tier-${tier}">` +
+        `<div class="adv-cand-head">` +
+        `<span class="adv-rank">#${idx + 1}</span>` +
+        `<span class="adv-label ${c.bomb ? "is-bomb" : ""}">${esc(c.label)}</span>` +
+        (c.actual ? `<span class="adv-actual-tag">实际</span>` : "") +
+        `<span class="adv-score">${c.score}分</span>` +
+        `<span class="adv-prob">${probPct}%</span>` +
+        `</div>` +
+        `<div class="adv-bar"><i style="width:${Math.max(2, Number(c.score || 0))}%"></i></div>` +
+        `</div>`
+      );
+    })
+    .join("");
+
+  return (
+    `<section class="panel advisor-panel">` +
+    `<h2>` +
+    `<span>${esc(modelLabel)} 建议</span>` +
+    `<span class="badge ${isHumanTurn ? "gold" : ""}" style="margin-left:auto">轮到：${esc(actorName)}</span>` +
+    `</h2>` +
+    hintHTML +
+    `<div class="adv-meta-row">` +
+    `<span>该手胜率 <b>${winPct}%</b></span>` +
+    (advice.actual_rating != null
+      ? `<span>实际出牌 <b>${advice.actual_rating}分</b>（第 ${advice.actual_rank}/${candidates.length}）</span>`
+      : "") +
+    `</div>` +
+    navBar +
+    `<div class="adv-cand-list">${rows}</div>` +
+    `</section>`
+  );
+}
+
+function renderReplay() {
+  const data = S.replay && S.replay.data;
+  if (!data || !data.frames || !data.frames.length) {
+    return renderHome();
+  }
+  const total = Number(data.total_steps || data.frames.length - 1);
+  const step = Math.max(0, Math.min(total, Number(S.replay.step || 0)));
+  const frame = data.frames[step];
+  const rSnap = replaySnapshotFor(data, frame);
+  const nP = Number(data.num_players || 2);
+  const hS = Number(data.hand_size || 7);
+  const modeZh = data.mode === "ranking" || data.mode === "placement" ? "排位赛" : "自由对战";
+  const myHand = (frame.hands && frame.hands[data.human_seat]) || [];
+  const speeds = [0.5, 1, 2];
+  const advisorActive = Boolean(S.replay.showAdvisor && data.advisor);
+  const finalBanner = frame.done
+    ? `<div class="replay-final-pill">终局比分：` +
+      data.names.map((nm, i) => `${esc(nm)} <b>${frame.scores[i]}</b>`).join(" · ") +
+      `</div>`
+    : "";
+
+  return (
+    `<div class="va replay-mode ${advisorActive ? "with-advisor" : ""}">` +
+    `<div class="va-top"><div class="modebar">` +
+    `<span class="badge gold">复盘回放</span>` +
+    `<span class="badge">${modeZh}</span>` +
+    `<span class="badge ${nP > 2 || hS > 7 ? "sky" : ""}">${nP}人 · ${hS}张</span>` +
+    `<span class="badge">${esc(data.opponent_label || oppLabel(data.opponent_id))}</span>` +
+    (advisorActive && data.advisor.human_avg_score != null
+      ? `<span class="badge sky">均分 ${Number(data.advisor.human_avg_score).toFixed(1)}</span>`
+      : "") +
+    `<span class="spacer"></span>` +
+    raceMeter(rSnap) +
+    `<button class="btn sm ${advisorActive ? "primary" : "ghost"}" data-replay-act="toggle-advisor" title="开启 / 关闭最强模型出牌评分 (A)">${advisorActive ? "AI 建议：开" : "AI 建议：关"}</button>` +
+    `<button class="btn sm ${S.replay.revealAll ? "primary" : "ghost"}" data-replay-act="toggle-reveal" title="切换是否显示对手手牌 (V)">${S.replay.revealAll ? "明牌：开" : "明牌：关"}</button>` +
+    `<button class="btn sm ghost" data-replay-act="exit" title="退出回放 (Esc)">返回</button>` +
+    `</div></div>` +
+    `<div class="va-board">` +
+    `<div class="va-opp">${renderOpponentsBar(rSnap, (seat) => {
+      const act = frame.action;
+      return {
+        openCards: S.replay.revealAll ? ((frame.hands && frame.hands[seat]) || []) : null,
+        lastPlay: (frame.last_plays && frame.last_plays[seat]) || null,
+        activeTurn: Boolean((act && act.seat === seat) || (!frame.done && !act && frame.current === seat)),
+      };
+    })}</div>` +
+    `<div class="va-felt">` +
+    replayBanner(data, frame, rSnap) +
+    `<div class="felt-center">` +
+    drawPile(rSnap) +
+    trickBlock(rSnap) +
+    incumbentBlock(rSnap) +
+    `</div>` +
+    finalBanner +
+    `</div>` +
+    `<div class="va-side">` +
+    renderAdvisorPanel(data, frame) +
+    `<section class="panel replay-log-panel">` +
+    `<h2><span>出牌时间轴</span><span class="badge" style="margin-left:auto">${step}/${total}</span></h2>` +
+    `<div class="log-feed replay-log-feed" id="replay-log-feed">${renderReplayLog(data, step)}</div>` +
+    `</section>` +
+    `</div>` +
+    `</div>` +
+    `<div class="va-bottom">` +
+    `<div class="va-hand-row">` +
+    `<div class="va-mystat"><span>你的得分</span><div class="stat-val"><b>${frame.scores[data.human_seat]}</b><small>分</small></div></div>` +
+    `<div class="va-myhand">${handHTML(myHand, [], "readonly")}</div>` +
+    revealSlot(rSnap, data.human_seat) +
+    `</div>` +
+    `<div class="replay-controls">` +
+    `<div class="replay-btn-group">` +
+    `<button class="btn sm" data-replay-act="first" ${step <= 0 ? "disabled" : ""} title="回到开局 (Home)">⏮</button>` +
+    `<button class="btn sm" data-replay-act="prev-trick" ${step <= 0 ? "disabled" : ""} title="上一墩 (Shift+←)">⟪</button>` +
+    `<button class="btn sm" data-replay-act="prev" ${step <= 0 ? "disabled" : ""} title="上一步 (←)">◀</button>` +
+    `<button class="btn sm primary" data-replay-act="toggle-play" title="播放 / 暂停 (Space)">${S.replay.playing ? "⏸ 暂停" : "▶ 播放"}</button>` +
+    `<button class="btn sm" data-replay-act="next" ${step >= total ? "disabled" : ""} title="下一步 (→)">▶</button>` +
+    `<button class="btn sm" data-replay-act="next-trick" ${step >= total ? "disabled" : ""} title="下一墩 (Shift+→)">⟫</button>` +
+    `<button class="btn sm" data-replay-act="last" ${step >= total ? "disabled" : ""} title="跳到终局 (End)">⏭</button>` +
+    `</div>` +
+    `<input type="range" id="replay-scrubber" class="replay-scrubber" min="0" max="${total}" value="${step}" aria-label="回放进度">` +
+    `<div class="replay-meta-controls">` +
+    `<span class="replay-step-label">第 <b>${step}</b> / ${total} 步</span>` +
+    `<div class="seg replay-speed">` +
+    speeds
+      .map(
+        (sp) =>
+          `<button class="${Number(S.replay.speed) === sp ? "on" : ""}" data-replay-speed="${sp}">${sp}×</button>`
+      )
+      .join("") +
+    `</div>` +
+    `<button class="btn sm ghost" data-nav="toggle-sort" title="切换手牌排序 (S)">${S.handSort === "power" ? "大小序" : "自然序"}</button>` +
+    `</div>` +
+    `</div>` +
+    `</div>` +
+    `</div>`
   );
 }
 
@@ -1850,6 +2192,7 @@ function screenHTML() {
     case "career": return renderCareer();
     case "account": return renderAccountScreen();
     case "game": return renderTable(snap);
+    case "replay": return renderReplay();
     case "result": return renderResult();
     case "round": return renderRankingRound();
     case "ranking_summary": return renderRankingSummary();
@@ -1865,9 +2208,16 @@ function render() {
     renderRulesModal() +
     (S.busy ? `<div class="busy"><div class="busy-pill"><span class="spinner"></span>对手思考中…</div></div>` : "");
   applyHighlight();
+  if (S.screen === "replay") {
+    const activeLog = app.querySelector("#replay-log-feed .replay-log-item.active");
+    if (activeLog && typeof activeLog.scrollIntoView === "function") {
+      activeLog.scrollIntoView({ block: "nearest" });
+    }
+  }
 }
 
 function applyHighlight() {
+  if (S.screen !== "game") return;
   const snap = S.snap;
   if (!snap || !snap.your_hand) return;
   const sel = new Set(S.selected || []);
@@ -1880,8 +2230,195 @@ function applyHighlight() {
 
 /* -- actions ----------------------------------------------------------------- */
 
+function stopReplayAuto() {
+  if (replayTimer != null) {
+    clearInterval(replayTimer);
+    replayTimer = null;
+  }
+  if (S.replay) S.replay.playing = false;
+}
+
+function startReplayAuto() {
+  const data = S.replay && S.replay.data;
+  if (!data) return;
+  stopReplayAuto();
+  const total = Number(data.total_steps || 0);
+  if (S.replay.step >= total) S.replay.step = 0;
+  S.replay.playing = true;
+  const intervalMs = Math.max(220, Math.round(950 / Number(S.replay.speed || 1)));
+  replayTimer = setInterval(() => {
+    if (S.screen !== "replay" || !S.replay.data) {
+      stopReplayAuto();
+      return;
+    }
+    const maxStep = Number(S.replay.data.total_steps || 0);
+    if (S.replay.step >= maxStep) {
+      stopReplayAuto();
+      render();
+      return;
+    }
+    S.replay.step += 1;
+    render();
+  }, intervalMs);
+  render();
+}
+
+function setReplayStep(nextStep) {
+  const data = S.replay && S.replay.data;
+  if (!data) return;
+  const total = Number(data.total_steps || 0);
+  S.replay.step = Math.max(0, Math.min(total, Number(nextStep || 0)));
+  if (S.replay.step >= total && S.replay.playing) {
+    stopReplayAuto();
+  }
+  render();
+}
+
+function stepReplayTrick(dir) {
+  const data = S.replay && S.replay.data;
+  if (!data) return;
+  const starts = data.trick_starts || [0];
+  const cur = Number(S.replay.step || 0);
+  if (dir < 0) {
+    let target = 0;
+    for (let i = 0; i < starts.length; i++) {
+      if (starts[i] < cur) target = starts[i];
+      else break;
+    }
+    setReplayStep(target);
+  } else {
+    const total = Number(data.total_steps || 0);
+    let target = total;
+    for (let i = 0; i < starts.length; i++) {
+      if (starts[i] > cur) {
+        target = starts[i];
+        break;
+      }
+    }
+    setReplayStep(target);
+  }
+}
+
+function stepReplayHumanTurn(dir) {
+  const data = S.replay && S.replay.data;
+  const turns = (data && data.advisor && data.advisor.human_turns) || [];
+  if (!turns.length) return;
+  const cur = Number(S.replay.step || 0);
+  if (dir < 0) {
+    let target = turns[0];
+    for (let i = 0; i < turns.length; i++) {
+      if (turns[i] < cur) target = turns[i];
+      else break;
+    }
+    setReplayStep(target);
+  } else {
+    let target = turns[turns.length - 1];
+    for (let i = 0; i < turns.length; i++) {
+      if (turns[i] > cur) {
+        target = turns[i];
+        break;
+      }
+    }
+    setReplayStep(target);
+  }
+}
+
+function stepReplayMistake() {
+  const data = S.replay && S.replay.data;
+  const mistakes = (data && data.advisor && data.advisor.human_mistake_steps) || [];
+  if (!mistakes.length) return;
+  const targets = mistakes.map((st) => Math.max(0, Number(st) - 1));
+  const cur = Number(S.replay.step || 0);
+  const next = targets.find((t) => t > cur);
+  setReplayStep(next != null ? next : targets[0]);
+}
+
+async function openReplay(opts) {
+  stopReplayAuto();
+  S.busy = true;
+  render();
+  try {
+    const requireAdvisor = Boolean(opts && opts.requireAdvisor);
+    const keepStep = Boolean(opts && opts.keepStep);
+    const payload = { with_advisor: requireAdvisor ? true : "auto" };
+    if (opts && opts.trace) payload.trace = opts.trace;
+    if (opts && opts.filename) payload.filename = opts.filename;
+    if (opts && opts.traceId) payload.trace_id = opts.traceId;
+    if (opts && opts.tracePath) payload.trace_path = opts.tracePath;
+    const data = await api("/api/replay", payload);
+    S.replay.returnTo = S.screen === "replay" ? S.replay.returnTo : S.screen;
+    S.replay.source = {
+      trace: (opts && opts.trace) || null,
+      filename: (opts && opts.filename) || "",
+      traceId: (opts && opts.traceId) || "",
+      tracePath: (opts && opts.tracePath) || "",
+    };
+    S.replay.data = data;
+    if (requireAdvisor) {
+      S.replay.showAdvisor = Boolean(data.advisor);
+    } else if (!data.advisor) {
+      S.replay.showAdvisor = false;
+    }
+    if (!keepStep) {
+      S.replay.step = 0;
+    } else {
+      const total = Number(data.total_steps || 0);
+      S.replay.step = Math.max(0, Math.min(total, Number(S.replay.step || 0)));
+    }
+    S.replay.playing = false;
+    S.screen = "replay";
+  } catch (error) {
+    toast(error.message);
+  }
+  S.busy = false;
+  render();
+}
+
+async function toggleReplayAdvisor() {
+  const data = S.replay && S.replay.data;
+  if (!data) return;
+  if (S.replay.showAdvisor && data.advisor) {
+    S.replay.showAdvisor = false;
+    render();
+    return;
+  }
+  if (data.advisor) {
+    S.replay.showAdvisor = true;
+    render();
+    return;
+  }
+  if (S.replay.source) {
+    await openReplay({ ...S.replay.source, requireAdvisor: true, keepStep: true });
+  }
+}
+
+async function handleReplayFileChosen(file) {
+  if (!file) return;
+  try {
+    const text = await file.text();
+    let parsed;
+    try {
+      parsed = JSON.parse(text);
+    } catch (_err) {
+      toast("所选文件不是合法的 JSON 回放文件");
+      return;
+    }
+    await openReplay({ trace: parsed, filename: file.name });
+  } catch (error) {
+    toast("读取回放文件失败：" + error.message);
+  }
+}
+
+function closeReplay() {
+  stopReplayAuto();
+  S.replay.data = null;
+  S.screen = S.replay.returnTo || "home";
+  render();
+}
+
 function apply(snap) {
   if (!snap) return;
+  stopReplayAuto();
   S.snap = snap;
   if (snap.profile) saveLocalProfile(snap.profile);
   S.pendingSuit = null;
@@ -2015,7 +2552,7 @@ async function saveRankScore() {
     saveLocalProfile(prof);
     const rep = (S.snap && S.snap.ranking && S.snap.ranking.report) || null;
     if (rep && rep.session && rep.session.id) S.rankSavedId = rep.session.id;
-    toast("排位成绩已永久保存到本地档案！", true);
+    toast("排位战绩已记录到生涯殿堂！", true);
   } catch (error) {
     toast(error.message);
   }
@@ -2314,14 +2851,6 @@ function bindEvents() {
       render();
       return;
     }
-    const contSavedEl = event.target.closest("[data-continue-saved-mu]");
-    if (contSavedEl) {
-      startRanking({
-        mu: Number(contSavedEl.dataset.continueSavedMu),
-        sigma: Number(contSavedEl.dataset.continueSavedSd || 30),
-      });
-      return;
-    }
     const priorEl = event.target.closest("[data-prior]");
     if (priorEl) {
       S.setup.usePrior = priorEl.dataset.prior === "1";
@@ -2356,6 +2885,51 @@ function bindEvents() {
       render();
       return;
     }
+    const replayOpenEl = event.target.closest("[data-replay-path], [data-replay-id]");
+    if (replayOpenEl) {
+      openReplay({
+        traceId: replayOpenEl.dataset.replayId || "",
+        tracePath: replayOpenEl.dataset.replayPath || "",
+      });
+      return;
+    }
+    const replayStepEl = event.target.closest("[data-replay-step]");
+    if (replayStepEl) {
+      stopReplayAuto();
+      setReplayStep(Number(replayStepEl.dataset.replayStep));
+      return;
+    }
+    const replaySpeedEl = event.target.closest("[data-replay-speed]");
+    if (replaySpeedEl) {
+      S.replay.speed = Number(replaySpeedEl.dataset.replaySpeed || 1);
+      if (S.replay.playing) startReplayAuto();
+      else render();
+      return;
+    }
+    const replayActEl = event.target.closest("[data-replay-act]");
+    if (replayActEl) {
+      const act = replayActEl.dataset.replayAct;
+      const total = Number((S.replay.data && S.replay.data.total_steps) || 0);
+      if (act === "exit") { closeReplay(); return; }
+      if (act === "toggle-reveal") { S.replay.revealAll = !S.replay.revealAll; render(); return; }
+      if (act === "toggle-advisor") { toggleReplayAdvisor(); return; }
+      if (act === "toggle-play") {
+        if (S.replay.playing) { stopReplayAuto(); render(); }
+        else startReplayAuto();
+        return;
+      }
+      stopReplayAuto();
+      if (act === "first") setReplayStep(0);
+      else if (act === "last") setReplayStep(total);
+      else if (act === "prev") setReplayStep(S.replay.step - 1);
+      else if (act === "next") setReplayStep(S.replay.step + 1);
+      else if (act === "prev-trick") stepReplayTrick(-1);
+      else if (act === "next-trick") stepReplayTrick(1);
+      else if (act === "prev-my-turn") stepReplayHumanTurn(-1);
+      else if (act === "next-my-turn") stepReplayHumanTurn(1);
+      else if (act === "next-mistake") stepReplayMistake();
+      return;
+    }
     const navEl = event.target.closest("[data-nav]");
     if (navEl) {
       onNav(navEl.dataset.nav);
@@ -2387,11 +2961,26 @@ function bindEvents() {
     if (event.target.id === "acct-cur-pw") S.accountUI.curPassword = event.target.value;
     if (event.target.id === "acct-new-pw") S.accountUI.newPassword = event.target.value;
     if (event.target.id === "acct-import-guest") S.accountUI.importGuest = Boolean(event.target.checked);
+    if (event.target.id === "replay-scrubber") {
+      stopReplayAuto();
+      setReplayStep(Number(event.target.value));
+    }
+  });
+
+  app.addEventListener("change", (event) => {
+    if (event.target.id === "replay-file-input") {
+      const file = event.target.files && event.target.files[0];
+      event.target.value = "";
+      if (file) handleReplayFileChosen(file);
+    }
   });
 
   document.addEventListener("keydown", (event) => {
     const tag = (event.target.tagName || "").toLowerCase();
-    const typing = tag === "input" || tag === "textarea" || event.target.isContentEditable;
+    const typing =
+      (tag === "input" && event.target.type !== "range") ||
+      tag === "textarea" ||
+      event.target.isContentEditable;
     if (typing) return;
     if (event.key === "Enter" || event.key === " ") {
       const statsToggleEl = event.target.closest && event.target.closest("[data-toggle-stats-n]");
@@ -2406,8 +2995,62 @@ function bindEvents() {
     }
     if (event.key === "Escape") {
       if (S.showRules) { S.showRules = false; render(); return; }
+      if (S.screen === "replay") { closeReplay(); return; }
       if (S.pendingSuit) { S.pendingSuit = null; render(); return; }
       if (S.selected.length) { S.selected = []; render(); return; }
+      return;
+    }
+    if (S.screen === "replay" && !S.showRules && S.replay.data) {
+      const total = Number(S.replay.data.total_steps || 0);
+      if (event.key === "ArrowLeft") {
+        event.preventDefault();
+        stopReplayAuto();
+        if (event.shiftKey) stepReplayTrick(-1);
+        else setReplayStep(S.replay.step - 1);
+        return;
+      }
+      if (event.key === "ArrowRight") {
+        event.preventDefault();
+        stopReplayAuto();
+        if (event.shiftKey) stepReplayTrick(1);
+        else setReplayStep(S.replay.step + 1);
+        return;
+      }
+      if (event.key === "Home") {
+        event.preventDefault();
+        stopReplayAuto();
+        setReplayStep(0);
+        return;
+      }
+      if (event.key === "End") {
+        event.preventDefault();
+        stopReplayAuto();
+        setReplayStep(total);
+        return;
+      }
+      if (event.key === " ") {
+        event.preventDefault();
+        if (S.replay.playing) { stopReplayAuto(); render(); }
+        else startReplayAuto();
+        return;
+      }
+      if (event.key === "a" || event.key === "A") {
+        event.preventDefault();
+        toggleReplayAdvisor();
+        return;
+      }
+      if (event.key === "v" || event.key === "V") {
+        event.preventDefault();
+        S.replay.revealAll = !S.replay.revealAll;
+        render();
+        return;
+      }
+      if (event.key === "s" || event.key === "S") {
+        event.preventDefault();
+        S.handSort = S.handSort === "natural" ? "power" : "natural";
+        render();
+        return;
+      }
       return;
     }
     if (event.key === "?") {
@@ -2480,6 +3123,11 @@ function onNav(nav) {
       S.screen = "career";
       render();
       break;
+    case "replay_file": {
+      const input = $("#replay-file-input");
+      if (input) input.click();
+      break;
+    }
     case "account":
       S.screen = "account";
       render();

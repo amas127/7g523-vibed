@@ -46,8 +46,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--sessions-dir",
-        default="traces/sessions",
-        help="会话目录的父目录（默认 traces/sessions）",
+        default="traces/ranked",
+        help="排位赛会话目录的父目录（默认 traces/ranked）",
     )
     parser.add_argument("--session-id", default=None, help="会话 id（默认时间戳）")
     parser.add_argument("--games", type=int, default=10, help="局数（偶数，默认 10）")

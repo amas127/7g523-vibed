@@ -11,7 +11,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Protocol, runtime_checkable
 
-from .actions import legal_ids
+from .actions import catalog_for, legal_ids, resolve
 from .game import View
 from .rules import DEFAULT_RULES, Rules
 
@@ -22,6 +22,8 @@ __all__ = [
     "MixturePolicy",
     "Policy",
     "RandomBot",
+    "SCRIPTED_SPECS",
+    "StrongestComboBot",
     "WeightedPolicy",
     "buildable_by_grammar",
     "default_id_for_spec",
@@ -33,6 +35,9 @@ __all__ = [
     "split_entrant",
     "validate_spec",
 ]
+
+#: Built-in scripted anchor specs accepted everywhere alongside ``ckpt:<path>``.
+SCRIPTED_SPECS: frozenset[str] = frozenset({"random", "strongest"})
 
 #: ``(template_id, suit | None)``.
 JointAction = tuple[int, int | None]
@@ -63,6 +68,47 @@ class RandomBot:
 
     def act(self, view: View) -> JointAction:
         return self.rng.choice(legal_ids(view.mask)), None
+
+
+class StrongestComboBot:
+    """Always plays the strongest legal combo in hand; passes only if forced.
+
+    Ranks every legal non-pass action by :attr:`~seven523.combos.Combo.strength`
+    (big bomb > small bomb > multi-card straight/consecutive pairs by length
+    and top card > pair > single) with ``suit=None`` so the engine picks the
+    strongest suits.  Deterministic and universal across all ``(N, H)`` rules,
+    providing a stronger scripted anchor alongside :class:`RandomBot`.
+    """
+
+    def __init__(self, rules: Rules = DEFAULT_RULES) -> None:
+        self.rules = rules
+        self._catalog = catalog_for(rules)
+
+    def act(self, view: View) -> JointAction:
+        ids = legal_ids(view.mask)
+        if not ids:
+            raise ValueError("StrongestComboBot was asked to act with no legal action")
+        catalog = self._catalog
+        hand = view.hand
+        rules = self.rules
+        best_id: int | None = None
+        best_strength: tuple | None = None
+        pass_id: int | None = None
+        for aid in ids:
+            action = catalog[aid]
+            if action.is_pass:
+                pass_id = aid
+                continue
+            combo = resolve(action, hand, rules)
+            if combo is None:
+                continue
+            key = combo.strength
+            if best_strength is None or key > best_strength:
+                best_strength = key
+                best_id = aid
+        if best_id is not None:
+            return best_id, None
+        return (pass_id if pass_id is not None else ids[0]), None
 
 
 class MixturePolicy:
@@ -248,13 +294,15 @@ def pfsp_weights(
 def make_scripted_policies(
     mode: str, rules: Rules = DEFAULT_RULES, seed: int | None = None
 ) -> list[Policy]:
-    """One opponent policy per seat for the built-in scripted mode ('random')."""
+    """One opponent policy per seat for a built-in scripted mode ('random' / 'strongest')."""
     if mode == "random":
         rng = random.Random(seed)
         return [
             RandomBot(random.Random(rng.randrange(1 << 32)))
             for _ in range(rules.num_players)
         ]
+    if mode == "strongest":
+        return [StrongestComboBot(rules) for _ in range(rules.num_players)]
     raise ValueError(f"unknown scripted opponent mode: {mode!r}")
 
 
@@ -295,6 +343,8 @@ def policy_from_spec(
     """
     if spec == "random":
         return RandomBot(random.Random(seed))
+    if spec == "strongest":
+        return StrongestComboBot(rules)
     if spec.startswith("ckpt:"):
         path = spec[len("ckpt:") :]
         if not path:
@@ -319,7 +369,7 @@ def policy_from_spec(
             _AGENT_CACHE[key], rules, device=device, seed=seed, sample=sample
         )
     raise ValueError(
-        f"unknown policy spec {spec!r} (want random / ckpt:<path>)"
+        f"unknown policy spec {spec!r} (want random / strongest / ckpt:<path>)"
     )
 
 
@@ -371,7 +421,7 @@ def validate_spec(spec: str) -> str | None:
     The spec grammar is ``random`` / ``ckpt:<path>``; the messages are kept
     byte-identical to those the tools raised before this lived here.
     """
-    if spec == "random":
+    if spec in SCRIPTED_SPECS:
         return None
     if spec.startswith("ckpt:"):
         path = spec[len("ckpt:") :]
@@ -380,4 +430,4 @@ def validate_spec(spec: str) -> str | None:
         if not Path(path).is_file():
             return f"checkpoint not found: {path}"
         return None
-    return f"unknown policy spec {spec!r} (want random / ckpt:<path>)"
+    return f"unknown policy spec {spec!r} (want random / strongest / ckpt:<path>)"

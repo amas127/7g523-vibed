@@ -14,7 +14,10 @@ torch.
 """
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
+from collections.abc import Mapping
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -24,10 +27,13 @@ from .game import Deal, Game, GameState, StepResult
 from .rules import RULES_REVISION, Rules
 
 __all__ = [
+    "TRACE_INTEGRITY_ALG",
     "TRACE_VERSION",
+    "attach_trace_integrity",
     "build_trace",
     "card_from_json",
     "card_json",
+    "compute_trace_checksum",
     "deal_from_json",
     "deal_json",
     "initial_snapshot",
@@ -40,9 +46,12 @@ __all__ = [
     "state_from_snapshot",
     "step_record",
     "trace_filename",
+    "verify_trace_integrity",
 ]
 
 TRACE_VERSION = 3
+TRACE_INTEGRITY_ALG = "hmac-sha256"
+_TRACE_INTEGRITY_KEY = b"seven523.trace.v3.integrity::7g523"
 
 
 # -- cards -------------------------------------------------------------------
@@ -195,9 +204,42 @@ def build_trace(
     }
 
 
+def compute_trace_checksum(trace: Mapping[str, Any]) -> str:
+    """Compute a deterministic HMAC-SHA256 digest over all trace fields except ``integrity``."""
+    payload = {k: v for k, v in trace.items() if k != "integrity"}
+    canonical = json.dumps(
+        payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    ).encode("utf-8")
+    return hmac.new(_TRACE_INTEGRITY_KEY, canonical, hashlib.sha256).hexdigest()
+
+
+def attach_trace_integrity(trace: dict[str, Any]) -> dict[str, Any]:
+    """Stamp ``trace['integrity']`` in-place with its tamper-detection checksum."""
+    trace["integrity"] = {
+        "alg": TRACE_INTEGRITY_ALG,
+        "sig": compute_trace_checksum(trace),
+    }
+    return trace
+
+
+def verify_trace_integrity(trace: Mapping[str, Any]) -> bool:
+    """Return True iff ``trace`` carries a valid ``integrity`` checksum."""
+    block = trace.get("integrity")
+    if not isinstance(block, Mapping):
+        return False
+    if block.get("alg") != TRACE_INTEGRITY_ALG:
+        return False
+    sig = block.get("sig")
+    if not isinstance(sig, str) or not sig:
+        return False
+    expected = compute_trace_checksum(trace)
+    return hmac.compare_digest(expected, sig)
+
+
 def save_trace(path: str | Path, trace: dict[str, Any]) -> Path:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
+    attach_trace_integrity(trace)
     path.write_text(
         json.dumps(trace, ensure_ascii=False, indent=2), encoding="utf-8"
     )

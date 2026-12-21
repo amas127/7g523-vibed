@@ -204,7 +204,7 @@ def build_csearch_plugin(
     def factory(
         spec: str, rules: Rules, seed: int, search: Mapping[str, Any]
     ) -> Policy:
-        if spec == "random":
+        if spec in ("random", "strongest"):
             return policy_from_spec(spec, rules, seed=seed)
         if spec.startswith("rolloutt:"):
             ckpt = spec[len("rolloutt:") :].strip()
@@ -598,8 +598,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 manifest=manifest,
                 prior=prior,
                 device="cpu",
-                sessions_dir=traces_root / "sessions",
-                free_traces_dir=traces_root / "web",
+                sessions_dir=traces_root / "ranked",
+                free_traces_dir=traces_root / "free",
                 profile_path=data_dir / "profile.json",
                 policy_factory=policy_factory,
                 search=search_meta,

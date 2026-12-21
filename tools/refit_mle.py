@@ -98,7 +98,15 @@ from seven523.elo import (
     select_rungs,
 )
 from seven523.ladder import manifest_priors
-from seven523.mle import MleConfig, MleFit, fit_mle
+from seven523.mle import (
+    CompiledDealBootstrap,
+    MleConfig,
+    MleFit,
+    cluster_sandwich_covariance,
+    compile_deal_bootstrap,
+    fit_deal_replicate,
+    fit_mle,
+)
 from seven523.rules import DEFAULT_RULES, rules_id, rules_identity
 from seven523.study import load_manifest, merge_manifest, save_manifest
 
@@ -141,10 +149,7 @@ _BOOTSTRAP_WORKERS_MAX = 64
 #: RNG state and replicate count as task arguments.  ``None`` outside a run.
 _BOOTSTRAP_CONTEXT: (
     tuple[
-        Sequence[Sequence[PlayedGame]],
-        Mapping[str, float],
-        Mapping[str, Prior],
-        MleConfig,
+        CompiledDealBootstrap,
         tuple[str, ...],
     ]
     | None
@@ -228,6 +233,23 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         type=float,
         default=None,
         help="fixed ordered-probit draw margin; default estimates it from ties",
+    )
+    parser.add_argument(
+        "--margin-cuts",
+        default=None,
+        metavar="C1[,C2,...]",
+        help=(
+            "optional comma-separated positive score-margin cutpoints for "
+            "multi-threshold ordered probit (e.g. '30' for 5-bin big/close/tie)"
+        ),
+    )
+    parser.add_argument(
+        "--sandwich-ci",
+        action="store_true",
+        help=(
+            "when --bootstrap 0, use single-pass deal-clustered Huber-White "
+            "sandwich SEs instead of naive Laplace SEs"
+        ),
     )
     parser.add_argument(
         "--bootstrap",
@@ -600,17 +622,32 @@ def _replicate_levels(
     return row
 
 
+def _draw_compiled_replicate(
+    compiled: CompiledDealBootstrap,
+    rng: random.Random,
+    draws: int,
+    ids: Sequence[str],
+) -> dict[str, float]:
+    """Sample ``draws`` deals with replacement and solve one warm-started replicate."""
+    mult = [0] * draws
+    randrange = rng.randrange
+    for _ in range(draws):
+        mult[randrange(draws)] += 1
+    mus = fit_deal_replicate(compiled, mult, warm_start=True)
+    return {id_: mus[id_] for id_ in ids}
+
+
 def _bootstrap_replicates(
     state: tuple[int, tuple[int, ...], float | None], count: int
 ) -> list[dict[str, float]]:
     """Refit ``count`` consecutive replicates from a captured MT state.
 
     Module-level and top-level so :mod:`pickle` can reference it across the
-    fork.  The deal table, anchors, priors and config travel through the
-    fork-inherited module global :data:`_BOOTSTRAP_CONTEXT` (copy-on-write)
-    instead of being re-pickled per worker; only the captured RNG state and
-    the replicate count are task arguments.  The worker owns a fresh
-    :class:`random.Random`, so no two processes ever share mutable RNG state.
+    fork.  The pre-compressed deal table travels through the fork-inherited
+    module global :data:`_BOOTSTRAP_CONTEXT` (copy-on-write) instead of being
+    re-pickled per worker; only the captured RNG state and the replicate count
+    are task arguments.  The worker owns a fresh :class:`random.Random`, so no
+    two processes ever share mutable RNG state.
     """
     context = _BOOTSTRAP_CONTEXT
     if context is None:
@@ -618,25 +655,14 @@ def _bootstrap_replicates(
             "bootstrap worker has no shared context; use bootstrap_levels("
             "..., workers>=2) instead of calling this worker directly"
         )
-    deals, anchors, priors, config, ids = context
+    compiled, ids = context
     rng = random.Random()
     rng.setstate(state)
-    draws = len(deals)
-    rows: list[dict[str, float]] = []
-    for _ in range(count):
-        sample: list[PlayedGame] = []
-        for _ in range(draws):
-            sample.extend(deals[rng.randrange(draws)])
-        rows.append(
-            _replicate_levels(
-                fit_mle(sample, anchors=anchors, priors=priors, config=config),
-                ids=ids,
-                anchors=anchors,
-                priors=priors,
-                config=config,
-            )
-        )
-    return rows
+    draws = len(compiled.deal_pairs)
+    return [
+        _draw_compiled_replicate(compiled, rng, draws, ids)
+        for _ in range(count)
+    ]
 
 
 def bootstrap_levels(
@@ -654,12 +680,15 @@ def bootstrap_levels(
     The resampling contract is exactly :func:`bootstrap_cis`'s: a deal is
     every row sharing one ``seed``, each replicate draws deals with
     replacement in sorted-seed order from the explicit ``rng`` and refits
-    :func:`seven523.mle.fit_mle`, and an id absent from a replicate falls back
-    to its zero-data value (anchor, prior mean, or ``config.prior.mu``).  The
-    return value additionally exposes the per-id replicate ``mu`` list so the
-    ``resolution`` contrasts are built from the same replicates instead of a
-    second bootstrap loop.  Memory is ``ids * bootstrap`` floats; a caller
-    that only wants CIs should use :func:`bootstrap_cis`.
+    the anchored probit MAP model, keeping every id's ``mu`` (warm-started
+    from the baseline fit over pre-compressed deal pair counts).  An id absent
+    from a replicate — possible only when all its deals were dropped and it has
+    no prior — falls back to its zero-data value: the anchor, its prior mean,
+    or ``config.prior.mu``.  The return value additionally exposes the per-id
+    replicate ``mu`` list so the ``resolution`` contrasts are built from the
+    same replicates instead of a second bootstrap loop.  Memory is
+    ``ids * bootstrap`` floats; a caller that only wants CIs should use
+    :func:`bootstrap_cis`.
 
     ``workers`` (default 1, the serial loop) fans the replicates out over a
     forked process pool.  The parent replays the serial draw stream, captures
@@ -675,29 +704,21 @@ def bootstrap_levels(
         raise ValueError(f"workers must be at least 1, got {workers}")
     global _BOOTSTRAP_CONTEXT
     baseline = fit_mle(games, anchors=anchors, priors=priors, config=config)
-    by_deal: dict[int, list[PlayedGame]] = {}
-    for game in games:
-        by_deal.setdefault(game.seed, []).append(game)
-    deals = [by_deal[seed] for seed in sorted(by_deal)]
     samples: dict[str, list[float]] = {id_: [] for id_ in baseline.ratings}
-    if not deals:
+    compiled = compile_deal_bootstrap(
+        games, anchors=anchors, priors=priors, config=config, baseline=baseline
+    )
+    draws = len(compiled.deal_pairs)
+    if draws == 0:
         return baseline, {
             id_: [baseline.ratings[id_].mu] * bootstrap for id_ in samples
         }
+    ids_tuple = tuple(samples)
     active = min(workers, bootstrap)
     if active == 1:
         for _ in range(bootstrap):
-            sample: list[PlayedGame] = []
-            for _ in range(len(deals)):
-                sample.extend(deals[rng.randrange(len(deals))])
-            row = _replicate_levels(
-                fit_mle(sample, anchors=anchors, priors=priors, config=config),
-                ids=tuple(samples),
-                anchors=anchors,
-                priors=priors,
-                config=config,
-            )
-            for id_ in samples:
+            row = _draw_compiled_replicate(compiled, rng, draws, ids_tuple)
+            for id_ in ids_tuple:
                 samples[id_].append(row[id_])
         return baseline, samples
     # Balanced contiguous ranges: replicate ``i`` stays in one chunk and the
@@ -707,14 +728,13 @@ def bootstrap_levels(
         for index in range(active)
     ]
     previous = _BOOTSTRAP_CONTEXT
-    _BOOTSTRAP_CONTEXT = (deals, anchors, priors, config, tuple(samples))
+    _BOOTSTRAP_CONTEXT = (compiled, ids_tuple)
     try:
         executor = ProcessPoolExecutor(
             max_workers=active,
             mp_context=multiprocessing.get_context("fork"),
         )
         try:
-            draws = len(deals)
             futures = []
             for start, end in chunks:
                 state = rng.getstate()
@@ -732,7 +752,7 @@ def bootstrap_levels(
         _BOOTSTRAP_CONTEXT = previous
     for rows in rows_by_chunk:
         for row in rows:
-            for id_ in samples:
+            for id_ in ids_tuple:
                 samples[id_].append(row[id_])
     return baseline, samples
 
@@ -1606,15 +1626,30 @@ def main(argv: Sequence[str] | None = None) -> int:
     # A pinned anchor must never appear in priors (fit_mle rejects it), and a
     # real study manifest always carries its gauge level.
     priors = {id_: prior for id_, prior in priors.items() if id_ not in anchors}
+    config_kwargs: dict[str, Any] = {
+        "beta": args.beta,
+        "draw_margin": args.draw_margin,
+    }
+    if getattr(args, "margin_cuts", None):
+        try:
+            cuts = tuple(
+                float(part.strip())
+                for part in str(args.margin_cuts).split(",")
+                if part.strip()
+            )
+        except ValueError as exc:
+            raise SystemExit(f"invalid --margin-cuts {args.margin_cuts!r}: {exc}") from exc
+        config_kwargs["margin_cuts"] = cuts
     try:
-        config = MleConfig(beta=args.beta, draw_margin=args.draw_margin)
+        config = MleConfig(**config_kwargs)
     except ValueError as exc:
         raise SystemExit(str(exc)) from exc
 
+    use_sandwich = bool(getattr(args, "sandwich_ci", False)) and not args.bootstrap
+    sandwich_deals = 0
     try:
-        fit = fit_mle(games, anchors=anchors, priors=priors, config=config)
         if args.bootstrap:
-            _, samples = bootstrap_levels(
+            fit, samples = bootstrap_levels(
                 games,
                 anchors=anchors,
                 priors=priors,
@@ -1625,13 +1660,27 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             ci = percentile_cis(samples)
         else:
-            ci = {
-                id_: (
-                    rating.mu - _Z95 * rating.sigma,
-                    rating.mu + _Z95 * rating.sigma,
+            fit = fit_mle(games, anchors=anchors, priors=priors, config=config)
+            if use_sandwich:
+                cov = cluster_sandwich_covariance(
+                    games, anchors=anchors, priors=priors, config=config, fit=fit
                 )
-                for id_, rating in fit.ratings.items()
-            }
+                sandwich_deals = cov.deals
+                ci = {
+                    id_: (
+                        rating.mu - _Z95 * cov.sigmas.get(id_, rating.sigma),
+                        rating.mu + _Z95 * cov.sigmas.get(id_, rating.sigma),
+                    )
+                    for id_, rating in fit.ratings.items()
+                }
+            else:
+                ci = {
+                    id_: (
+                        rating.mu - _Z95 * rating.sigma,
+                        rating.mu + _Z95 * rating.sigma,
+                    )
+                    for id_, rating in fit.ratings.items()
+                }
     except ArithmeticError as exc:
         raise SystemExit(f"probit-MLE fit failed: {exc}") from exc
     if not fit.converged:
@@ -1657,11 +1706,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             + "; publishing null (see converged / margin_identified)",
             file=sys.stderr,
         )
-    ci_source = (
-        f"deal-bootstrap(seed={args.seed}, n={args.bootstrap})"
-        if args.bootstrap
-        else "laplace(bootstrap=0)"
-    )
+    if args.bootstrap:
+        ci_source = f"deal-bootstrap(seed={args.seed}, n={args.bootstrap})"
+    elif use_sandwich:
+        ci_source = f"deal-sandwich(deals={sandwich_deals})"
+    else:
+        ci_source = "laplace(bootstrap=0)"
     resolution: dict[str, Any] | None = None
     if args.bootstrap:
         default_band = sorted(

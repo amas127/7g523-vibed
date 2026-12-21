@@ -1409,6 +1409,83 @@ class NumpyNeuralPolicy:
             obs, seqs, events, event_seats, event_mask
         )
 
+    def score_actions(
+        self, view: View
+    ) -> tuple[dict[int, tuple[float, float]], float, int | None]:
+        """Score every legal action in ``view`` in one forward pass.
+
+        Returns ``(action_scores, value, preferred_suit)`` where
+        ``action_scores[action_id] = (logit, prob)`` over legal actions.
+        """
+        if self._is_universal:
+            assert isinstance(self.agent, NumpyUniversalAgent)
+            r = validate_universal_view(view, self.rules)
+            l2u, _u2l, loc_mask, active_idx = self._univ_tables_for(r)
+            m = int(view.mask) & loc_mask
+            if m == 0:
+                return {}, 0.0, None
+            legal_local: list[int] = []
+            legal_univ: list[int] = []
+            while m:
+                lsb = m & -m
+                loc_id = lsb.bit_length() - 1
+                u_id = l2u[loc_id]
+                if u_id >= 0:
+                    legal_local.append(loc_id)
+                    legal_univ.append(u_id)
+                m ^= lsb
+            if not legal_local:
+                return {}, 0.0, None
+            enc = encode_universal_views((view,), fallback_rules=self.rules)
+            k_w = r.num_players - 1
+            logits, value = self.agent.forward_logits_and_value(
+                enc["ego"],
+                enc["opp_feats"][:, :k_w],
+                enc["opp_mask"][:, :k_w],
+                enc["event_records"],
+                enc["event_lengths"],
+                active_tpl_idx=active_idx,
+            )
+            row = logits[0]
+            sel_logits = np.asarray([float(row[u]) for u in legal_univ], dtype=np.float64)
+            shifted = sel_logits - float(np.max(sel_logits))
+            ex = np.exp(shifted)
+            probs = ex / float(np.sum(ex))
+            scores = {
+                loc_id: (float(sel_logits[i]), float(probs[i]))
+                for i, loc_id in enumerate(legal_local)
+            }
+            pref_suit = int(np.argmax(row[NUM_UNIV_TEMPLATES : NUM_UNIV_TEMPLATES + SUIT_N]))
+            return scores, float(value[0, 0]), pref_suit
+
+        m = int(view.mask) & self._n0_mask
+        if m == 0:
+            return {}, 0.0, None
+        legal_local = []
+        while m:
+            lsb = m & -m
+            legal_local.append(lsb.bit_length() - 1)
+            m ^= lsb
+        obs, seqs, events, event_seats, event_mask = self._observation_inputs(view)
+        logits_arr, val_arr = self.agent.policy_logits_and_value(
+            obs, seqs, events, event_seats, event_mask
+        )
+        row = logits_arr[0]
+        sel_logits = np.asarray([float(row[i]) for i in legal_local], dtype=np.float64)
+        shifted = sel_logits - float(np.max(sel_logits))
+        ex = np.exp(shifted)
+        probs = ex / float(np.sum(ex))
+        scores = {
+            loc_id: (float(sel_logits[i]), float(probs[i]))
+            for i, loc_id in enumerate(legal_local)
+        }
+        pref_suit = (
+            int(np.argmax(row[self._n0 : self._n0 + self._nvec[1]]))
+            if len(self._nvec) > 1
+            else None
+        )
+        return scores, float(val_arr[0]), pref_suit
+
 
 # -- I/O & Torch -> NPZ export ----------------------------------------------
 

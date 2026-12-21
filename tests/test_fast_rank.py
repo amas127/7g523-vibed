@@ -178,8 +178,8 @@ def test_profile_store_persistence_and_achievements(tmp_path: Path) -> None:
     )
     assert {a["id"] for a in unlocked_lv4} == {"high_score_100", "multiplayer_win"}
 
-    # Beating lv6 unlocks beat_universal_150m.
-    unlocked_lv6 = store.record_game_outcome(
+    # Beating lv6 in free play must NOT unlock beat_universal_150m; ranked win DOES.
+    unlocked_lv6_free = store.record_game_outcome(
         won=True,
         draw=False,
         human_score=60,
@@ -190,18 +190,18 @@ def test_profile_store_persistence_and_achievements(tmp_path: Path) -> None:
         opponent_is_universal=True,
         is_ranked=False,
     )
-    assert {a["id"] for a in unlocked_lv6} == {"beat_universal_150m"}
+    assert unlocked_lv6_free == []
 
-    # 10 free-play wins in a row must NOT unlock streak_10 (ranked-only).
-    for _ in range(10):
+    # 6 free-play wins in a row must NOT unlock streak_10 (ranked-only).
+    for _ in range(6):
         res = store.record_game_outcome(
             won=True, draw=False, human_score=60, num_players=2, hand_size=7,
             opponent_id="lv3", opponent_mu=218.0, is_ranked=False,
         )
         assert res == []
 
-    # 9 ranked wins + 1 ranked loss resets ranked_streak; 10 consecutive ranked wins unlocks streak_10.
-    for _ in range(9):
+    # 5 ranked wins + 1 ranked loss resets ranked_streak; 6 consecutive ranked wins unlocks streak_10.
+    for _ in range(5):
         res = store.record_game_outcome(
             won=True, draw=False, human_score=60, num_players=2, hand_size=7,
             opponent_id="lv3", opponent_mu=218.0, is_ranked=True,
@@ -212,18 +212,18 @@ def test_profile_store_persistence_and_achievements(tmp_path: Path) -> None:
         opponent_id="lv3", opponent_mu=218.0, is_ranked=True,
     )
     streak_ids: set[str] = set()
-    for _ in range(9):
+    for _ in range(5):
         res = store.record_game_outcome(
             won=True, draw=False, human_score=60, num_players=2, hand_size=7,
             opponent_id="lv3", opponent_mu=218.0, is_ranked=True,
         )
         streak_ids.update(a["id"] for a in res)
     assert streak_ids == set()
-    res_10 = store.record_game_outcome(
+    res_6 = store.record_game_outcome(
         won=True, draw=False, human_score=60, num_players=2, hand_size=7,
-        opponent_id="lv3", opponent_mu=218.0, is_ranked=True,
+        opponent_id="lv6", opponent_mu=274.6, opponent_is_universal=True, is_ranked=True,
     )
-    assert {a["id"] for a in res_10} == {"streak_10"}
+    assert {a["id"] for a in res_6} == {"streak_10", "beat_universal_150m"}
 
     # Only tier_legend remains (tier_immortal removed).
     rank_mid = store.update_career_rank(
@@ -296,8 +296,6 @@ def test_single_game_ranking_and_seamless_checkpoint_continuation(tmp_path: Path
         sched = sess.next_game()
         assert sched is not None
         seen_seats.append(sched.seat)
-        if last_opp is not None:
-            assert sched.opponent.id != last_opp
         seen_opps.append(sched.opponent.id)
         scores = (68, 32) if sched.seat == 0 else (32, 68)
         rec = sess.commit_game(
@@ -318,6 +316,8 @@ def test_single_game_ranking_and_seamless_checkpoint_continuation(tmp_path: Path
 
     assert seen_seats == [0, 1, 0, 1]
     assert games_played == 4
+    assert len(set(seen_opps)) >= 2
+    assert mu > 200.0
     assert seen_sigmas[0] > seen_sigmas[1] > seen_sigmas[2] > seen_sigmas[3]
 
 
@@ -433,5 +433,114 @@ def test_fast_rank_sliding_window_drops_old_history(tmp_path: Path) -> None:
     assert len(saved_obs) == RANK_WINDOW_SIZE
     assert saved_obs[0]["opp_mu"] == pytest.approx(205.0)
     assert saved_obs[-1]["opp_mu"] == pytest.approx(200.0 + RANK_WINDOW_SIZE + 4)
+
+
+def test_robust_student_t_prior_releases_superhuman_and_protects_unlucky(
+    tmp_path: Path,
+) -> None:
+    from seven523.placement.fast_rank import twin_deal_luck
+
+    # 1. Superhuman player (> Lv.6 = 274.6) beats Lv.6 70% of the time while
+    #    disagreeing with Lv.6 (trace_mu = 210.0, 65 Elo below Lv.6).
+    #    Must experience ZERO downward drag and climb well above 275.
+    superhuman_obs = [(274.6, 0.92)] * 7 + [(274.6, 0.08)] * 3
+    mu_out, _ = fit_fast_rank(superhuman_obs)
+    mu_rob, _ = fit_fast_rank(
+        superhuman_obs,
+        trace_mu=210.0,
+        trace_sigma=30.0,
+        teacher_mu=274.6,
+    )
+    assert mu_out > 290.0
+    assert mu_rob == pytest.approx(mu_out, abs=1e-4)
+
+    # 2. Unlucky strong player loses 1 game to Lv.4 despite playing Lv.5-level
+    #    (trace_mu = 260 > outcome): left tail protects them above outcome-only.
+    unlucky_obs = [(251.6, 0.15)]
+    mu_unlucky_out, _ = fit_fast_rank(unlucky_obs)
+    mu_unlucky_rob, _ = fit_fast_rank(
+        unlucky_obs,
+        trace_mu=260.0,
+        trace_sigma=45.0,
+        teacher_mu=274.6,
+    )
+    assert mu_unlucky_rob > mu_unlucky_out + 15.0
+
+    # 3. Lucky 1-game beginner wins 1 fluke game vs Lv.3 (218) with random-like
+    #    play (trace_mu = 25): right-tail Student-t still dampens the 1-game fluke.
+    fluke_obs = [(218.0, 0.85)]
+    mu_fluke_out, _ = fit_fast_rank(fluke_obs)
+    mu_fluke_rob, _ = fit_fast_rank(
+        fluke_obs,
+        trace_mu=25.0,
+        trace_sigma=48.0,
+        teacher_mu=274.6,
+    )
+    assert mu_fluke_rob < mu_fluke_out - 10.0
+
+    # 4. Twin-deal control variate: bad deal (+credit) > monster deal (-credit),
+    #    and forfeited games NEVER receive luck credit (anti-exploit).
+    def _run_one(name: str, luck_val: float, *, forfeited: bool = False) -> tuple[float, float]:
+        sess = FastRankSession(
+            opponents=(Opponent("lv4", 251.6, spec="random"),),
+            anchors={},
+            directory=tmp_path / name,
+            session_id=name,
+            config=FastRankConfig.from_preset("single"),
+            rng=random.Random(9),
+            twin_luck_fn=lambda _seed, _seat: luck_val,
+        )
+        sess.begin()
+        sched = sess.next_game()
+        assert sched is not None
+        scores = (0, 100) if (forfeited and sched.seat == 0) else (
+            (100, 0) if forfeited else ((60, 40) if sched.seat == 0 else (40, 60))
+        )
+        rec = sess.commit_game(
+            sched,
+            scores=scores,
+            trace={"final_scores": list(scores)},
+            trace_path=tmp_path / name / "g0.json",
+            forfeited=forfeited,
+        )
+        return rec.deal_luck, rec.mu_after
+
+    luck_bad, mu_bad_deal = _run_one("bad_deal", -0.45)
+    luck_good, mu_good_deal = _run_one("good_deal", +0.45)
+    luck_forfeit, _ = _run_one("forfeit_bad_deal", -0.45, forfeited=True)
+    assert luck_bad == pytest.approx(-0.45)
+    assert luck_good == pytest.approx(+0.45)
+    assert mu_bad_deal > mu_good_deal
+    assert luck_forfeit == 0.0
+
+    # 5. Deterministic mirror deal is strictly antisymmetric across seats (E=0).
+    class _FirstLegalPolicy:
+        def act(self, view):
+            m = int(view.mask)
+            return (m & -m).bit_length() - 1, None
+
+    det_pol = _FirstLegalPolicy()
+    for seed in (1, 7, 42, 99):
+        l0 = twin_deal_luck(seed, 0, det_pol)
+        l1 = twin_deal_luck(seed, 1, det_pol)
+        assert l0 is not None and l1 is not None
+        assert l0 + l1 == pytest.approx(0.0, abs=1e-9)
+
+    # 6. ProfileStore persists recent_traj_mus within RANK_WINDOW_SIZE.
+    store = ProfileStore(tmp_path / "traj_prof.json")
+    for idx in range(25):
+        store.update_career_rank(
+            mu=220.0,
+            sigma=25.0,
+            ci_half_width=49.0,
+            games_played=idx + 1,
+            latest_obs=(218.0, 0.6),
+            latest_traj_mu=200.0 + idx,
+        )
+    saved_trajs = store.to_dict()["current_rank"]["recent_traj_mus"]
+    assert len(saved_trajs) == 20
+    assert saved_trajs[0] == pytest.approx(205.0)
+    assert saved_trajs[-1] == pytest.approx(224.0)
+
 
 

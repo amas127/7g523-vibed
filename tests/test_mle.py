@@ -791,3 +791,222 @@ def test_evaluate_tie_derivative_uses_the_exact_width():
     ratio_b = math.exp(_log_gaussian_density(b) - reference_log_p)
     reference_le = (ratio_a + ratio_b) / s
     assert grad[2] == pytest.approx(-eps * reference_le, rel=1e-9)
+
+
+def test_multicut_analytical_gradient_and_hessian_match_finite_differences():
+    from seven523.mle import _evaluate_multicut, _evaluate_multicut_value
+
+    s = math.sqrt(2.0) * 100.0
+    # 5-bin ordered probit (max_bin=2): bins -2, -1, 0, +1, +2 across free/anchor pairs
+    pairs = [
+        _Pair(0, -1, 0.0, 0.0, s, 2, 3.0),
+        _Pair(0, -1, 0.0, 0.0, s, 1, 4.0),
+        _Pair(0, -1, 0.0, 0.0, s, 0, 2.0),
+        _Pair(0, -1, 0.0, 0.0, s, -1, 1.0),
+        _Pair(0, 1, 0.0, 0.0, s, 2, 2.0),
+        _Pair(0, 1, 0.0, 0.0, s, 1, 5.0),
+        _Pair(0, 1, 0.0, 0.0, s, 0, 1.0),
+        _Pair(0, 1, 0.0, 0.0, s, -1, 3.0),
+        _Pair(0, 1, 0.0, 0.0, s, -2, 2.0),
+        _Pair(1, -1, 0.0, 0.0, s, -2, 2.0),
+    ]
+    x = [120.0, 75.0]
+    t_vec = [math.log(12.0), math.log(48.0)]
+    prior_mean = [100.0, 100.0]
+    prior_prec = [1.0 / 40000.0, 1.0 / 40000.0]
+
+    val0, grad, hess = _evaluate_multicut(
+        x,
+        t_vec,
+        pairs,
+        prior_mean,
+        prior_prec,
+        max_bin=2,
+        estimate_eps1=True,
+        fixed_eps1=0.0,
+        active_deltas=(True,),
+    )
+    assert val0 == pytest.approx(
+        _evaluate_multicut_value(
+            x,
+            t_vec,
+            pairs,
+            prior_mean,
+            prior_prec,
+            max_bin=2,
+            estimate_eps1=True,
+            fixed_eps1=0.0,
+            active_deltas=(True,),
+        ),
+        rel=1e-12,
+    )
+
+    theta = x + t_vec
+    h = 1e-5
+
+    def _f(th):
+        return _evaluate_multicut_value(
+            th[:2],
+            th[2:],
+            pairs,
+            prior_mean,
+            prior_prec,
+            max_bin=2,
+            estimate_eps1=True,
+            fixed_eps1=0.0,
+            active_deltas=(True,),
+        )
+
+    def _g(th):
+        return _evaluate_multicut(
+            th[:2],
+            th[2:],
+            pairs,
+            prior_mean,
+            prior_prec,
+            max_bin=2,
+            estimate_eps1=True,
+            fixed_eps1=0.0,
+            active_deltas=(True,),
+        )[1]
+
+    for i in range(len(theta)):
+        tp = list(theta)
+        tm = list(theta)
+        tp[i] += h
+        tm[i] -= h
+        fd_g = (_f(tp) - _f(tm)) / (2.0 * h)
+        assert grad[i] == pytest.approx(fd_g, rel=1e-5, abs=1e-6)
+
+        gp, gm = _g(tp), _g(tm)
+        for j in range(len(theta)):
+            fd_hij = (gp[j] - gm[j]) / (2.0 * h)
+            assert hess[i][j] == pytest.approx(fd_hij, rel=1e-6, abs=1e-8)
+
+
+def test_multicut_margin_aware_probit_and_compiled_bootstrap():
+    import random
+    from seven523.mle import compile_deal_bootstrap, fit_deal_replicate
+
+    rng = random.Random(7)
+    true_mu = {"random": 0.0, "a": 90.0, "b": 150.0, "c": 210.0}
+    s = math.sqrt(2.0) * 100.0
+    games = []
+    for seed in range(250):
+        for left, right in (("random", "a"), ("a", "b"), ("b", "c"), ("a", "c")):
+            z = (true_mu[left] - true_mu[right]) + rng.gauss(0.0, s)
+            if abs(z) < 12.0:
+                sc = (50, 50)
+            elif z >= 70.0:
+                sc = (85, 15)
+            elif z > 0.0:
+                sc = (60, 40)
+            elif z <= -70.0:
+                sc = (15, 85)
+            else:
+                sc = (40, 60)
+            games.append(PlayedGame(seed=seed, seats=(left, right), scores=sc))
+
+    fit3 = fit_mle(games, anchors={"random": 0.0}, config=MleConfig())
+    cfg5 = MleConfig(margin_cuts=(30.0,))
+    fit5 = fit_mle(games, anchors={"random": 0.0}, config=cfg5)
+    assert fit5.converged is True
+    assert fit5.margin_identified is True
+    assert len(fit5.cutpoints) == 2
+    assert 0.0 < fit5.cutpoints[0] < fit5.cutpoints[1]
+    # Order invariance holds bit-for-bit for margin-aware ordered probit too.
+    shuffled = list(games)
+    random.Random(99).shuffle(shuffled)
+    fit5_shuf = fit_mle(shuffled, anchors={"random": 0.0}, config=cfg5)
+    for k in fit5.ratings:
+        assert fit5_shuf.ratings[k].mu == fit5.ratings[k].mu
+    # Extra margin information strictly sharpens Laplace posterior SD on informative margins.
+    for k in ("a", "b", "c"):
+        assert fit5.ratings[k].sigma < fit3.ratings[k].sigma
+
+    # Compiled deal bootstrap matches full fit_mle for both 3-cat and 5-bin configs.
+    for cfg in (MleConfig(), cfg5):
+        compiled = compile_deal_bootstrap(games, anchors={"random": 0.0}, config=cfg)
+        r = random.Random(123)
+        n_deals = len(compiled.deal_pairs)
+        mult = [0] * n_deals
+        by_deal: dict[int, list[PlayedGame]] = {}
+        for g in games:
+            by_deal.setdefault(g.seed, []).append(g)
+        sorted_deals = [by_deal[sd] for sd in sorted(by_deal)]
+        sample = []
+        for _ in range(n_deals):
+            idx = r.randrange(n_deals)
+            mult[idx] += 1
+            sample.extend(sorted_deals[idx])
+        fast_mus = fit_deal_replicate(compiled, mult, warm_start=True)
+        full_fit = fit_mle(sample, anchors={"random": 0.0}, config=cfg)
+        for k, rating in full_fit.ratings.items():
+            assert fast_mus[k] == pytest.approx(rating.mu, abs=1e-5)
+
+
+def test_cluster_sandwich_covariance_handles_paired_deals_and_multiplayer():
+    import random
+    from seven523.mle import cluster_sandwich_covariance
+
+    # 1. Paired twin-deals with strong shared deal luck:
+    #    swapping seats cancels deal luck, so cluster SE < naive independent Laplace SE.
+    rng = random.Random(42)
+    paired_games = []
+    for seed in range(150):
+        deal_bias = rng.gauss(0.0, 120.0)
+        for swap in (0, 1):
+            if swap == 0:
+                z = 40.0 + deal_bias + rng.gauss(0.0, 60.0)
+                sc = (70, 30) if z > 0 else (30, 70)
+                paired_games.append(PlayedGame(seed=seed, seats=("pro", "random"), scores=sc))
+            else:
+                z = -40.0 + deal_bias + rng.gauss(0.0, 60.0)
+                sc = (70, 30) if z > 0 else (30, 70)
+                paired_games.append(PlayedGame(seed=seed, seats=("random", "pro"), scores=sc))
+
+    fit_p = fit_mle(paired_games, anchors={"random": 0.0}, config=MleConfig())
+    cov_p = cluster_sandwich_covariance(
+        paired_games, anchors={"random": 0.0}, config=MleConfig(), fit=fit_p
+    )
+    assert cov_p.valid is True
+    assert cov_p.deals == 150
+    assert cov_p.sigmas["random"] == 0.0
+    assert 0.0 < cov_p.sigmas["pro"] < fit_p.ratings["pro"].sigma
+    assert cov_p.contrast_se("pro", "random") == pytest.approx(cov_p.sigmas["pro"], rel=1e-9)
+
+    # 2. Works seamlessly with multi-threshold margin_cuts too.
+    cfg5 = MleConfig(margin_cuts=(30.0,))
+    fit_p5 = fit_mle(paired_games, anchors={"random": 0.0}, config=cfg5)
+    cov_p5 = cluster_sandwich_covariance(
+        paired_games, anchors={"random": 0.0}, config=cfg5, fit=fit_p5
+    )
+    assert cov_p5.valid is True
+    assert 0.0 < cov_p5.sigmas["pro"] < fit_p5.ratings["pro"].sigma
+
+    # 3. 4-player multiplayer games where each game emits 6 correlated pairs:
+    #    within-game dependence makes cluster SE larger than naive pairwise Laplace SE.
+    mp_games = []
+    for seed in range(120):
+        # One player wins big, others split remaining points -> correlated pairwise outcomes
+        order = ["p1", "p2", "p3", "random"]
+        vals = [rng.gauss(mu, 100.0) for mu in (120.0, 80.0, 40.0, 0.0)]
+        ranked = [s for _, s in sorted(zip(vals, order), reverse=True)]
+        score_map = {ranked[0]: 65, ranked[1]: 20, ranked[2]: 10, ranked[3]: 5}
+        mp_games.append(
+            PlayedGame(
+                seed=seed,
+                seats=tuple(order),
+                scores=tuple(score_map[s] for s in order),
+            )
+        )
+    fit_mp = fit_mle(mp_games, anchors={"random": 0.0}, config=MleConfig())
+    cov_mp = cluster_sandwich_covariance(
+        mp_games, anchors={"random": 0.0}, config=MleConfig(), fit=fit_mp
+    )
+    assert cov_mp.valid is True
+    assert cov_mp.deals == 120
+    # Contrast SE is finite and positive for all pairs.
+    assert cov_mp.contrast_se("p1", "p2") > 0.0
+    assert cov_mp.contrast_se("p1", "p1") == 0.0
+

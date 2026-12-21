@@ -86,6 +86,7 @@ def test_validate_spec_accepts_scripted_and_live_ckpt(tmp_path):
     live = tmp_path / "agent.pt"
     live.write_bytes(b"live")
     assert validate_spec("random") is None
+    assert validate_spec("strongest") is None
     assert validate_spec(f"ckpt:{live}") is None
 
 
@@ -100,12 +101,61 @@ def test_validate_spec_reports_a_missing_checkpoint(tmp_path):
 
 def test_validate_spec_reports_unknown_specs():
     assert validate_spec("banana") == (
-        "unknown policy spec 'banana' (want random / ckpt:<path>)"
+        "unknown policy spec 'banana' (want random / strongest / ckpt:<path>)"
     )
     # The retired greedy spec is rejected like any other unknown spec.
     assert validate_spec("greedy") == (
-        "unknown policy spec 'greedy' (want random / ckpt:<path>)"
+        "unknown policy spec 'greedy' (want random / strongest / ckpt:<path>)"
     )
+
+
+def test_strongest_combo_bot_picks_strongest_legal_play_and_works_universally():
+    import random
+    from seven523.actions import catalog_for, legal_ids, resolve
+    from seven523.game import Game
+    from seven523.play import opponent_identity
+    from seven523.policies import (
+        StrongestComboBot,
+        make_scripted_policies,
+        policy_from_spec,
+    )
+    from seven523.rules import DEFAULT_RULES, Rules
+
+    assert opponent_identity(None, "strongest") == ("anchor", "strongest")
+    for rules in (DEFAULT_RULES, Rules(num_players=4, hand_size=9)):
+        bot = policy_from_spec("strongest", rules, seed=0)
+        assert isinstance(bot, StrongestComboBot)
+        group = make_scripted_policies("strongest", rules, seed=0)
+        assert len(group) == rules.num_players
+        assert all(isinstance(p, StrongestComboBot) for p in group)
+
+        game = Game(rules)
+        catalog = catalog_for(rules)
+        state = game.new(random.Random(42))
+        steps = 0
+        while not state.done and steps < 200:
+            view = game.view(state, state.current)
+            aid, suit = bot.act(view)
+            assert suit is None
+            legal = legal_ids(view.mask)
+            assert aid in legal
+            non_pass = [
+                (resolve(catalog[x], view.hand, rules), x)
+                for x in legal
+                if not catalog[x].is_pass
+            ]
+            non_pass = [(c, x) for c, x in non_pass if c is not None]
+            if non_pass:
+                chosen = resolve(catalog[aid], view.hand, rules)
+                assert chosen is not None
+                max_strength = max(c.strength for c, _ in non_pass)
+                assert chosen.strength == max_strength
+            else:
+                assert catalog[aid].is_pass
+            state, _ = game.step(state, aid, suit=suit)
+            steps += 1
+        assert state.done
+
 
 
 def test_spec_grammar_helpers_are_public():

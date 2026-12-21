@@ -24,7 +24,7 @@ from .cards import SUIT_LABELS, Suit, card_key, is_point_card
 from .combos import Combo, ComboKind
 from .game import Game, GameState, StepResult, View
 from .match import Match
-from .policies import Policy, RandomBot
+from .policies import SCRIPTED_SPECS, Policy, RandomBot, StrongestComboBot
 from .rules import DEFAULT_RULES, RULES_REVISION, Rules
 from .trace import (
     TRACE_VERSION,
@@ -450,7 +450,7 @@ def opponent_identity(checkpoint: str | None, opponent: str = "random") -> tuple
         path = Path(checkpoint)
         name = path.parent.name if path.parent != Path() else path.stem
         return "opponent", name or "agent"
-    if opponent != "random":
+    if opponent not in SCRIPTED_SPECS:
         raise ValueError(f"unknown scripted opponent {opponent!r}")
     return "anchor", opponent
 
@@ -490,7 +490,7 @@ def interactive_chooser(
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="和 bot / 训练好的 agent 玩一局 7鬼523")
     parser.add_argument("--checkpoint", type=str, default=None, help="agent.pt（不传则用脚本 bot）")
-    parser.add_argument("--opponent", choices=["random"], default="random")
+    parser.add_argument("--opponent", choices=["random", "strongest"], default="random")
     parser.add_argument("--seat", type=int, default=0, help="你坐哪一家（默认 0）")
     parser.add_argument("--num-players", type=int, default=2)
     parser.add_argument("--seed", type=int, default=None, help="缺省随机")
@@ -538,6 +538,9 @@ def main(argv: list[str] | None = None) -> None:
     elif args.opponent == "random":
         policy = RandomBot()
         opponent_name = "随机 bot"
+    elif args.opponent == "strongest":
+        policy = StrongestComboBot(rules)
+        opponent_name = "最强牌型 bot"
     else:  # pragma: no cover - argparse restricts the choice
         raise SystemExit(f"unknown opponent {args.opponent!r}")
 
