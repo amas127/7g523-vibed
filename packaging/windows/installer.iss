@@ -3,10 +3,10 @@
 ; Build via PowerShell script:
 ;     .\packaging\windows\build.ps1
 ; Or directly with Inno Setup Compiler:
-;     iscc /DAppVersion=0.1.1 packaging\windows\installer.iss
+;     iscc /DAppVersion=0.1.2 packaging\windows\installer.iss
 
 #ifndef AppVersion
-  #define AppVersion "0.1.1"
+  #define AppVersion "0.1.2"
 #endif
 
 #define AppName "7鬼523"

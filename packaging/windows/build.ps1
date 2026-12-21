@@ -32,7 +32,7 @@ try {
         if ($PyProject -match '(?m)^version\s*=\s*"([^"]+)"') {
             $Version = $Matches[1]
         } else {
-            $Version = "0.1.1"
+            $Version = "0.1.2"
         }
     }
     Write-Host "[build] 7g523 Windows installer build (version $Version)" -ForegroundColor Cyan
