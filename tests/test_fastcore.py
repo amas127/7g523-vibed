@@ -9,7 +9,7 @@ import pytest
 
 from seven523.actions import joint_mask_bits, legal_ids
 from seven523.cards import CARD_INDEX, CARD_ORDER, card_key
-from seven523.env import Seven523Env, encode_observation
+from seven523.env import encode_observation
 from seven523.fastenv import _REW_CODE, FastCVecEnv, _load_c_lib
 from seven523.game import Deal, Game
 from seven523.policies import RandomBot

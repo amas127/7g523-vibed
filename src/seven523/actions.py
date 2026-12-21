@@ -21,9 +21,8 @@ from .cards import (
     Card,
     Rank,
     Suit,
-    card_key,
 )
-from .combos import Combo, ComboKind, beats, classify
+from .combos import Combo, ComboKind, classify
 from .rules import DEFAULT_RULES, Rules
 
 #: Size of the suit head: ``♦ ♣ ♥ ♠`` (ADR-0004).

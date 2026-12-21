@@ -61,7 +61,6 @@ __all__ = [
     "TwinArm",
     "TwinGameRecord",
     "TwinSession",
-    "new_twin_id",
     "paired_twin_stats",
     "plan_twin_schedule",
 ]
@@ -198,18 +197,6 @@ def plan_twin_schedule(
 
 def _other_arm(arm: str) -> str:
     return ARM_SEARCH if arm == ARM_RAW else ARM_RAW
-
-
-def new_twin_id(base: str | Path, *, now: datetime | None = None) -> str:
-    """A timestamped twin id that does not collide inside ``base``."""
-    base = Path(base)
-    stamp = (now or datetime.now()).strftime("%Y%m%d-%H%M%S")
-    candidate = f"twin-{stamp}"
-    suffix = 2
-    while (base / candidate).exists():
-        candidate = f"twin-{stamp}-{suffix}"
-        suffix += 1
-    return candidate
 
 
 # -- records -----------------------------------------------------------------
@@ -970,24 +957,6 @@ class TwinSession:
         )
 
     # -- reporting ---------------------------------------------------------
-
-    def interim(self) -> dict[str, Any]:
-        """Cheap live readout for the in-game sidebar (no CI recompute)."""
-        stats = paired_twin_stats(
-            self._records,
-            bootstrap=1,
-            rng=random.Random(self.bootstrap_seed),
-            confidence=self.confidence,
-            min_pairs=self.min_pairs,
-        )
-        delta = stats["delta"]
-        return {
-            "pairs_complete": stats["counts"]["pairs_complete"],
-            "margin_points_delta": delta["margin_points"]["value"],
-            "winrate_delta": delta["winrate"]["value"],
-            "sign": delta["sign"],
-            "last_pair": delta["per_pair"][-1] if delta["per_pair"] else None,
-        }
 
     def report(self) -> dict[str, Any]:
         """The final twin document: Δ (margin/winrate/Elo), sign, diagnostics."""

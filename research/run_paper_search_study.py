@@ -43,8 +43,6 @@ from seven523.game import Game, GameState
 from seven523.ladder import Entrant
 from seven523.match import Match
 from seven523.mcts import (
-    NUM_ACTIONS,
-    OBS_DIM,
     ISMCTSConfig,
     ISMCTSPolicy,
     extract_public_root,

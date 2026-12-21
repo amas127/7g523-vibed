@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import random
 from collections.abc import Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from enum import Enum
 
 from .actions import action_mask, catalog_for, resolve_catalog_action
@@ -18,9 +18,7 @@ from .cards import (
     CARD_ORDER,
     CARD_POINT_TABLE,
     Card,
-    card_key,
     is_point_card,
-    make_deck,
     point_value,
 )
 from .combos import Combo, beats

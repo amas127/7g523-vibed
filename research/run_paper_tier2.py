@@ -30,9 +30,7 @@ from seven523.duel import combine_duel_seeds
 
 from research.run_paper_ablations import (
     ALL_ARMS,
-    E2_ARMS,
     TIER2_ARM_ORDER,
-    TIER2_ARMS,
     build_h2h_command,
     build_manifest,
     find_run_checkpoint,

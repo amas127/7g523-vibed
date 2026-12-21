@@ -39,7 +39,7 @@ import numpy as np
 from seven523.actions import nvec_for
 from seven523.elo import PlayedGame
 from seven523.env import OBS_VERSION, observation_dim
-from seven523.game import Game, seat_outcome
+from seven523.game import seat_outcome
 from seven523.match import Match
 from seven523.mle import MleConfig, fit_mle
 from seven523.networks import Agent, NeuralPolicy, load_agent
@@ -344,7 +344,7 @@ def format_report_3p(doc: dict[str, Any]) -> str:
         "| Comparison | k (seeds) | Pairwise $\\Delta$ Elo (95% CI) | Pairwise Win Rate | Mean Score Diff (pts) | Joint 3p Probit $\\Delta\\mu$ |",
         "|---|---:|---:|---:|---:|---:|",
     ]
-    for key, label, ab_id in (
+    for key, label, _ab_id in (
         ("ours_vs_no_actcond", "`ours_3p` vs. `no_actcond_3p` (`deep_lnres h=222`)", "no_actcond_3p"),
         ("ours_vs_no_suitmask", "`ours_3p` vs. `no_suitmask_3p` (`mask_inert_suit=False`)", "no_suitmask_3p"),
     ):

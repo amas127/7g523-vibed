@@ -1698,7 +1698,7 @@ def test_profile_by_players_merges_hand_sizes_and_separates_opponents(tmp_path: 
 
 def test_new_ingame_achievements_profile_and_tracker(tmp_path: Path) -> None:
     from seven523.cards import Card, Rank, Suit
-    from seven523.game import Game, GameState, Phase, StepResult
+    from seven523.game import Game, GameState, Phase
     from seven523.match import Match
     from seven523.web.profile import ProfileStore
 

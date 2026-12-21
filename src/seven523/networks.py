@@ -22,7 +22,7 @@ from torch.distributions.categorical import Categorical
 from .actions import CATALOG, catalog_for, joint_mask_bits, top_rank
 from .cards import CARD_ORDER, NATURAL_INDEX, POINT_VALUE, Rank
 from .combos import ComboKind
-from .env import OBS_VERSION, encode_observation, encode_observation_into, observation_dim
+from .env import OBS_VERSION, encode_observation_into, observation_dim
 from .game import View
 from .history import (
     EVENT_DIM,
@@ -37,7 +37,6 @@ from .universal import (
     NUM_UNIV_TEMPLATES,
     encode_universal_views,
     local_to_univ,
-    project_mask_to_univ,
     univ_to_local,
     validate_universal_view,
 )

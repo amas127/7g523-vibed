@@ -11,7 +11,7 @@ from seven523.actions import action_mask, catalog_for
 from seven523.cards import Card, Rank, Suit
 from seven523.combos import ComboKind, classify
 from seven523.game import Game, GameState, Phase, View
-from seven523.networks import Agent, NeuralPolicy, load_agent, save_agent
+from seven523.networks import Agent, NeuralPolicy, save_agent
 from seven523.rules import DEFAULT_RULES
 from seven523.universal import (
     NUM_UNIV_TEMPLATES,
@@ -182,13 +182,6 @@ def test_exact_universal_suit_active_matches_game_step_equivalence() -> None:
     # Explicit synthetic test for PAIR with R7 vs lower-suit pair incumbent
     r2 = rules_for_table(2, 7)
     g2 = Game(r2)
-    hand0 = frozenset({
-        Card(Rank.R7, Suit.DIAMOND),
-        Card(Rank.R7, Suit.HEART),
-        Card(Rank.R7, Suit.SPADE),
-    })
-    inc = classify([Card(Rank.R7, Suit.CLUB), Card(Rank.R6, Suit.CLUB)])
-    # Use valid pair incumbent: ♦4 ♣4 vs 3 sevens? No, ♦7 ♣7 incumbent vs {♦7, ♥7, ♠7}
     inc_pair = classify([Card(Rank.R7, Suit.DIAMOND), Card(Rank.R7, Suit.CLUB)])
     assert inc_pair is not None
     s_syn = GameState(

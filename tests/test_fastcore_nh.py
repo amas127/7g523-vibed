@@ -78,7 +78,7 @@ def test_c99_nh_bit_parity_with_python_game_and_encoder(n: int, h: int) -> None:
         opts = np.empty((1, K_MAX), dtype=np.float32)
         spts = np.empty((1,), dtype=np.float32)
 
-        for step in range(40):
+        for _step in range(40):
             if state.done:
                 break
             seat = state.current
@@ -117,7 +117,7 @@ def test_c99_nh_bit_parity_with_python_game_and_encoder(n: int, h: int) -> None:
                 assert np.isclose(float(spts[0]), py_spts, atol=1e-6)
 
             # Pick a random legal action in Python and step both Python & C
-            legal_u = [l2u[i] for i in range(len(u2l) if False else len(l2u)) if (py_v.mask >> i) & 1]
+            legal_u = [l2u[i] for i in range(len(l2u)) if (py_v.mask >> i) & 1]
             u_act = rng.choice(legal_u)
             suit = rng.randrange(4)
             loc_act = u2l[u_act]

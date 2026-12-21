@@ -17,7 +17,6 @@ from .cards import (
     NATURAL_INDEX,
     Card,
     Rank,
-    card_key,
     sorted_cards,
 )
 from .rules import DEFAULT_RULES, Rules

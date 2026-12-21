@@ -594,34 +594,6 @@ def percentile_cis(
     }
 
 
-def _replicate_levels(
-    fit: MleFit,
-    *,
-    ids: Sequence[str],
-    anchors: Mapping[str, float],
-    priors: Mapping[str, Prior],
-    config: MleConfig,
-) -> dict[str, float]:
-    """One replicate's per-id ``mu`` with the zero-data fallbacks.
-
-    An id absent from the replicate — possible only when all its deals were
-    dropped and it has no prior — falls back to its zero-data value: the
-    anchor, its prior mean, or ``config.prior.mu``.  The serial loop and the
-    pool worker share this helper so both append exactly the same floats.
-    """
-    row: dict[str, float] = {}
-    for id_ in ids:
-        if id_ in fit.ratings:
-            row[id_] = fit.ratings[id_].mu
-        elif id_ in anchors:
-            row[id_] = anchors[id_]
-        elif id_ in priors:
-            row[id_] = priors[id_].mu
-        else:
-            row[id_] = config.prior.mu
-    return row
-
-
 def _draw_compiled_replicate(
     compiled: CompiledDealBootstrap,
     rng: random.Random,

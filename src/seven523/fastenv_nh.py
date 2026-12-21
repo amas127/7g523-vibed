@@ -560,10 +560,6 @@ class FastUniversalCVecEnv:
         self._resolve_zero_turn_dones()
         return self._publish()
 
-    def refresh_opponents(self, opponent_slots: Sequence[Sequence[Policy]]) -> None:
-        self._opp_slots = [list(row) for row in opponent_slots]
-        self._rebuild_policy_ids()
-
     def step(
         self, actions: np.ndarray
     ) -> tuple[dict[str, np.ndarray], np.ndarray, np.ndarray, list[dict[str, Any]]]:
@@ -1096,7 +1092,6 @@ def run_fast_eval_games(
     if lib is None or not schedule:
         return ([], 0) if not schedule else None
 
-    from .actions import catalog_for
     from .env import observation_dim
     from .universal import local_to_univ
     from .universal_net import UniversalAgent, UniversalEventCache, UniversalPolicyBank

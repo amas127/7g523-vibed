@@ -4,7 +4,6 @@ from __future__ import annotations
 import csv
 import random
 
-from seven523.game import Game
 from seven523.match import Match
 from seven523.networks import NeuralPolicy, load_any_agent
 from seven523.policies import RandomBot

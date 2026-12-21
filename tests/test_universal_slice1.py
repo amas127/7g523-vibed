@@ -6,11 +6,10 @@ import random
 import numpy as np
 import pytest
 
-from seven523.actions import action_mask, catalog_for
-from seven523.cards import Card, Rank, Suit
-from seven523.combos import ComboKind, classify
-from seven523.game import Game, Play, View
-from seven523.rules import DEFAULT_RULES, Rules
+from seven523.actions import catalog_for
+from seven523.combos import ComboKind
+from seven523.game import Game
+from seven523.rules import Rules
 from seven523.universal import (
     EGO_DIM,
     NUM_UNIV_TEMPLATES,

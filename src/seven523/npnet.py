@@ -20,7 +20,7 @@ from __future__ import annotations
 import json
 import math
 import random
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -35,7 +35,6 @@ from .history import EVENT_DIM, encode_events, encode_history
 from .rules import DEFAULT_RULES, Rules
 from .universal import (
     H_MAX,
-    K_MAX,
     NUM_UNIV_TEMPLATES,
     SUIT_N,
     UNIVERSAL_CATALOG,
@@ -1115,7 +1114,6 @@ class NumpyUniversalAgent:
 
         bsz = ego.shape[0]
         k_w = opp_feats.shape[1]
-        d_half = self.opp_dim // 2
 
         z_init = w["z_global_init"]
         z_no_ev = w["z_no_event"]

@@ -18,7 +18,6 @@ from seven523.env import encode_observation, observation_dim
 from seven523.game import Game
 from seven523.match import Match
 from seven523.npnet import NumpyNeuralPolicy, export_checkpoint, load_np_agent
-from seven523.placement import Opponent
 from seven523.policies import RandomBot, is_npz_spec, policy_from_spec
 from seven523.rules import DEFAULT_RULES, rules_id
 from seven523.web import TableSession, WebConfig
@@ -275,8 +274,6 @@ def test_mcts_numpy_parity_with_torch(tmp_path: Path) -> None:
 def test_production_bundle_all_eight_opponents_and_placement_torch_free(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from seven523.desktop import build_csearch_plugin
-    from seven523.mcts import load_mcts_lib
     import seven523.web.table as table_mod
 
     bundle_dir = ROOT / "packaging" / "bundle"
@@ -476,7 +473,6 @@ def test_universal_npz_export_and_parity_across_nh(tmp_path: Path, fp16: bool) -
 def test_bundle_lv6_universal_multitable_torch_free(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from seven523.desktop import build_csearch_plugin
     import seven523.web.table as table_mod
 
     bundle_dir = ROOT / "packaging" / "bundle"

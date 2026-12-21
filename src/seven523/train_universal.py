@@ -26,7 +26,6 @@ from .universal import (
     K_MAX,
     NUM_UNIV_TEMPLATES,
     OPP_FEAT_DIM,
-    T_MAX,
     UniversalPfspTracker,
     parse_nh_tables,
 )

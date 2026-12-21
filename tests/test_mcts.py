@@ -11,7 +11,6 @@ import pytest
 import torch
 
 from seven523.actions import joint_mask_bits, legal_ids
-from seven523.cards import CARD_INDEX, make_deck
 from seven523.game import Game
 from seven523.mcts import (
     NUM_ACTIONS,

@@ -23,10 +23,8 @@ from .cards import (
     CARD_POINT_TABLE,
     NATURAL_ORDER,
     NUM_CARDS,
-    POINT_VALUE,
     RANK_INDEX,
     Card,
-    Rank,
 )
 from .combos import ComboKind, classify
 from .game import GameState, View

@@ -34,7 +34,6 @@ import numpy as np
 import torch
 
 from seven523.actions import (
-    CATALOG,
     action_mask,
     beats,
     legal_ids,
@@ -56,7 +55,6 @@ from seven523.rules import DEFAULT_RULES
 
 from research.run_paper_ablations import (
     ALL_ARMS,
-    E2_ARMS,
     find_run_checkpoint,
     flatten_h2h_for_train_seed_combine,
 )
@@ -1127,7 +1125,6 @@ def _flops_and_rare_template_audit(run_dir: Path, steps: int = 20_000_000) -> di
             agent.eval()
             if not macs_info:
                 macs_info = _analytical_dynamic_macs(agent)
-            tel = read_metrics_summary(ckpt.parent) if False else None
             # Read mean sps from metrics.csv
             with (ckpt.parent / "metrics.csv").open("r", encoding="utf-8") as fh:
                 sps_vals = [float(r["sps"]) for r in csv.DictReader(fh) if r.get("sps")]
@@ -1288,7 +1285,7 @@ def _posterior_sampler_audit(ckpt_path: Path, device_str: str = "cpu") -> dict[s
         cand_is_done = np.zeros((len(worlds_opp) * len(root_lids),), dtype=np.bool_)
         draw_set_base = full_deck - set(cur_st.hands[seat]) - set(cur_st.played) - set(cur_st.trick_cards)
         ptr = 0
-        for m_i, w_opp in enumerate(worlds_opp):
+        for _m_i, w_opp in enumerate(worlds_opp):
             d_cards = tuple(draw_set_base - w_opp)
             st_m = GameState(
                 hands=(cur_st.hands[0], w_opp) if seat == 0 else (w_opp, cur_st.hands[1]),
@@ -2005,8 +2002,7 @@ def _phase_stratified_history_proposal_audit(
                 continue
 
             log_w = np.zeros(len(worlds_opp), dtype=np.float64)
-            valid_hist = True
-            for prev_s, step_s, opp_aid in opp_steps:
+            for prev_s, _step_s, opp_aid in opp_steps:
                 # Cards played by opp between step_s and cur_st
                 played_since = set(prev_s.hands[opp]) - set(cur_st.hands[opp])
                 prev_obs = np.empty((len(worlds_opp), OBS_DIM), dtype=np.float32)
@@ -2283,7 +2279,7 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     if "path1_v3_polish" in checks:
-        p1v3 = run_path1_v3_polish(
+        run_path1_v3_polish(
             run_dir=args.run_dir,
             out_dir=args.out_dir,
             steps=args.steps,
