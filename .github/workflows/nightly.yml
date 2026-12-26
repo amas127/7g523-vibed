@@ -126,10 +126,12 @@ jobs:
           Copy-Item $setupExe "release-assets\windows\"
           Copy-Item $portableZip "release-assets\windows\"
 
-          Get-ChildItem "release-assets\windows" -File | ForEach-Object {
-            $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
-            "$hash  $($_.Name)"
-          } | Out-File -Encoding ascii "release-assets\windows\SHA256SUMS-windows.txt"
+          $files = @(Get-ChildItem "release-assets\windows" -File -Filter "7g523-*")
+          $sums = foreach ($f in $files) {
+            $hash = (Get-FileHash $f.FullName -Algorithm SHA256).Hash.ToLower()
+            "$hash  $($f.Name)"
+          }
+          $sums | Out-File -Encoding ascii "release-assets\windows\SHA256SUMS-windows.txt"
           Get-Content "release-assets\windows\SHA256SUMS-windows.txt"
 
       - uses: actions/upload-artifact@v4
@@ -189,7 +191,7 @@ jobs:
           cp downloaded/windows-nightly/7g523-* dist-release/
           cp downloaded/linux-nightly/7g523-* dist-release/
           cat downloaded/windows-nightly/SHA256SUMS-windows.txt \
-              downloaded/linux-nightly/SHA256SUMS-linux.txt > dist-release/SHA256SUMS.txt
+              downloaded/linux-nightly/SHA256SUMS-linux.txt | tr -d '\r' > dist-release/SHA256SUMS.txt
           ls -lh dist-release/
           cat dist-release/SHA256SUMS.txt
 
