@@ -25,7 +25,7 @@ import json
 import math
 import random
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -41,15 +41,20 @@ from .opponents import Opponent, session_player_labels
 from .session import ScheduledGame
 
 __all__ = [
+    "BRAVERY_PER_SHIELD",
+    "COLD_START_MU",
+    "COLD_START_SIGMA",
     "DEFAULT_RANK_SCALE",
     "FAST_RANK_PRESETS",
     "FAST_RANK_REPORT_SCHEMA",
     "FAST_RANK_SCHEMA",
     "HIGH_ELO_DAMP_MIN",
+    "MAX_SHIELD_CARDS",
     "PLACEMENT_TRACE_GAMES",
     "PROCESS_NOISE_SIGMA",
     "RANK_TIERS",
     "RANK_WINDOW_SIZE",
+    "SHIELD_MODES",
     "SIGMA_FLOOR",
     "SIGMA_MAX",
     "TWIN_CONTROL_CLIP",
@@ -57,6 +62,7 @@ __all__ = [
     "FastRankConfig",
     "FastRankRecord",
     "FastRankSession",
+    "bravery_gain_for_game",
     "fit_fast_rank",
     "high_elo_damping",
     "margin_info_weight",
@@ -64,6 +70,7 @@ __all__ = [
     "select_fast_opponent",
     "soft_outcome",
     "tier_for_mu",
+    "tier_index_for_mu",
     "trajectory_score_to_mu",
     "twin_deal_luck",
     "update_fast_rank",
@@ -77,6 +84,12 @@ VERSION = 1
 #: Rating updates themselves are purely online (Glicko/Kalman) with smooth
 #: process-noise aging, so no game is ever hard-evicted from the rating fit.
 RANK_WINDOW_SIZE = 20
+
+#: Newcomer cold-start prior (upper Silver, facing Lv.2 on Game 1).
+#: Chosen so a single Game-1 win lands cleanly in Gold (~155-172) rather than
+#: vaulting straight to Diamond, while 4 consecutive wins separate strongly.
+COLD_START_MU = 115.0
+COLD_START_SIGMA = 72.0
 
 #: Logistic scale aligned with the ordered-probit MLE opponent ladder
 #: (``beta = 100.0`` => pair SD ``sqrt(2) * 100 = 141.42``, matching logistic
@@ -105,22 +118,29 @@ TWIN_CONTROL_CLIP = 0.20
 
 #: Minimum symmetric high-Elo step damping factor near/above the top ladder
 #: model (Lv.6).  Smoothly slows per-game rating movement as ``mu`` approaches
-#: Lv.6 so a lucky 4-win streak cannot catapult a player through Master into
-#: high Legend, while preserving exact zero equilibrium bias at Lv.6 strength.
-HIGH_ELO_DAMP_MIN = 0.30
-_HIGH_ELO_RAMP_LO_OFFSET = 40.0
-_HIGH_ELO_RAMP_HI_OFFSET = 10.0
+#: Lv.6 so a lucky 4-win streak cannot catapult a player from 250 straight to
+#: 270+, while keeping Diamond/Master climbing responsive and unbiased.
+HIGH_ELO_DAMP_MIN = 0.36
+_HIGH_ELO_RAMP_LO_OFFSET = 26.0
+_HIGH_ELO_RAMP_HI_OFFSET = 12.0
 
-#: Seven display tiers aligned with the refitted 2-player ordered-probit ladder
-#: (RandomBot=0, Lv.1=81.4, Lv.2=142.0, Lv.3=188.9, Lv.4=230.4, Lv.5=248.0, Lv.6=256.7).
+#: Rank Protection Card (排位保护卡) constants.
+MAX_SHIELD_CARDS = 3
+BRAVERY_PER_SHIELD = 100
+SHIELD_MODES: tuple[str, ...] = ("auto", "demotion", "off")
+
+#: Seven display tiers aligned 1-to-1 with the refitted 2-player ladder:
+#: RandomBot=0 -> bronze, Lv.1=81.4 -> silver, Lv.2=142.0 -> gold,
+#: Lv.3=188.9 -> platinum, Lv.4=230.4 -> diamond, Lv.5=248.0 -> master,
+#: Lv.6=256.7+ -> legend (传说牌圣).
 RANK_TIERS: tuple[dict[str, Any], ...] = (
     {"key": "bronze", "label": "青铜新秀", "icon": "🥉", "color": "#cd7f32", "min_mu": -9999.0, "max_mu": 80.0},
-    {"key": "silver", "label": "白银牌手", "icon": "🥈", "color": "#c0c8d4", "min_mu": 80.0, "max_mu": 130.0},
-    {"key": "gold", "label": "黄金棋士", "icon": "🥇", "color": "#f4c553", "min_mu": 130.0, "max_mu": 180.0},
-    {"key": "platinum", "label": "铂金高手", "icon": "💎", "color": "#67e8f9", "min_mu": 180.0, "max_mu": 220.0},
-    {"key": "diamond", "label": "钻石大师", "icon": "👑", "color": "#a78bfa", "min_mu": 220.0, "max_mu": 245.0},
-    {"key": "master", "label": "至尊宗师", "icon": "🔥", "color": "#fb923c", "min_mu": 245.0, "max_mu": 260.0},
-    {"key": "legend", "label": "传说牌圣", "icon": "⚡", "color": "#fde047", "min_mu": 260.0, "max_mu": 9999.0},
+    {"key": "silver", "label": "白银牌手", "icon": "🥈", "color": "#c0c8d4", "min_mu": 80.0, "max_mu": 125.0},
+    {"key": "gold", "label": "黄金棋士", "icon": "🥇", "color": "#f4c553", "min_mu": 125.0, "max_mu": 175.0},
+    {"key": "platinum", "label": "铂金高手", "icon": "💎", "color": "#67e8f9", "min_mu": 175.0, "max_mu": 215.0},
+    {"key": "diamond", "label": "钻石大师", "icon": "👑", "color": "#a78bfa", "min_mu": 215.0, "max_mu": 240.0},
+    {"key": "master", "label": "至尊宗师", "icon": "🔥", "color": "#fb923c", "min_mu": 240.0, "max_mu": 256.0},
+    {"key": "legend", "label": "传说牌圣", "icon": "⚡", "color": "#fde047", "min_mu": 256.0, "max_mu": 9999.0},
 )
 
 FAST_RANK_PRESETS: dict[str, dict[str, Any]] = {
@@ -159,6 +179,56 @@ FAST_RANK_PRESETS: dict[str, dict[str, Any]] = {
 }
 
 
+def tier_index_for_mu(mu: float) -> int:
+    """Return 0-based index into :data:`RANK_TIERS` for ``mu``."""
+    val = float(mu)
+    for idx, tier in enumerate(RANK_TIERS):
+        if val < float(tier["max_mu"]) or idx == len(RANK_TIERS) - 1:
+            return idx
+    return 0
+
+
+def bravery_gain_for_game(
+    *,
+    result: str,
+    margin: int,
+    opp_mu: float,
+    mu_before: float,
+    ranked_streak_after: int = 0,
+    forfeited: bool = False,
+) -> tuple[int, list[str]]:
+    """Compute bravery points (勇者积分) earned from one completed ranked game.
+
+    Every ``BRAVERY_PER_SHIELD`` (100) bravery points converts automatically
+    into ``+1`` Rank Protection Card (排位保护卡), up to ``MAX_SHIELD_CARDS`` (3).
+    Forfeited games never earn bravery points, and decisive losses earn 0 so
+    players cannot farm shields by losing.
+    """
+    if forfeited:
+        return 0, []
+    pts = 0
+    reasons: list[str] = []
+    if result == "win":
+        pts += 15
+        reasons.append("胜局 +15")
+        if float(opp_mu) >= float(mu_before) + 10.0:
+            pts += 10
+            reasons.append("越级挑战 +10")
+        if int(margin) >= 60:
+            pts += 10
+            reasons.append("大胜奖励 +10")
+        if int(ranked_streak_after) >= 3:
+            pts += 10
+            reasons.append("连胜奖励 +10")
+    elif result == "draw":
+        pts += 8
+        reasons.append("势均力敌 +8")
+    elif int(margin) >= -15:
+        pts += 5
+        reasons.append("惜败鼓励 +5")
+    return pts, reasons
+
+
 def tier_for_mu(mu: float) -> dict[str, Any]:
     """Return display tier metadata and within-tier progress for ``mu``."""
     val = float(mu)
@@ -182,8 +252,8 @@ def tier_for_mu(mu: float) -> dict[str, Any]:
         "label": "黄金棋士",
         "icon": "🥇",
         "color": "#f4c553",
-        "min_mu": 130.0,
-        "next_mu": 180.0,
+        "min_mu": 125.0,
+        "next_mu": 175.0,
         "progress_pct": 50,
     }
 
@@ -515,7 +585,7 @@ def update_fast_rank(
         gate = _upper_ceiling_gate(mu_out, teacher_mu) if mu_out > t_mu else 1.0
         eff = decay * gate
         if eff > 1e-6:
-            t_sd = 70.0 / math.sqrt(eff)
+            t_sd = 120.0 / math.sqrt(eff)
             inv_t_var = 1.0 / (t_sd * t_sd)
             inv_v_out = 1.0 / var_out
             mu_blend = (inv_v_out * mu_out + inv_t_var * t_mu) / (
@@ -724,8 +794,8 @@ class FastRankConfig:
     z: float = 1.96
     scale: float = DEFAULT_RANK_SCALE
     margin_weight: float = 0.35
-    prior_mu: float = 145.0
-    prior_sigma: float = 100.0
+    prior_mu: float = COLD_START_MU
+    prior_sigma: float = COLD_START_SIGMA
     prior_games: int = 0
     seat_start: int = 0
     human_id: str = "human"
@@ -736,6 +806,8 @@ class FastRankConfig:
     process_noise: float = PROCESS_NOISE_SIGMA
     sigma_floor: float = SIGMA_FLOOR
     placement_trace_games: int = PLACEMENT_TRACE_GAMES
+    shield_cards: int = 0
+    shield_mode: str = "auto"
     initial_obs: tuple[tuple[float, float], ...] = ()
     initial_traj_mus: tuple[float, ...] = ()
 
@@ -762,6 +834,10 @@ class FastRankConfig:
             raise ValueError("sigma_floor must be positive")
         if self.placement_trace_games < 0:
             raise ValueError("placement_trace_games must be non-negative")
+        if self.shield_cards < 0:
+            raise ValueError("shield_cards must be non-negative")
+        if self.shield_mode not in SHIELD_MODES:
+            raise ValueError(f"shield_mode must be one of {SHIELD_MODES}")
 
     @classmethod
     def from_preset(
@@ -769,8 +845,8 @@ class FastRankConfig:
         preset: str = "quick",
         *,
         games: int | None = None,
-        prior_mu: float = 145.0,
-        prior_sigma: float = 100.0,
+        prior_mu: float = COLD_START_MU,
+        prior_sigma: float = COLD_START_SIGMA,
         prior_games: int = 0,
         seat_start: int = 0,
         continued_from_career: bool = False,
@@ -780,6 +856,8 @@ class FastRankConfig:
         process_noise: float = PROCESS_NOISE_SIGMA,
         sigma_floor: float = SIGMA_FLOOR,
         placement_trace_games: int = PLACEMENT_TRACE_GAMES,
+        shield_cards: int = 0,
+        shield_mode: str = "auto",
         initial_obs: Sequence[tuple[float, float]] = (),
         initial_traj_mus: Sequence[float] = (),
     ) -> "FastRankConfig":
@@ -787,6 +865,7 @@ class FastRankConfig:
         g = int(games) if games is not None else int(meta["games"])
         g = max(1, min(50, g))
         mg = min(int(meta["min_games"]), g)
+        mode = str(shield_mode) if str(shield_mode) in SHIELD_MODES else "auto"
         return cls(
             preset=meta["id"],
             games=g,
@@ -803,6 +882,8 @@ class FastRankConfig:
             process_noise=float(process_noise),
             sigma_floor=float(sigma_floor),
             placement_trace_games=int(placement_trace_games),
+            shield_cards=max(0, min(MAX_SHIELD_CARDS, int(shield_cards))),
+            shield_mode=mode,
             initial_obs=tuple((float(m), float(y)) for m, y in initial_obs),
             initial_traj_mus=tuple(float(v) for v in initial_traj_mus),
         )
@@ -832,6 +913,12 @@ class FastRankRecord:
     forfeit_reason: str | None = None
     deal_luck: float = 0.0
     traj_mu: float | None = None
+    shield_used: bool = False
+    unprotected_delta_mu: float = 0.0
+    shields_after: int = 0
+    bravery_gained: int = 0
+    shields_earned: int = 0
+    shield_reasons: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -855,6 +942,12 @@ class FastRankRecord:
             "prior_off_reason": self.prior_off_reason,
             "forfeited": bool(self.forfeited),
             "forfeit_reason": self.forfeit_reason,
+            "shield_used": bool(self.shield_used),
+            "unprotected_delta_mu": round(self.unprotected_delta_mu, 2),
+            "shields_after": int(self.shields_after),
+            "bravery_gained": int(self.bravery_gained),
+            "shields_earned": int(self.shields_earned),
+            "shield_reasons": list(self.shield_reasons),
         }
 
 
@@ -949,6 +1042,9 @@ class FastRankSession:
                 replay_games += 1
             self._career_games = max(self._career_games, replay_games)
         self._start_mu = float(self._mu_hat)
+        self._shield_cards = max(0, min(MAX_SHIELD_CARDS, int(self.config.shield_cards)))
+        self._shield_mode = str(self.config.shield_mode)
+        self._bravery_points = 0
         self._stopped_reason: str | None = None
         self.prior_off_reason: str | None = None
 
@@ -1154,7 +1250,7 @@ class FastRankSession:
                         game_traj_mu = None
                         self._trace_mu = None
 
-        mu_after, sigma_after = update_fast_rank(
+        cand_mu, cand_sigma = update_fast_rank(
             self._mu_hat,
             self._sigma_hat,
             float(scheduled.opponent.mu),
@@ -1170,6 +1266,34 @@ class FastRankSession:
             teacher_mu=self._teacher_mu,
             forfeited=forfeited,
         )
+
+        # Rank Protection Card (排位保护卡): shields a completed (non-forfeit)
+        # loss once the player has established a rank (career_games >= 1).
+        shield_used = False
+        unprotected_delta_mu = 0.0
+        if (
+            not forfeited
+            and result == "loss"
+            and cand_mu < mu_before
+            and self._career_games >= 1
+            and self._shield_cards > 0
+            and self._shield_mode != "off"
+        ):
+            would_demote = tier_index_for_mu(cand_mu) < tier_index_for_mu(mu_before)
+            if self._shield_mode == "auto" or (
+                self._shield_mode == "demotion" and would_demote
+            ):
+                shield_used = True
+                unprotected_delta_mu = cand_mu - mu_before
+                self._shield_cards -= 1
+
+        if shield_used:
+            mu_after = mu_before
+            sigma_after = self._sigma_hat
+        else:
+            mu_after = cand_mu
+            sigma_after = cand_sigma
+
         self._career_games += 1
         self._obs.append((float(scheduled.opponent.mu), y_raw))
         self._obs = self._obs[-int(self.config.window_size) :]
@@ -1198,11 +1322,36 @@ class FastRankSession:
             forfeit_reason=forfeit_reason,
             deal_luck=deal_luck,
             traj_mu=game_traj_mu,
+            shield_used=shield_used,
+            unprotected_delta_mu=unprotected_delta_mu,
+            shields_after=self._shield_cards,
         )
         self._records.append(rec)
         self._stopped_reason = self._stop_check()
         self._persist()
         return rec
+
+    def sync_shields(
+        self,
+        *,
+        shield_cards: int,
+        bravery_points: int,
+        bravery_gained: int = 0,
+        shields_earned: int = 0,
+        reasons: Sequence[str] = (),
+    ) -> None:
+        """Sync live shield inventory & latest record after profile settlement."""
+        self._shield_cards = max(0, min(MAX_SHIELD_CARDS, int(shield_cards)))
+        self._bravery_points = max(0, int(bravery_points))
+        if self._records:
+            self._records[-1] = replace(
+                self._records[-1],
+                shields_after=self._shield_cards,
+                bravery_gained=int(bravery_gained),
+                shields_earned=int(shields_earned),
+                shield_reasons=tuple(str(r) for r in reasons),
+            )
+            self._persist()
 
     def report(self) -> dict[str, Any]:
         tier = tier_for_mu(self._mu_hat)
@@ -1263,6 +1412,13 @@ class FastRankSession:
                 "converged": self._sigma_hat <= self.config.target_sigma,
             },
             "prior_off_reason": self.prior_off_reason,
+            "shields": {
+                "cards": self._shield_cards,
+                "max_cards": MAX_SHIELD_CARDS,
+                "bravery": self._bravery_points,
+                "bravery_target": BRAVERY_PER_SHIELD,
+                "mode": self._shield_mode,
+            },
             "records": [r.to_dict() for r in self._records],
         }
 
@@ -1281,13 +1437,15 @@ class FastRankSession:
             ),
             "games_played": len(self._records),
             "games_total": self.target_games,
-            "use_prior": (
-                self.trace_prior is not None
-                or self.trajectory_scorer is not None
-                or self.twin_luck_fn is not None
-            ),
             "prior_off_reason": self.prior_off_reason,
             "stopped_reason": self._stopped_reason,
+            "shields": {
+                "cards": self._shield_cards,
+                "max_cards": MAX_SHIELD_CARDS,
+                "bravery": self._bravery_points,
+                "bravery_target": BRAVERY_PER_SHIELD,
+                "mode": self._shield_mode,
+            },
             "estimate": {
                 "mu": round(self._mu_hat, 2),
                 "sigma": round(self._sigma_hat, 2),

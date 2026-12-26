@@ -1114,6 +1114,31 @@ table.games td { padding: 7px 8px; border-bottom: 1px solid rgba(255, 255, 255, 
 .rank-delta.up { background: var(--green-soft); color: #8cf0bc; border: 1px solid rgba(92, 224, 158, 0.45); }
 .rank-delta.down { background: var(--red-soft); color: #ffaaa3; border: 1px solid rgba(229, 83, 75, 0.45); }
 .rank-delta.flat { background: rgba(255, 255, 255, 0.08); color: var(--ink-muted); }
+.rank-delta.shield { background: rgba(103, 232, 249, 0.16); color: #8be9fd; border: 1px solid rgba(103, 232, 249, 0.45); }
+
+.rank-shield-row {
+  margin-top: 12px; padding: 10px 12px; border-radius: 12px;
+  background: rgba(103, 232, 249, 0.07); border: 1px solid rgba(103, 232, 249, 0.24);
+  display: flex; flex-direction: column; gap: 6px;
+}
+.rank-shield-head {
+  display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap;
+  font-size: 12.5px; color: var(--ink);
+}
+.bar-shield i { background: linear-gradient(90deg, #38bdf8, #67e8f9); }
+.shield-banner {
+  margin: 10px 0 6px; padding: 10px 14px; border-radius: 12px;
+  font-size: 13.5px; line-height: 1.45;
+}
+.shield-banner.active {
+  background: rgba(103, 232, 249, 0.14); border: 1px solid rgba(103, 232, 249, 0.5); color: #ccf5ff;
+}
+.shield-banner.earned {
+  background: rgba(92, 224, 158, 0.14); border: 1px solid rgba(92, 224, 158, 0.48); color: #b8f7d6;
+}
+.shield-meta {
+  font-size: 12px; color: var(--ink-muted); margin: 4px 0 8px; font-variant-numeric: tabular-nums;
+}
 
 .rank-hero {
   display: flex; align-items: center; gap: 18px; margin: 10px 0 14px; flex-wrap: wrap;

@@ -21,11 +21,19 @@ from pathlib import Path
 from typing import Any
 
 from ..placement.fast_rank import (
+    BRAVERY_PER_SHIELD,
+    COLD_START_MU,
+    COLD_START_SIGMA,
     DEFAULT_RANK_SCALE,
+    MAX_SHIELD_CARDS,
     PROCESS_NOISE_SIGMA,
+    RANK_TIERS,
     RANK_WINDOW_SIZE,
+    SHIELD_MODES,
     SIGMA_FLOOR,
+    bravery_gain_for_game,
     tier_for_mu,
+    tier_index_for_mu,
     update_fast_rank,
 )
 
@@ -150,6 +158,13 @@ def _empty_doc() -> dict[str, Any]:
         "recent_traces": [],
         "pending_ranked_game": None,
         "preferences": {},
+        "shields": {
+            "cards": 0,
+            "bravery": 0,
+            "highest_tier_idx": 0,
+            "total_earned": 0,
+            "total_used": 0,
+        },
     }
 
 
@@ -374,7 +389,28 @@ class ProfileStore:
                 prefs: dict[str, Any] = {}
                 if isinstance(raw["preferences"].get("use_prior"), bool):
                     prefs["use_prior"] = bool(raw["preferences"]["use_prior"])
+                sm = raw["preferences"].get("shield_mode")
+                if isinstance(sm, str) and sm in SHIELD_MODES:
+                    prefs["shield_mode"] = sm
                 base["preferences"] = prefs
+            raw_sh = raw.get("shields")
+            if isinstance(raw_sh, Mapping):
+                cards_v = max(0, min(MAX_SHIELD_CARDS, int(raw_sh.get("cards") or 0)))
+                brav_v = max(0, min(BRAVERY_PER_SHIELD - 1, int(raw_sh.get("bravery") or 0)))
+                hi_t = max(0, min(len(RANK_TIERS) - 1, int(raw_sh.get("highest_tier_idx") or 0)))
+                base["shields"] = {
+                    "cards": cards_v,
+                    "bravery": brav_v,
+                    "highest_tier_idx": hi_t,
+                    "total_earned": max(0, int(raw_sh.get("total_earned") or 0)),
+                    "total_used": max(0, int(raw_sh.get("total_used") or 0)),
+                }
+            if isinstance(base.get("current_rank"), Mapping) and isinstance(
+                base["current_rank"].get("mu"), (int, float)
+            ):
+                cur_t = tier_index_for_mu(float(base["current_rank"]["mu"]))
+                if cur_t > int(base["shields"]["highest_tier_idx"]):
+                    base["shields"]["highest_tier_idx"] = cur_t
             _backfill_by_players(base["stats"], base["recent_traces"])
             return base
         except Exception:
@@ -440,7 +476,27 @@ class ProfileStore:
                     prefs = {}
                     if isinstance(other_doc["preferences"].get("use_prior"), bool):
                         prefs["use_prior"] = bool(other_doc["preferences"]["use_prior"])
+                    sm = other_doc["preferences"].get("shield_mode")
+                    if isinstance(sm, str) and sm in SHIELD_MODES:
+                        prefs["shield_mode"] = sm
                     base["preferences"] = prefs
+                if isinstance(other_doc.get("shields"), Mapping):
+                    raw_sh = other_doc["shields"]
+                    base["shields"] = {
+                        "cards": max(0, min(MAX_SHIELD_CARDS, int(raw_sh.get("cards") or 0))),
+                        "bravery": max(0, min(BRAVERY_PER_SHIELD - 1, int(raw_sh.get("bravery") or 0))),
+                        "highest_tier_idx": max(
+                            0, min(len(RANK_TIERS) - 1, int(raw_sh.get("highest_tier_idx") or 0))
+                        ),
+                        "total_earned": max(0, int(raw_sh.get("total_earned") or 0)),
+                        "total_used": max(0, int(raw_sh.get("total_used") or 0)),
+                    }
+                if isinstance(base.get("current_rank"), Mapping) and isinstance(
+                    base["current_rank"].get("mu"), (int, float)
+                ):
+                    cur_t = tier_index_for_mu(float(base["current_rank"]["mu"]))
+                    if cur_t > int(base["shields"]["highest_tier_idx"]):
+                        base["shields"]["highest_tier_idx"] = cur_t
                 _backfill_by_players(base["stats"], base["recent_traces"])
             if player_name:
                 base["player_name"] = str(player_name).strip()[:24] or base["player_name"]
@@ -458,14 +514,106 @@ class ProfileStore:
             self._save()
             return self.to_dict()
 
-    def set_preferences(self, *, use_prior: bool | None = None) -> dict[str, Any]:
+    def set_preferences(
+        self,
+        *,
+        use_prior: bool | None = None,
+        shield_mode: str | None = None,
+    ) -> dict[str, Any]:
         with self._lock:
             prefs = dict(self._doc.get("preferences") or {})
             if use_prior is not None:
                 prefs["use_prior"] = bool(use_prior)
+            if shield_mode is not None and str(shield_mode) in SHIELD_MODES:
+                prefs["shield_mode"] = str(shield_mode)
             self._doc["preferences"] = prefs
             self._save()
             return self.to_dict()
+
+    def settle_ranked_shields(
+        self,
+        *,
+        result: str,
+        margin: int,
+        opp_mu: float,
+        mu_before: float,
+        mu_after: float,
+        shield_used: bool = False,
+        forfeited: bool = False,
+    ) -> dict[str, Any]:
+        """Consume a triggered 保护卡 and award bravery points / promotion cards."""
+        with self._lock:
+            sh = dict(
+                self._doc.get("shields")
+                or {
+                    "cards": 0,
+                    "bravery": 0,
+                    "highest_tier_idx": 0,
+                    "total_earned": 0,
+                    "total_used": 0,
+                }
+            )
+            cards = max(0, min(MAX_SHIELD_CARDS, int(sh.get("cards") or 0)))
+            bravery = max(0, int(sh.get("bravery") or 0))
+            highest_tier = max(0, int(sh.get("highest_tier_idx") or 0))
+            total_earned = max(0, int(sh.get("total_earned") or 0))
+            total_used = max(0, int(sh.get("total_used") or 0))
+
+            if shield_used and cards > 0:
+                cards -= 1
+                total_used += 1
+
+            bravery_gained = 0
+            shields_earned = 0
+            reasons: list[str] = []
+            if not forfeited:
+                ranked_streak = int((self._doc.get("stats") or {}).get("ranked_streak") or 0)
+                bravery_gained, reasons = bravery_gain_for_game(
+                    result=result,
+                    margin=margin,
+                    opp_mu=opp_mu,
+                    mu_before=mu_before,
+                    ranked_streak_after=ranked_streak,
+                    forfeited=False,
+                )
+                bravery += bravery_gained
+                while bravery >= BRAVERY_PER_SHIELD and cards < MAX_SHIELD_CARDS:
+                    bravery -= BRAVERY_PER_SHIELD
+                    cards += 1
+                    shields_earned += 1
+                    total_earned += 1
+                if cards >= MAX_SHIELD_CARDS:
+                    bravery = min(bravery, BRAVERY_PER_SHIELD - 1)
+
+                # One-time career tier promotion gift (Silver or higher).
+                cur_tier_idx = tier_index_for_mu(float(mu_after))
+                if cur_tier_idx > highest_tier and cur_tier_idx >= 1:
+                    highest_tier = cur_tier_idx
+                    tier_lbl = str(RANK_TIERS[cur_tier_idx]["label"])
+                    if cards < MAX_SHIELD_CARDS:
+                        cards += 1
+                        shields_earned += 1
+                        total_earned += 1
+                        reasons.append(f"首次晋升{tier_lbl} +1保护卡")
+
+            self._doc["shields"] = {
+                "cards": cards,
+                "bravery": bravery,
+                "highest_tier_idx": highest_tier,
+                "total_earned": total_earned,
+                "total_used": total_used,
+            }
+            self._save()
+            return {
+                "cards": cards,
+                "max_cards": MAX_SHIELD_CARDS,
+                "bravery": bravery,
+                "bravery_target": BRAVERY_PER_SHIELD,
+                "bravery_gained": bravery_gained,
+                "shields_earned": shields_earned,
+                "shield_used": bool(shield_used),
+                "reasons": reasons,
+            }
 
     def record_game_outcome(
         self,
@@ -878,8 +1026,8 @@ class ProfileStore:
             hand_size = max(1, int(pending.get("hand_size") or 7))
             total_points = int(pending.get("total_points") or 100)
             preset = str(pending.get("preset") or "single")
-            prior_mu = float(pending.get("prior_mu") or 145.0)
-            prior_sigma = float(pending.get("prior_sigma") or 100.0)
+            prior_mu = float(pending.get("prior_mu") or COLD_START_MU)
+            prior_sigma = float(pending.get("prior_sigma") or COLD_START_SIGMA)
             prior_games = int(pending.get("prior_games") or 0)
             scale = float(pending.get("scale") or DEFAULT_RANK_SCALE)
             process_noise = float(

@@ -7,13 +7,18 @@ from pathlib import Path
 import pytest
 
 from seven523.placement import (
+    BRAVERY_PER_SHIELD,
+    COLD_START_MU,
+    COLD_START_SIGMA,
     DEFAULT_RANK_SCALE,
     HIGH_ELO_DAMP_MIN,
+    MAX_SHIELD_CARDS,
     PLACEMENT_TRACE_GAMES,
     RANK_TIERS,
     FastRankConfig,
     FastRankSession,
     Opponent,
+    bravery_gain_for_game,
     fit_fast_rank,
     high_elo_damping,
     margin_info_weight,
@@ -87,12 +92,12 @@ def test_fast_rank_separates_weak_and_strong_in_4_games(tmp_path: Path) -> None:
     assert strong["human"]["sigma"] < 65.0
     assert weak["human"]["sigma"] < 65.0
     assert strong["tier"]["key"] != weak["tier"]["key"]
-    assert tier_for_mu(260.0)["key"] == "legend"
-    assert tier_for_mu(259.9)["key"] == "master"
-    assert tier_for_mu(245.0)["key"] == "master"
-    assert tier_for_mu(220.0)["key"] == "diamond"
-    assert tier_for_mu(180.0)["key"] == "platinum"
-    assert tier_for_mu(130.0)["key"] == "gold"
+    assert tier_for_mu(256.0)["key"] == "legend"
+    assert tier_for_mu(255.9)["key"] == "master"
+    assert tier_for_mu(240.0)["key"] == "master"
+    assert tier_for_mu(215.0)["key"] == "diamond"
+    assert tier_for_mu(175.0)["key"] == "platinum"
+    assert tier_for_mu(125.0)["key"] == "gold"
     assert tier_for_mu(80.0)["key"] == "silver"
     assert tier_for_mu(20.0)["key"] == "bronze"
 
@@ -238,28 +243,28 @@ def test_profile_store_persistence_and_achievements(tmp_path: Path) -> None:
     )
     assert {a["id"] for a in res_6} == {"streak_10", "beat_universal_150m"}
 
-    # Only tier_legend remains (tier_immortal removed), aligned to legend >= 260.
+    # Only tier_legend remains (tier_immortal removed), aligned to legend >= 256.
     rank_mid = store.update_career_rank(
-        mu=259.5, sigma=25.0, ci_half_width=49.0, games_played=5, preset="single"
+        mu=255.5, sigma=25.0, ci_half_width=49.0, games_played=5, preset="single"
     )
     assert rank_mid == []
 
     rank_legend = store.update_career_rank(
-        mu=260.0, sigma=22.0, ci_half_width=43.1, games_played=6, preset="single"
+        mu=256.0, sigma=22.0, ci_half_width=43.1, games_played=6, preset="single"
     )
     assert {a["id"] for a in rank_legend} == {"tier_legend"}
 
     saved = store.save_rank_snapshot(
-        mu=260.0, sigma=22.0, ci_half_width=43.1, games_played=6, wins=5, losses=1
+        mu=256.0, sigma=22.0, ci_half_width=43.1, games_played=6, wins=5, losses=1
     )
     assert len(saved["saved_scores"]) == 1
-    assert saved["peak_mu"] == pytest.approx(260.0)
+    assert saved["peak_mu"] == pytest.approx(256.0)
 
     store.set_player_name("雀圣")
     # Reload from disk
     reloaded = ProfileStore(p).to_dict()
     assert reloaded["player_name"] == "雀圣"
-    assert reloaded["current_rank"]["mu"] == pytest.approx(260.0)
+    assert reloaded["current_rank"]["mu"] == pytest.approx(256.0)
     assert reloaded["current_rank"]["tier"]["key"] == "legend"
     assert len(reloaded["saved_scores"]) == 1
     assert set(reloaded["achievements"].keys()) == {
@@ -404,8 +409,8 @@ def test_fast_rank_smooth_aging_forgets_old_history(tmp_path: Path) -> None:
         assert rec.delta_mu > 0.0
 
     # Smooth process-noise aging lets an improving player recover from 20 old losses
-    # all the way into Legend (>= 260.0) without any hard FIFO eviction shocks.
-    assert sess_a.mu >= 260.0
+    # all the way into Legend (>= 256.0) without any hard FIFO eviction shocks.
+    assert sess_a.mu >= 256.0
     assert sess_a.sigma < 45.0
 
     # ProfileStore caps persisted recent_obs audit log to RANK_WINDOW_SIZE.
@@ -572,7 +577,11 @@ def test_long_career_continuation_and_save_snapshot_preserves_games(tmp_path: Pa
         if rec["result"] == "win":
             assert rec["delta_mu"] > 0.0
         elif rec["result"] == "loss":
-            assert rec["delta_mu"] < 0.0
+            if rec.get("shield_used"):
+                assert rec["delta_mu"] == pytest.approx(0.0)
+                assert rec["unprotected_delta_mu"] < 0.0
+            else:
+                assert rec["delta_mu"] < 0.0
         if g in (4, 14, 24):
             prof = table.save_profile_action({"action": "save_rank", "label": f"snap-{g}"})
             assert prof["current_rank"]["games_played"] == g + 1
@@ -633,19 +642,18 @@ def test_rescaled_rank_tiers_contiguity_and_profile_rehydration(tmp_path: Path) 
         t_cur = tier_for_mu(float(cur["max_mu"]) - 0.01)
         assert t_cur["key"] == cur["key"]
         assert t_cur["next_mu"] == pytest.approx(float(nxt["min_mu"]))
-    assert tier_for_mu(260.0)["next_mu"] is None
+    assert tier_for_mu(256.0)["next_mu"] is None
 
-    # 2. Refitted 2-player model series maps cleanly onto the 7 tiers:
+    # 2. Refitted 2-player model series maps 1-to-1 onto the 7 tiers:
     #    Lv.1(81.4)->silver, Lv.2(142.0)->gold, Lv.3(188.9)->platinum,
-    #    Lv.4(230.4)->diamond, Lv.5(248.0)/Lv.6(256.7)->master, >Lv.6(260+)->legend.
+    #    Lv.4(230.4)->diamond, Lv.5(248.0)->master, Lv.6(256.7)->legend.
     assert tier_for_mu(0.0)["key"] == "bronze"
     assert tier_for_mu(81.37)["key"] == "silver"
     assert tier_for_mu(141.98)["key"] == "gold"
     assert tier_for_mu(188.93)["key"] == "platinum"
     assert tier_for_mu(230.41)["key"] == "diamond"
     assert tier_for_mu(247.98)["key"] == "master"
-    assert tier_for_mu(256.73)["key"] == "master"
-    assert tier_for_mu(260.0)["key"] == "legend"
+    assert tier_for_mu(256.73)["key"] == "legend"
 
     # 3. Existing profile.json with stale tier metadata re-hydrates automatically on load.
     p = tmp_path / "stale_profile.json"
@@ -665,15 +673,15 @@ def test_rescaled_rank_tiers_contiguity_and_profile_rehydration(tmp_path: Path) 
     )
     reloaded = ProfileStore(p).to_dict()
     assert reloaded["current_rank"]["tier"]["key"] == "master"
-    assert reloaded["current_rank"]["tier"]["next_mu"] == pytest.approx(260.0)
+    assert reloaded["current_rank"]["tier"]["next_mu"] == pytest.approx(256.0)
 
 
 def test_high_elo_damping_prevents_4k_catapult_near_lv6() -> None:
     teacher_mu = 256.73
     # Damping curve properties: 1.0 well below Lv.6, monotonically decreases, floors at HIGH_ELO_DAMP_MIN.
     assert high_elo_damping(150.0, teacher_mu) == pytest.approx(1.0)
-    assert high_elo_damping(216.0, teacher_mu) == pytest.approx(1.0)
-    assert HIGH_ELO_DAMP_MIN < high_elo_damping(245.0, teacher_mu) < 1.0
+    assert high_elo_damping(230.0, teacher_mu) == pytest.approx(1.0)
+    assert HIGH_ELO_DAMP_MIN < high_elo_damping(250.0, teacher_mu) < 1.0
     assert high_elo_damping(270.0, teacher_mu) == pytest.approx(HIGH_ELO_DAMP_MIN)
 
     # A 4-win streak (70:30) from 250 vs Lv.5 or Lv.6 must NOT catapult to 270.
@@ -685,7 +693,7 @@ def test_high_elo_damping_prevents_4k_catapult_near_lv6() -> None:
             )
             assert m_next > m  # strict win monotonicity preserved
             m = m_next
-        assert m < 262.0, f"4K from 250 vs {opp_mu} jumped too far: {m:.2f}"
+        assert m < 265.0, f"4K from 250 vs {opp_mu} jumped too far: {m:.2f}"
 
     # Below the high-Elo zone (150 vs Lv.2), 4 wins still move rapidly for fast progression.
     m_mid, s_mid = 150.0, 30.0
@@ -703,6 +711,137 @@ def test_high_elo_damping_prevents_4k_catapult_near_lv6() -> None:
         teacher_mu, 25.0, teacher_mu, 30, 70, career_games=20, teacher_mu=teacher_mu
     )
     assert (m_win - teacher_mu) == pytest.approx(teacher_mu - m_loss, abs=1e-4)
+
+
+def test_newcomer_game1_not_overrated() -> None:
+    # A newcomer beating Lv.2 (142.0) 85:15 on Game 1 even with strong trajectory (249)
+    # should land cleanly in Gold (< 175), NOT jump straight to Diamond (215+).
+    mu_win, sd_win = update_fast_rank(
+        COLD_START_MU, COLD_START_SIGMA, 142.0, 85, 15, career_games=0, traj_mu=249.0
+    )
+    assert tier_for_mu(mu_win)["key"] == "gold"
+    assert mu_win < 175.0
+    assert sd_win < COLD_START_SIGMA
+
+    # A newcomer losing 15:85 to Lv.2 on Game 1 lands in Silver (not Gold),
+    # even with a high trajectory score.
+    mu_loss, _ = update_fast_rank(
+        COLD_START_MU, COLD_START_SIGMA, 142.0, 15, 85, career_games=0, traj_mu=260.0
+    )
+    assert mu_loss < COLD_START_MU
+    assert tier_for_mu(mu_loss)["key"] == "silver"
+
+
+def test_rank_protection_card_modes_earning_and_anti_exploit(tmp_path: Path) -> None:
+    # 1. Auto mode shields a completed loss once career_games >= 1.
+    def _run_loss(name: str, *, prior_mu: float, prior_games: int, cards: int, mode: str, forfeited: bool = False):
+        cfg = FastRankConfig.from_preset(
+            "single",
+            prior_mu=prior_mu,
+            prior_sigma=30.0,
+            prior_games=prior_games,
+            continued_from_career=(prior_games > 0),
+            shield_cards=cards,
+            shield_mode=mode,
+        )
+        sess = FastRankSession(
+            opponents=(Opponent("lv5", 248.0, spec="random"),),
+            anchors={},
+            directory=tmp_path / name,
+            session_id=name,
+            config=cfg,
+            rng=random.Random(3),
+        )
+        sess.begin()
+        sched = sess.next_game()
+        assert sched is not None
+        scores = (20, 80) if sched.seat == 0 else (80, 20)
+        return sess.commit_game(
+            sched,
+            scores=scores,
+            trace={"final_scores": list(scores)},
+            trace_path=tmp_path / name / "g0.json",
+            forfeited=forfeited,
+        )
+
+    # Auto mode triggers and prevents rating loss.
+    rec_auto = _run_loss("auto", prior_mu=250.0, prior_games=10, cards=2, mode="auto")
+    assert rec_auto.shield_used is True
+    assert rec_auto.mu_after == pytest.approx(250.0)
+    assert rec_auto.delta_mu == pytest.approx(0.0)
+    assert rec_auto.unprotected_delta_mu < -2.0
+    assert rec_auto.shields_after == 1
+
+    # Demotion mode saves the card on a same-tier loss (250 -> ~246, stays Master),
+    # and triggers when a loss would drop from Legend (257 -> ~253, Master).
+    rec_dem_safe = _run_loss("dem_safe", prior_mu=250.0, prior_games=10, cards=2, mode="demotion")
+    assert rec_dem_safe.shield_used is False
+    assert rec_dem_safe.mu_after < 250.0
+    assert rec_dem_safe.shields_after == 2
+
+    rec_dem_drop = _run_loss("dem_drop", prior_mu=257.0, prior_games=10, cards=2, mode="demotion")
+    assert rec_dem_drop.shield_used is True
+    assert rec_dem_drop.mu_after == pytest.approx(257.0)
+    assert rec_dem_drop.shields_after == 1
+
+    # Off mode never uses a card.
+    rec_off = _run_loss("off", prior_mu=257.0, prior_games=10, cards=2, mode="off")
+    assert rec_off.shield_used is False
+    assert rec_off.mu_after < 257.0
+    assert rec_off.shields_after == 2
+
+    # Forfeit NEVER triggers a protection card (anti-rage-quit).
+    rec_forf = _run_loss("forf", prior_mu=257.0, prior_games=10, cards=2, mode="auto", forfeited=True)
+    assert rec_forf.shield_used is False
+    assert rec_forf.mu_after < 257.0
+    assert rec_forf.shields_after == 2
+
+    # Game 1 (career_games == 0) never triggers a shield.
+    rec_g0 = _run_loss("g0", prior_mu=COLD_START_MU, prior_games=0, cards=2, mode="auto")
+    assert rec_g0.shield_used is False
+    assert rec_g0.mu_after < COLD_START_MU
+
+    # 2. Bravery points earning rules & cap (no farming on decisive losses or forfeits).
+    pts_forf, _ = bravery_gain_for_game(result="loss", margin=-100, opp_mu=250.0, mu_before=240.0, forfeited=True)
+    assert pts_forf == 0
+    pts_blow_loss, _ = bravery_gain_for_game(result="loss", margin=-60, opp_mu=250.0, mu_before=240.0)
+    assert pts_blow_loss == 0
+    pts_close_loss, _ = bravery_gain_for_game(result="loss", margin=-10, opp_mu=250.0, mu_before=240.0)
+    assert pts_close_loss == 5
+    pts_big_upset, reasons = bravery_gain_for_game(
+        result="win", margin=70, opp_mu=250.0, mu_before=230.0, ranked_streak_after=3
+    )
+    assert pts_big_upset == 45  # 15 win + 10 upset + 10 blowout + 10 streak
+    assert len(reasons) == 4
+
+    # 3. ProfileStore settlement: bravery conversion, one-time promotion gift, max cap = 3, persistence.
+    store = ProfileStore(tmp_path / "shield_prof.json")
+    store.set_preferences(shield_mode="demotion")
+    assert ProfileStore(tmp_path / "shield_prof.json").to_dict()["preferences"]["shield_mode"] == "demotion"
+
+    # First promotion to Gold grants +1 card; demoting & re-promoting must NOT grant again.
+    s1 = store.settle_ranked_shields(
+        result="win", margin=40, opp_mu=142.0, mu_before=115.0, mu_after=155.0
+    )
+    assert s1["shields_earned"] == 1
+    assert s1["cards"] == 1
+    assert s1["bravery"] == 25  # 15 win + 10 upset
+
+    # Demote to Silver then promote back to Gold -> no second promotion gift.
+    store.settle_ranked_shields(result="loss", margin=-40, opp_mu=142.0, mu_before=155.0, mu_after=118.0)
+    s2 = store.settle_ranked_shields(
+        result="win", margin=40, opp_mu=142.0, mu_before=118.0, mu_after=145.0
+    )
+    assert s2["shields_earned"] == 0
+    assert s2["cards"] == 1
+
+    # Accumulating bravery >= 100 converts into +1 card, capped at MAX_SHIELD_CARDS (3).
+    for _ in range(10):
+        res = store.settle_ranked_shields(
+            result="win", margin=70, opp_mu=250.0, mu_before=220.0, mu_after=230.0
+        )
+    assert res["cards"] == MAX_SHIELD_CARDS
+    assert res["bravery"] < BRAVERY_PER_SHIELD
 
 
 def test_robust_student_t_prior_releases_superhuman_and_protects_unlucky(

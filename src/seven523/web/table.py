@@ -42,9 +42,12 @@ from ..combos import ComboKind
 from ..game import Game, GameState, StepResult, View
 from ..match import Match, TurnHook
 from ..placement import (
+    COLD_START_MU,
+    COLD_START_SIGMA,
     FAST_RANK_PRESETS,
     RANK_TIERS,
     RANK_WINDOW_SIZE,
+    SHIELD_MODES,
     SIGMA_FLOOR,
     SIGMA_MAX,
     FastRankConfig,
@@ -1060,15 +1063,28 @@ class TableSession:
                 if is_npz_spec(opponent.spec):
                     raise WebError("排位池含 .npz 对手，需要 numpy 推理运行时")
 
-        prior_mu = 145.0
-        prior_sigma = SIGMA_MAX
+        prof = self.profile_store.to_dict()
+        prefs = prof.get("preferences") or {}
+        raw_shield_mode = request.get("shield_mode")
+        if isinstance(raw_shield_mode, str) and raw_shield_mode in SHIELD_MODES:
+            shield_mode = raw_shield_mode
+            self.profile_store.set_preferences(shield_mode=shield_mode)
+        else:
+            saved_sm = prefs.get("shield_mode")
+            shield_mode = str(saved_sm) if isinstance(saved_sm, str) and saved_sm in SHIELD_MODES else "auto"
+
+        shields_doc = prof.get("shields") or {}
+        shield_cards = int(shields_doc.get("cards") or 0)
+        bravery_points = int(shields_doc.get("bravery") or 0)
+
+        prior_mu = COLD_START_MU
+        prior_sigma = COLD_START_SIGMA
         prior_games = 0
         seat_start = 0
         continued = False
         last_opponent_id: str | None = None
         last_soft_score: float | None = None
         if bool(request.get("continue_career", False)):
-            prof = self.profile_store.to_dict()
             cr = prof.get("current_rank")
             if isinstance(request.get("continue_mu"), (int, float)):
                 prior_mu = float(request["continue_mu"])
@@ -1103,6 +1119,8 @@ class TableSession:
             last_opponent_id=last_opponent_id,
             last_soft_score=last_soft_score,
             window_size=RANK_WINDOW_SIZE,
+            shield_cards=shield_cards,
+            shield_mode=shield_mode,
         )
         self.mode = "ranking"
         self.show_estimate = False
@@ -1115,6 +1133,7 @@ class TableSession:
             config=config,
             use_prior=use_prior,
             seed=seed,
+            bravery_points=bravery_points,
             policy_factory=self._manifest_policy_factory(),
         )
         self.ranking_session = self.ranking_driver.session
@@ -1677,8 +1696,10 @@ class TableSession:
                 return self._profile_with_career_records(doc)
             if action == "set_prefs":
                 raw_up = request.get("use_prior")
+                raw_sm = request.get("shield_mode")
                 doc = self.profile_store.set_preferences(
-                    use_prior=bool(raw_up) if isinstance(raw_up, bool) else None
+                    use_prior=bool(raw_up) if isinstance(raw_up, bool) else None,
+                    shield_mode=str(raw_sm) if isinstance(raw_sm, str) and raw_sm in SHIELD_MODES else None,
                 )
                 return self._profile_with_career_records(doc)
             if action == "sync":
@@ -2061,6 +2082,7 @@ class _FastRankDriver:
         config: FastRankConfig,
         use_prior: bool,
         seed: int,
+        bravery_points: int = 0,
         policy_factory: Callable[[Opponent, int], Policy] | None = None,
     ) -> None:
         sessions_dir = table.web_config.sessions_dir
@@ -2081,6 +2103,7 @@ class _FastRankDriver:
             device=table.web_config.device,
             policy_factory=policy_factory,
         )
+        self.session._bravery_points = max(0, int(bravery_points))
         self.session.begin()
         self.current: _CurrentGame | None = None
         self.finished = False
@@ -2216,6 +2239,22 @@ class _FastRankDriver:
             latest_obs=(float(scheduled.opponent.mu), float(rec.soft_score)),
             latest_traj_mu=rec.traj_mu,
             reset_obs=(not session.config.continued_from_career and len(session.records) == 1),
+        )
+        shield_settlement = table.profile_store.settle_ranked_shields(
+            result=rec.result,
+            margin=rec.margin,
+            opp_mu=float(scheduled.opponent.mu),
+            mu_before=float(rec.mu_before),
+            mu_after=float(rec.mu_after),
+            shield_used=bool(rec.shield_used),
+            forfeited=False,
+        )
+        session.sync_shields(
+            shield_cards=int(shield_settlement["cards"]),
+            bravery_points=int(shield_settlement["bravery"]),
+            bravery_gained=int(shield_settlement["bravery_gained"]),
+            shields_earned=int(shield_settlement["shields_earned"]),
+            reasons=shield_settlement["reasons"],
         )
         seen_ids = {a["id"] for a in newly}
         for a in rank_newly:

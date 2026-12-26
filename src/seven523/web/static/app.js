@@ -21,6 +21,7 @@ const S = {
     seat: -1, // -1 = random seat
     seed: "",
     usePrior: true,
+    shieldMode: "auto",
     estimate: false,
     counter: true,
     rankContinue: true,
@@ -118,6 +119,11 @@ function syncUsePriorFromProfile() {
     S.setup.usePrior = hasPrior ? prefs.use_prior : false;
   } else {
     S.setup.usePrior = hasPrior;
+  }
+  if (prefs && (prefs.shield_mode === "auto" || prefs.shield_mode === "demotion" || prefs.shield_mode === "off")) {
+    S.setup.shieldMode = prefs.shield_mode;
+  } else {
+    S.setup.shieldMode = "auto";
   }
 }
 
@@ -551,18 +557,64 @@ function logLines(snap, limit) {
     .join("");
 }
 
+function shieldModeLabel(mode) {
+  if (mode === "demotion") return "仅掉段保护";
+  if (mode === "off") return "暂不使用";
+  return "自动保护";
+}
+
+function shieldBannerHTML(rec, shields) {
+  if (!rec) return "";
+  const parts = [];
+  if (rec.shield_used) {
+    const saved = rec.unprotected_delta_mu ? `（已抵消 ${fmtSigned(rec.unprotected_delta_mu, 1)} 分）` : "";
+    parts.push(`<div class="shield-banner active">🛡️ <b>排位保护卡生效！</b> 本局排位分免扣${saved}</div>`);
+  }
+  if (Number(rec.shields_earned || 0) > 0) {
+    parts.push(`<div class="shield-banner earned">🎁 <b>获得 +${Number(rec.shields_earned)} 张排位保护卡！</b></div>`);
+  }
+  const bg = Number(rec.bravery_gained || 0);
+  const sh = shields || {};
+  const cards = sh.cards != null ? Number(sh.cards) : Number(rec.shields_after || 0);
+  const maxC = Number(sh.max_cards || 3);
+  const brav = sh.bravery != null ? Number(sh.bravery) : null;
+  const target = Number(sh.bravery_target || 100);
+  const reasons = Array.isArray(rec.shield_reasons) && rec.shield_reasons.length
+    ? ` · ${rec.shield_reasons.map((x) => esc(x)).join(" / ")}`
+    : "";
+  if (bg > 0 || rec.shield_used || Number(rec.shields_earned || 0) > 0) {
+    parts.push(
+      `<div class="shield-meta">🛡️ 保护卡 <b>${cards}/${maxC}</b>` +
+      (brav != null ? ` · 勇者积分 ${bg > 0 ? `+${bg} → ` : ""}<b>${brav}/${target}</b>` : "") +
+      `${reasons}</div>`
+    );
+  }
+  return parts.join("");
+}
+
+function formatRecordDelta(r) {
+  if (r && r.shield_used) {
+    return `<span class="rank-delta shield">🛡️ 免扣</span>`;
+  }
+  return formatDeltaBadge(r ? r.delta_mu : 0);
+}
+
 function rankingPanel(snap) {
   const rk = snap.ranking;
   if (!rk) return "";
   const est = rk.estimate || {};
   const tier = est.tier || {};
+  const sh = rk.shields || {};
+  const shCards = Number(sh.cards || 0);
+  const shMax = Number(sh.max_cards || 3);
+  const shMode = sh.mode || "auto";
   const rows = (rk.records || [])
     .slice(-5)
     .map(
       (r) =>
         `<div class="record-row"><span>#${r.index + 1} ${esc(oppLabel(r.opponent_id))}</span>` +
         `<span class="${r.result === "win" ? "w" : r.result === "loss" ? "l" : "d"}">` +
-        `${r.scores[r.seat]}:${r.scores[1 - r.seat]} ${formatDeltaBadge(r.delta_mu)}</span></div>`
+        `${r.scores[r.seat]}:${r.scores[1 - r.seat]} ${formatRecordDelta(r)}</span></div>`
     )
     .join("");
   return (
@@ -571,6 +623,7 @@ function rankingPanel(snap) {
     (rk.use_prior === false ? `<div class="metric"><span>计分模式</span><b>仅看得分</b></div>` : "") +
     `<div class="metric"><span>当前段位</span><b style="color:${esc(tier.color || "#ffe28a")}">${esc(tier.label || "定级中")}</b></div>` +
     `<div class="metric"><span>排位分</span><b>${fmt(est.mu)}</b></div>` +
+    `<div class="metric"><span>🛡️ 保护卡</span><b>${shCards}/${shMax}${shMode !== "auto" ? ` (${shieldModeLabel(shMode)})` : ""}</b></div>` +
     `<div class="bar"><i style="width:${Number(tier.progress_pct || 0)}%"></i></div>` +
     (rows ? `<div class="record-list">${rows}</div>` : `<small>本局结束后自动更新并保存排位分。</small>`) +
     `</section>`
@@ -1319,6 +1372,12 @@ function renderPlaceSetup() {
         `<button data-rank-continue="0" class="${s.rankContinue ? "" : "on"}">重新定级</button>` +
         `</div></div>`
       : "") +
+    `<div class="field"><label>🛡️ 排位保护卡</label>` +
+    `<div class="seg">` +
+    `<button data-shield-mode="auto" class="${s.shieldMode === "auto" ? "on" : ""}">自动保护</button>` +
+    `<button data-shield-mode="demotion" class="${s.shieldMode === "demotion" ? "on" : ""}">仅掉段保护</button>` +
+    `<button data-shield-mode="off" class="${s.shieldMode === "off" ? "on" : ""}">暂不使用</button>` +
+    `</div><small>胜局/连胜/越级/首次升段累积勇者积分，满 100 自动兑换 1 张（最多持有 3 张）；中途退出不触发保护。</small></div>` +
     `<div class="field"><label>轨迹先验</label>` +
     `<div class="seg">` +
     `<button data-prior="1" class="${s.usePrior ? "on" : ""}" ${prior ? "" : "disabled"}>开启（推荐）</button>` +
@@ -1328,6 +1387,18 @@ function renderPlaceSetup() {
         ? "前 5 局定级结合出牌质量加速定位，并温和修正发牌牌运（胜负方向严格单调）。"
         : "已开启仅看得分：关闭轨迹先验与牌运修正，仅按对局胜负与分差计算排位分。"
     }</small></div>`;
+
+  const sh = (prof && prof.shields) || {};
+  const shCards = Number(sh.cards || 0);
+  const shBrav = Number(sh.bravery || 0);
+  const shieldLobbyHTML =
+    `<div class="rank-shield-row">` +
+    `<div class="rank-shield-head">` +
+    `<span>🛡️ 排位保护卡 <b>${shCards}/3</b> <small class="muted-cell">(${shieldModeLabel(s.shieldMode)})</small></span>` +
+    `<span class="muted-cell">勇者积分 <b>${shBrav}/100</b></span>` +
+    `</div>` +
+    `<div class="bar bar-shield"><i style="width:${Math.min(100, shBrav)}%"></i></div>` +
+    `</div>`;
 
   const tier = (cr && cr.tier) || {};
   const stats = (prof && prof.stats) || {};
@@ -1382,6 +1453,7 @@ function renderPlaceSetup() {
     topNav("排位赛", true) +
     `<div class="setup-card">` +
     lobbyHTML +
+    shieldLobbyHTML +
     `<button class="btn lg primary btn-block" data-nav="start_ranking" ${S.busy ? "disabled" : ""} style="margin-top:18px">` +
     `${cr && !s.rankContinue ? "重新定级" : "开始排位"}</button>` +
     (!s.usePrior ? `<p class="result-meta" style="margin:8px 0 0;text-align:center">当前模式：仅看得分（已忽略轨迹先验与牌运修正）</p>` : "") +
@@ -1458,13 +1530,14 @@ function renderRankingRound() {
         `<tr><td>#${r.index + 1}</td><td>${esc(oppLabel(r.opponent_id))}</td>` +
         `<td>${r.scores[r.seat]}:${r.scores[1 - r.seat]}</td>` +
         `<td>${r.result === "win" ? "胜" : r.result === "loss" ? "负" : "平"}</td>` +
-        `<td>${fmt(r.mu_before)} → <b>${fmt(r.mu_after)}</b> ${formatDeltaBadge(r.delta_mu)}</td></tr>`
+        `<td>${fmt(r.mu_before)} → <b>${fmt(r.mu_after)}</b> ${formatRecordDelta(r)}</td></tr>`
     )
     .join("");
   return (
     `<div class="screen"><div class="wrap"><div class="result-card">` +
-    `<div class="big-outcome ${last.result === "win" ? "win" : last.result === "loss" ? "loss" : ""}">第 ${(last.index || 0) + 1}/${rk.games_total} 局 · ${label} ${formatDeltaBadge(last.delta_mu)}</div>` +
+    `<div class="big-outcome ${last.result === "win" ? "win" : last.result === "loss" ? "loss" : ""}">第 ${(last.index || 0) + 1}/${rk.games_total} 局 · ${label} ${formatRecordDelta(last)}</div>` +
     `<div class="scores"><div>你 <b>${(last.scores || [])[last.seat]}</b></div><div>${esc(oppLabel(last.opponent_id))} <b>${(last.scores || [])[1 - last.seat]}</b></div></div>` +
+    shieldBannerHTML(last, rk.shields) +
     unlockBannerHTML(snap.newly_unlocked) +
     `<div class="rank-hero">` +
     `<div class="tier-crest">${esc(tier.icon || "🏅")}</div>` +
@@ -1515,13 +1588,15 @@ function renderRankingSummary() {
   const nearest = report.nearest_level || {};
   const peakMu = S.profile && S.profile.peak_mu;
   const saved = Boolean(S.rankSavedId && S.rankSavedId === (report.session && report.session.id));
-  const rows = (report.records || [])
+  const recs = report.records || [];
+  const lastRec = recs[recs.length - 1] || null;
+  const rows = recs
     .map(
       (r) =>
         `<tr><td>#${r.index + 1}</td><td>${esc(oppLabel(r.opponent_id))}</td>` +
         `<td>${r.scores[r.seat]}:${r.scores[1 - r.seat]}</td>` +
         `<td>${r.result === "win" ? "胜" : r.result === "loss" ? "负" : "平"}</td>` +
-        `<td>${fmt(r.mu_before)} → <b>${fmt(r.mu_after)}</b> ${formatDeltaBadge(r.delta_mu)}</td></tr>`
+        `<td>${fmt(r.mu_before)} → <b>${fmt(r.mu_after)}</b> ${formatRecordDelta(r)}</td></tr>`
     )
     .join("");
   return (
@@ -1541,6 +1616,7 @@ function renderRankingSummary() {
     `<span class="badge">最近档 ${esc(oppLabel(nearest.id) || "—")} (${fmt(nearest.mu)})</span>` +
     (peakMu != null ? `<span class="badge sky">历史峰值 μ ${fmt(peakMu)}</span>` : "") +
     `</div></div></div>` +
+    shieldBannerHTML(lastRec, report.shields || rk.shields) +
     unlockBannerHTML(snap.newly_unlocked) +
     `<table class="games"><thead><tr><th>局</th><th>对手</th><th>比分</th><th>结果</th><th>分数轨迹</th></tr></thead><tbody>${rows}</tbody></table>` +
     `<div class="actions">` +
@@ -2530,6 +2606,7 @@ async function startRanking(overrideContinue) {
       preset: "single",
       games: 1,
       use_prior: s.usePrior,
+      shield_mode: s.shieldMode || "auto",
       continue_career: Boolean(
         overrideContinue === true ? true : overrideContinue === false ? false : s.rankContinue
       ),
@@ -2867,6 +2944,15 @@ function bindEvents() {
     if (rankContEl) {
       S.setup.rankContinue = rankContEl.dataset.rankContinue === "1";
       render();
+      return;
+    }
+    const shieldModeEl = event.target.closest("[data-shield-mode]");
+    if (shieldModeEl) {
+      S.setup.shieldMode = shieldModeEl.dataset.shieldMode || "auto";
+      render();
+      api("/api/profile/save", { action: "set_prefs", shield_mode: S.setup.shieldMode })
+        .then((prof) => saveLocalProfile(prof))
+        .catch(() => {});
       return;
     }
     const priorEl = event.target.closest("[data-prior]");
