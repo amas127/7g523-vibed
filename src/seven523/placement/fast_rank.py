@@ -49,6 +49,13 @@ __all__ = [
     "FAST_RANK_REPORT_SCHEMA",
     "FAST_RANK_SCHEMA",
     "HIGH_ELO_DAMP_MIN",
+    "LEGEND_GATE_MU",
+    "LEGEND_TRIAL_FAIL_DROP",
+    "LEGEND_TRIAL_GATE_CAP",
+    "LEGEND_TRIAL_MAX_GAMES",
+    "LEGEND_TRIAL_PASS_MU",
+    "LEGEND_TRIAL_TARGET_WINS",
+    "MASTER_MIN_MU",
     "MAX_SHIELD_CARDS",
     "PLACEMENT_TRACE_GAMES",
     "PROCESS_NOISE_SIGMA",
@@ -66,6 +73,7 @@ __all__ = [
     "fit_fast_rank",
     "high_elo_damping",
     "margin_info_weight",
+    "normalize_legend_trial",
     "score_trace_with_policy",
     "select_fast_opponent",
     "soft_outcome",
@@ -120,27 +128,37 @@ TWIN_CONTROL_CLIP = 0.20
 #: model (Lv.6).  Smoothly slows per-game rating movement as ``mu`` approaches
 #: Lv.6 so a lucky 4-win streak cannot catapult a player from 250 straight to
 #: 270+, while keeping Diamond/Master climbing responsive and unbiased.
-HIGH_ELO_DAMP_MIN = 0.36
+HIGH_ELO_DAMP_MIN = 0.28
 _HIGH_ELO_RAMP_LO_OFFSET = 26.0
 _HIGH_ELO_RAMP_HI_OFFSET = 12.0
 
 #: Rank Protection Card (排位保护卡) constants.
-MAX_SHIELD_CARDS = 3
+MAX_SHIELD_CARDS = 1
 BRAVERY_PER_SHIELD = 100
 SHIELD_MODES: tuple[str, ...] = ("auto", "demotion", "off")
 
-#: Seven display tiers aligned 1-to-1 with the refitted 2-player ladder:
+#: Master tier floor (where protection cards switch to demotion-only and
+#: close-loss bravery turns off) and Legend Bo5 Promotion Trial (传说渡劫赛).
+MASTER_MIN_MU = 240.0
+LEGEND_GATE_MU = 260.0
+LEGEND_TRIAL_GATE_CAP = 259.9
+LEGEND_TRIAL_TARGET_WINS = 3
+LEGEND_TRIAL_MAX_GAMES = 5
+LEGEND_TRIAL_FAIL_DROP = 5.0
+LEGEND_TRIAL_PASS_MU = 262.0
+
+#: Seven display tiers aligned with the refitted 2-player ladder:
 #: RandomBot=0 -> bronze, Lv.1=81.4 -> silver, Lv.2=142.0 -> gold,
 #: Lv.3=188.9 -> platinum, Lv.4=230.4 -> diamond, Lv.5=248.0 -> master,
-#: Lv.6=256.7+ -> legend (传说牌圣).
+#: Legend (>= 260.0) requires conquering the Bo5 Promotion Trial vs Lv.6 (256.7).
 RANK_TIERS: tuple[dict[str, Any], ...] = (
     {"key": "bronze", "label": "青铜新秀", "icon": "🥉", "color": "#cd7f32", "min_mu": -9999.0, "max_mu": 80.0},
     {"key": "silver", "label": "白银牌手", "icon": "🥈", "color": "#c0c8d4", "min_mu": 80.0, "max_mu": 125.0},
     {"key": "gold", "label": "黄金棋士", "icon": "🥇", "color": "#f4c553", "min_mu": 125.0, "max_mu": 175.0},
     {"key": "platinum", "label": "铂金高手", "icon": "💎", "color": "#67e8f9", "min_mu": 175.0, "max_mu": 215.0},
     {"key": "diamond", "label": "钻石大师", "icon": "👑", "color": "#a78bfa", "min_mu": 215.0, "max_mu": 240.0},
-    {"key": "master", "label": "至尊宗师", "icon": "🔥", "color": "#fb923c", "min_mu": 240.0, "max_mu": 256.0},
-    {"key": "legend", "label": "传说牌圣", "icon": "⚡", "color": "#fde047", "min_mu": 256.0, "max_mu": 9999.0},
+    {"key": "master", "label": "至尊宗师", "icon": "🔥", "color": "#fb923c", "min_mu": 240.0, "max_mu": 260.0},
+    {"key": "legend", "label": "传说牌圣", "icon": "⚡", "color": "#fde047", "min_mu": 260.0, "max_mu": 9999.0},
 )
 
 FAST_RANK_PRESETS: dict[str, dict[str, Any]] = {
@@ -179,6 +197,47 @@ FAST_RANK_PRESETS: dict[str, dict[str, Any]] = {
 }
 
 
+def normalize_legend_trial(raw: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Return a clean, bounded Bo5 Legend Promotion Trial state dict."""
+    if not isinstance(raw, Mapping):
+        return {
+            "active": False,
+            "wins": 0,
+            "losses": 0,
+            "target_wins": LEGEND_TRIAL_TARGET_WINS,
+            "max_games": LEGEND_TRIAL_MAX_GAMES,
+            "gate_mu": LEGEND_GATE_MU,
+            "history": [],
+            "attempts": 0,
+            "passed_count": 0,
+        }
+    active = bool(raw.get("active", False))
+    wins = max(0, min(LEGEND_TRIAL_TARGET_WINS, int(raw.get("wins") or 0)))
+    losses = max(0, min(LEGEND_TRIAL_TARGET_WINS, int(raw.get("losses") or 0)))
+    raw_hist = raw.get("history")
+    history = (
+        [str(x) for x in raw_hist if str(x) in ("W", "L", "D")][-20:]
+        if isinstance(raw_hist, (list, tuple))
+        else []
+    )
+    if not active or wins >= LEGEND_TRIAL_TARGET_WINS or losses >= LEGEND_TRIAL_TARGET_WINS:
+        active = False
+        wins = 0
+        losses = 0
+        history = []
+    return {
+        "active": active,
+        "wins": wins,
+        "losses": losses,
+        "target_wins": LEGEND_TRIAL_TARGET_WINS,
+        "max_games": LEGEND_TRIAL_MAX_GAMES,
+        "gate_mu": LEGEND_GATE_MU,
+        "history": history,
+        "attempts": max(0, int(raw.get("attempts") or 0)),
+        "passed_count": max(0, int(raw.get("passed_count") or 0)),
+    }
+
+
 def tier_index_for_mu(mu: float) -> int:
     """Return 0-based index into :data:`RANK_TIERS` for ``mu``."""
     val = float(mu)
@@ -200,7 +259,7 @@ def bravery_gain_for_game(
     """Compute bravery points (勇者积分) earned from one completed ranked game.
 
     Every ``BRAVERY_PER_SHIELD`` (100) bravery points converts automatically
-    into ``+1`` Rank Protection Card (排位保护卡), up to ``MAX_SHIELD_CARDS`` (3).
+    into ``+1`` Rank Protection Card (排位保护卡), up to ``MAX_SHIELD_CARDS`` (1).
     Forfeited games never earn bravery points, and decisive losses earn 0 so
     players cannot farm shields by losing.
     """
@@ -223,7 +282,7 @@ def bravery_gain_for_game(
     elif result == "draw":
         pts += 8
         reasons.append("势均力敌 +8")
-    elif int(margin) >= -15:
+    elif int(margin) >= -15 and float(mu_before) < MASTER_MIN_MU:
         pts += 5
         reasons.append("惜败鼓励 +5")
     return pts, reasons
@@ -808,6 +867,10 @@ class FastRankConfig:
     placement_trace_games: int = PLACEMENT_TRACE_GAMES
     shield_cards: int = 0
     shield_mode: str = "auto"
+    trial_active: bool = False
+    trial_wins: int = 0
+    trial_losses: int = 0
+    trial_history: tuple[str, ...] = ()
     initial_obs: tuple[tuple[float, float], ...] = ()
     initial_traj_mus: tuple[float, ...] = ()
 
@@ -858,6 +921,7 @@ class FastRankConfig:
         placement_trace_games: int = PLACEMENT_TRACE_GAMES,
         shield_cards: int = 0,
         shield_mode: str = "auto",
+        legend_trial: Mapping[str, Any] | None = None,
         initial_obs: Sequence[tuple[float, float]] = (),
         initial_traj_mus: Sequence[float] = (),
     ) -> "FastRankConfig":
@@ -866,6 +930,7 @@ class FastRankConfig:
         g = max(1, min(50, g))
         mg = min(int(meta["min_games"]), g)
         mode = str(shield_mode) if str(shield_mode) in SHIELD_MODES else "auto"
+        tr = normalize_legend_trial(legend_trial)
         return cls(
             preset=meta["id"],
             games=g,
@@ -884,6 +949,10 @@ class FastRankConfig:
             placement_trace_games=int(placement_trace_games),
             shield_cards=max(0, min(MAX_SHIELD_CARDS, int(shield_cards))),
             shield_mode=mode,
+            trial_active=bool(tr["active"]),
+            trial_wins=int(tr["wins"]),
+            trial_losses=int(tr["losses"]),
+            trial_history=tuple(tr["history"]),
             initial_obs=tuple((float(m), float(y)) for m, y in initial_obs),
             initial_traj_mus=tuple(float(v) for v in initial_traj_mus),
         )
@@ -919,6 +988,10 @@ class FastRankRecord:
     bravery_gained: int = 0
     shields_earned: int = 0
     shield_reasons: tuple[str, ...] = ()
+    trial_event: str | None = None
+    trial_wins: int = 0
+    trial_losses: int = 0
+    trial_history: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -948,6 +1021,10 @@ class FastRankRecord:
             "bravery_gained": int(self.bravery_gained),
             "shields_earned": int(self.shields_earned),
             "shield_reasons": list(self.shield_reasons),
+            "trial_event": self.trial_event,
+            "trial_wins": int(self.trial_wins),
+            "trial_losses": int(self.trial_losses),
+            "trial_history": list(self.trial_history),
         }
 
 
@@ -1045,8 +1122,25 @@ class FastRankSession:
         self._shield_cards = max(0, min(MAX_SHIELD_CARDS, int(self.config.shield_cards)))
         self._shield_mode = str(self.config.shield_mode)
         self._bravery_points = 0
+        self._trial_active = bool(self.config.trial_active)
+        self._trial_wins = int(self.config.trial_wins) if self._trial_active else 0
+        self._trial_losses = int(self.config.trial_losses) if self._trial_active else 0
+        self._trial_history: list[str] = (
+            list(self.config.trial_history) if self._trial_active else []
+        )
         self._stopped_reason: str | None = None
         self.prior_off_reason: str | None = None
+
+    def legend_trial_state(self) -> dict[str, Any]:
+        return {
+            "active": bool(self._trial_active),
+            "wins": int(self._trial_wins),
+            "losses": int(self._trial_losses),
+            "target_wins": LEGEND_TRIAL_TARGET_WINS,
+            "max_games": LEGEND_TRIAL_MAX_GAMES,
+            "gate_mu": LEGEND_GATE_MU,
+            "history": list(self._trial_history),
+        }
 
     def _draw_seeds(self, count: int, existing: set[int] | None = None) -> list[int]:
         seen = set(existing or ())
@@ -1114,15 +1208,18 @@ class FastRankSession:
         else:
             played_ids = []
             last_y = None
-        opp = select_fast_opponent(
-            self._mu_hat,
-            self._sigma_hat,
-            self.opponents,
-            played_ids,
-            last_soft_score=last_y,
-            scale=self.config.scale,
-            rng=self.rng,
-        )
+        if self._trial_active:
+            opp = max(self.opponents, key=lambda o: o.mu)
+        else:
+            opp = select_fast_opponent(
+                self._mu_hat,
+                self._sigma_hat,
+                self.opponents,
+                played_ids,
+                last_soft_score=last_y,
+                scale=self.config.scale,
+                rng=self.rng,
+            )
         return ScheduledGame(
             index=index,
             opponent=opp,
@@ -1267,32 +1364,88 @@ class FastRankSession:
             forfeited=forfeited,
         )
 
-        # Rank Protection Card (排位保护卡): shields a completed (non-forfeit)
-        # loss once the player has established a rank (career_games >= 1).
+        # Rank Protection Card (排位保护卡) & Bo5 Legend Promotion Trial (传说渡劫赛).
         shield_used = False
         unprotected_delta_mu = 0.0
-        if (
-            not forfeited
-            and result == "loss"
-            and cand_mu < mu_before
-            and self._career_games >= 1
-            and self._shield_cards > 0
-            and self._shield_mode != "off"
-        ):
-            would_demote = tier_index_for_mu(cand_mu) < tier_index_for_mu(mu_before)
-            if self._shield_mode == "auto" or (
-                self._shield_mode == "demotion" and would_demote
-            ):
-                shield_used = True
-                unprotected_delta_mu = cand_mu - mu_before
-                self._shield_cards -= 1
+        trial_event: str | None = None
+        rec_trial_wins = 0
+        rec_trial_losses = 0
+        rec_trial_history: tuple[str, ...] = ()
 
-        if shield_used:
-            mu_after = mu_before
-            sigma_after = self._sigma_hat
+        if self._trial_active:
+            # Active Bo5 Legend Promotion Trial vs strongest opponent (no shields).
+            if forfeited or result == "loss":
+                self._trial_losses += 1
+                self._trial_history.append("L")
+            elif result == "win":
+                self._trial_wins += 1
+                self._trial_history.append("W")
+            else:
+                self._trial_history.append("D")
+            rec_trial_wins = self._trial_wins
+            rec_trial_losses = self._trial_losses
+            rec_trial_history = tuple(self._trial_history)
+            if self._trial_wins >= LEGEND_TRIAL_TARGET_WINS:
+                trial_event = "passed"
+                self._trial_active = False
+                self._trial_wins = 0
+                self._trial_losses = 0
+                self._trial_history = []
+                mu_after = max(LEGEND_TRIAL_PASS_MU, cand_mu)
+                sigma_after = cand_sigma
+            elif self._trial_losses >= LEGEND_TRIAL_TARGET_WINS:
+                trial_event = "failed"
+                self._trial_active = False
+                self._trial_wins = 0
+                self._trial_losses = 0
+                self._trial_history = []
+                mu_after = max(MASTER_MIN_MU + 0.5, LEGEND_GATE_MU - LEGEND_TRIAL_FAIL_DROP)
+                sigma_after = self._sigma_hat
+            else:
+                trial_event = "progress"
+                mu_after = LEGEND_TRIAL_GATE_CAP
+                sigma_after = self._sigma_hat
         else:
-            mu_after = cand_mu
-            sigma_after = cand_sigma
+            # At Master+ (mu_before >= MASTER_MIN_MU), protection cards only
+            # trigger on tier demotion (no auto loss erasure inside Master/Legend).
+            effective_mode = (
+                "demotion"
+                if (self._shield_mode == "auto" and mu_before >= MASTER_MIN_MU)
+                else self._shield_mode
+            )
+            if (
+                not forfeited
+                and result == "loss"
+                and cand_mu < mu_before
+                and self._career_games >= 1
+                and self._shield_cards > 0
+                and effective_mode != "off"
+            ):
+                would_demote = tier_index_for_mu(cand_mu) < tier_index_for_mu(mu_before)
+                if effective_mode == "auto" or (
+                    effective_mode == "demotion" and would_demote
+                ):
+                    shield_used = True
+                    unprotected_delta_mu = cand_mu - mu_before
+                    self._shield_cards -= 1
+
+            if shield_used:
+                mu_after = mu_before
+                sigma_after = self._sigma_hat
+            else:
+                mu_after = cand_mu
+                sigma_after = cand_sigma
+                # Crossing the Legend gate from below enters the Bo5 Promotion Trial.
+                if mu_before < LEGEND_GATE_MU and mu_after >= LEGEND_GATE_MU:
+                    self._trial_active = True
+                    self._trial_wins = 0
+                    self._trial_losses = 0
+                    self._trial_history = []
+                    mu_after = LEGEND_TRIAL_GATE_CAP
+                    trial_event = "entered"
+                    rec_trial_wins = 0
+                    rec_trial_losses = 0
+                    rec_trial_history = ()
 
         self._career_games += 1
         self._obs.append((float(scheduled.opponent.mu), y_raw))
@@ -1325,6 +1478,10 @@ class FastRankSession:
             shield_used=shield_used,
             unprotected_delta_mu=unprotected_delta_mu,
             shields_after=self._shield_cards,
+            trial_event=trial_event,
+            trial_wins=rec_trial_wins,
+            trial_losses=rec_trial_losses,
+            trial_history=rec_trial_history,
         )
         self._records.append(rec)
         self._stopped_reason = self._stop_check()
@@ -1418,7 +1575,9 @@ class FastRankSession:
                 "bravery": self._bravery_points,
                 "bravery_target": BRAVERY_PER_SHIELD,
                 "mode": self._shield_mode,
+                "master_demotion_only": self._mu_hat >= MASTER_MIN_MU,
             },
+            "legend_trial": self.legend_trial_state(),
             "records": [r.to_dict() for r in self._records],
         }
 
@@ -1445,7 +1604,9 @@ class FastRankSession:
                 "bravery": self._bravery_points,
                 "bravery_target": BRAVERY_PER_SHIELD,
                 "mode": self._shield_mode,
+                "master_demotion_only": self._mu_hat >= MASTER_MIN_MU,
             },
+            "legend_trial": self.legend_trial_state(),
             "estimate": {
                 "mu": round(self._mu_hat, 2),
                 "sigma": round(self._sigma_hat, 2),

@@ -12,6 +12,11 @@ from seven523.placement import (
     COLD_START_SIGMA,
     DEFAULT_RANK_SCALE,
     HIGH_ELO_DAMP_MIN,
+    LEGEND_GATE_MU,
+    LEGEND_TRIAL_FAIL_DROP,
+    LEGEND_TRIAL_GATE_CAP,
+    LEGEND_TRIAL_PASS_MU,
+    MASTER_MIN_MU,
     MAX_SHIELD_CARDS,
     PLACEMENT_TRACE_GAMES,
     RANK_TIERS,
@@ -92,8 +97,8 @@ def test_fast_rank_separates_weak_and_strong_in_4_games(tmp_path: Path) -> None:
     assert strong["human"]["sigma"] < 65.0
     assert weak["human"]["sigma"] < 65.0
     assert strong["tier"]["key"] != weak["tier"]["key"]
-    assert tier_for_mu(256.0)["key"] == "legend"
-    assert tier_for_mu(255.9)["key"] == "master"
+    assert tier_for_mu(260.0)["key"] == "legend"
+    assert tier_for_mu(259.9)["key"] == "master"
     assert tier_for_mu(240.0)["key"] == "master"
     assert tier_for_mu(215.0)["key"] == "diamond"
     assert tier_for_mu(175.0)["key"] == "platinum"
@@ -243,28 +248,28 @@ def test_profile_store_persistence_and_achievements(tmp_path: Path) -> None:
     )
     assert {a["id"] for a in res_6} == {"streak_10", "beat_universal_150m"}
 
-    # Only tier_legend remains (tier_immortal removed), aligned to legend >= 256.
+    # Only tier_legend remains (tier_immortal removed), aligned to legend >= 260.
     rank_mid = store.update_career_rank(
-        mu=255.5, sigma=25.0, ci_half_width=49.0, games_played=5, preset="single"
+        mu=259.5, sigma=25.0, ci_half_width=49.0, games_played=5, preset="single"
     )
     assert rank_mid == []
 
     rank_legend = store.update_career_rank(
-        mu=256.0, sigma=22.0, ci_half_width=43.1, games_played=6, preset="single"
+        mu=262.0, sigma=22.0, ci_half_width=43.1, games_played=6, preset="single"
     )
     assert {a["id"] for a in rank_legend} == {"tier_legend"}
 
     saved = store.save_rank_snapshot(
-        mu=256.0, sigma=22.0, ci_half_width=43.1, games_played=6, wins=5, losses=1
+        mu=262.0, sigma=22.0, ci_half_width=43.1, games_played=6, wins=5, losses=1
     )
     assert len(saved["saved_scores"]) == 1
-    assert saved["peak_mu"] == pytest.approx(256.0)
+    assert saved["peak_mu"] == pytest.approx(262.0)
 
     store.set_player_name("雀圣")
     # Reload from disk
     reloaded = ProfileStore(p).to_dict()
     assert reloaded["player_name"] == "雀圣"
-    assert reloaded["current_rank"]["mu"] == pytest.approx(256.0)
+    assert reloaded["current_rank"]["mu"] == pytest.approx(262.0)
     assert reloaded["current_rank"]["tier"]["key"] == "legend"
     assert len(reloaded["saved_scores"]) == 1
     assert set(reloaded["achievements"].keys()) == {
@@ -405,12 +410,16 @@ def test_fast_rank_smooth_aging_forgets_old_history(tmp_path: Path) -> None:
             trace={"final_scores": list(scores)},
             trace_path=tmp_path / "win_a" / f"g{i}.json",
         )
-        # Online Glicko filter: every win strictly increases rank (zero eviction dips).
-        assert rec.delta_mu > 0.0
+        # Online Glicko filter: every non-trial win strictly increases rank
+        # (during Bo5 trial progress, mu is pinned at the 259.9 gate).
+        if rec.trial_event == "progress":
+            assert rec.mu_after == pytest.approx(LEGEND_TRIAL_GATE_CAP)
+        else:
+            assert rec.delta_mu > 0.0
 
     # Smooth process-noise aging lets an improving player recover from 20 old losses
-    # all the way into Legend (>= 256.0) without any hard FIFO eviction shocks.
-    assert sess_a.mu >= 256.0
+    # all the way past the Bo5 trial into Legend (>= 260.0) without eviction shocks.
+    assert sess_a.mu >= LEGEND_GATE_MU
     assert sess_a.sigma < 45.0
 
     # ProfileStore caps persisted recent_obs audit log to RANK_WINDOW_SIZE.
@@ -575,9 +584,14 @@ def test_long_career_continuation_and_save_snapshot_preserves_games(tmp_path: Pa
         assert table.phase == "session_over"
         rec = table.snapshot()["ranking"]["records"][-1]
         if rec["result"] == "win":
-            assert rec["delta_mu"] > 0.0
+            if rec.get("trial_event") == "progress":
+                assert rec["mu_after"] == pytest.approx(LEGEND_TRIAL_GATE_CAP)
+            else:
+                assert rec["delta_mu"] > 0.0
         elif rec["result"] == "loss":
-            if rec.get("shield_used"):
+            if rec.get("trial_event") == "progress":
+                assert rec["mu_after"] == pytest.approx(LEGEND_TRIAL_GATE_CAP)
+            elif rec.get("shield_used"):
                 assert rec["delta_mu"] == pytest.approx(0.0)
                 assert rec["unprotected_delta_mu"] < 0.0
             else:
@@ -642,18 +656,20 @@ def test_rescaled_rank_tiers_contiguity_and_profile_rehydration(tmp_path: Path) 
         t_cur = tier_for_mu(float(cur["max_mu"]) - 0.01)
         assert t_cur["key"] == cur["key"]
         assert t_cur["next_mu"] == pytest.approx(float(nxt["min_mu"]))
-    assert tier_for_mu(256.0)["next_mu"] is None
+    assert tier_for_mu(260.0)["next_mu"] is None
 
-    # 2. Refitted 2-player model series maps 1-to-1 onto the 7 tiers:
+    # 2. Refitted 2-player model series maps cleanly onto the 7 tiers:
     #    Lv.1(81.4)->silver, Lv.2(142.0)->gold, Lv.3(188.9)->platinum,
-    #    Lv.4(230.4)->diamond, Lv.5(248.0)->master, Lv.6(256.7)->legend.
+    #    Lv.4(230.4)->diamond, Lv.5(248.0)->master, Lv.6(256.7)->high master,
+    #    Legend (>= 260.0) requires conquering the Bo5 trial vs Lv.6.
     assert tier_for_mu(0.0)["key"] == "bronze"
     assert tier_for_mu(81.37)["key"] == "silver"
     assert tier_for_mu(141.98)["key"] == "gold"
     assert tier_for_mu(188.93)["key"] == "platinum"
     assert tier_for_mu(230.41)["key"] == "diamond"
     assert tier_for_mu(247.98)["key"] == "master"
-    assert tier_for_mu(256.73)["key"] == "legend"
+    assert tier_for_mu(256.73)["key"] == "master"
+    assert tier_for_mu(260.0)["key"] == "legend"
 
     # 3. Existing profile.json with stale tier metadata re-hydrates automatically on load.
     p = tmp_path / "stale_profile.json"
@@ -673,7 +689,7 @@ def test_rescaled_rank_tiers_contiguity_and_profile_rehydration(tmp_path: Path) 
     )
     reloaded = ProfileStore(p).to_dict()
     assert reloaded["current_rank"]["tier"]["key"] == "master"
-    assert reloaded["current_rank"]["tier"]["next_mu"] == pytest.approx(256.0)
+    assert reloaded["current_rank"]["tier"]["next_mu"] == pytest.approx(260.0)
 
 
 def test_high_elo_damping_prevents_4k_catapult_near_lv6() -> None:
@@ -764,84 +780,248 @@ def test_rank_protection_card_modes_earning_and_anti_exploit(tmp_path: Path) -> 
             forfeited=forfeited,
         )
 
-    # Auto mode triggers and prevents rating loss.
-    rec_auto = _run_loss("auto", prior_mu=250.0, prior_games=10, cards=2, mode="auto")
-    assert rec_auto.shield_used is True
-    assert rec_auto.mu_after == pytest.approx(250.0)
-    assert rec_auto.delta_mu == pytest.approx(0.0)
-    assert rec_auto.unprotected_delta_mu < -2.0
-    assert rec_auto.shields_after == 1
+    assert MAX_SHIELD_CARDS == 1
 
-    # Demotion mode saves the card on a same-tier loss (250 -> ~246, stays Master),
-    # and triggers when a loss would drop from Legend (257 -> ~253, Master).
-    rec_dem_safe = _run_loss("dem_safe", prior_mu=250.0, prior_games=10, cards=2, mode="demotion")
-    assert rec_dem_safe.shield_used is False
-    assert rec_dem_safe.mu_after < 250.0
-    assert rec_dem_safe.shields_after == 2
+    # Auto mode below Master (e.g. Diamond 225) shields a non-demotion loss
+    # (cards input > 1 is clamped to MAX_SHIELD_CARDS = 1).
+    rec_auto_below = _run_loss("auto_below", prior_mu=225.0, prior_games=10, cards=3, mode="auto")
+    assert rec_auto_below.shield_used is True
+    assert rec_auto_below.mu_after == pytest.approx(225.0)
+    assert rec_auto_below.delta_mu == pytest.approx(0.0)
+    assert rec_auto_below.unprotected_delta_mu < -2.0
+    assert rec_auto_below.shields_after == 0
 
-    rec_dem_drop = _run_loss("dem_drop", prior_mu=257.0, prior_games=10, cards=2, mode="demotion")
+    # At Master+ (mu_before >= 240.0), auto mode switches to DEMOTION-ONLY:
+    # a non-demotion loss at 250 -> ~247 saves the card, while a demotion loss
+    # at 240.5 -> ~237 (Master -> Diamond) or 261 -> ~258 (Legend -> Master) triggers it.
+    rec_auto_master_safe = _run_loss("auto_master_safe", prior_mu=250.0, prior_games=10, cards=1, mode="auto")
+    assert rec_auto_master_safe.shield_used is False
+    assert rec_auto_master_safe.mu_after < 250.0
+    assert rec_auto_master_safe.shields_after == 1
+
+    rec_auto_master_drop = _run_loss("auto_master_drop", prior_mu=240.5, prior_games=10, cards=1, mode="auto")
+    assert rec_auto_master_drop.shield_used is True
+    assert rec_auto_master_drop.mu_after == pytest.approx(240.5)
+    assert rec_auto_master_drop.shields_after == 0
+
+    rec_dem_drop = _run_loss("dem_drop", prior_mu=261.0, prior_games=10, cards=1, mode="demotion")
     assert rec_dem_drop.shield_used is True
-    assert rec_dem_drop.mu_after == pytest.approx(257.0)
-    assert rec_dem_drop.shields_after == 1
+    assert rec_dem_drop.mu_after == pytest.approx(261.0)
+    assert rec_dem_drop.shields_after == 0
 
     # Off mode never uses a card.
-    rec_off = _run_loss("off", prior_mu=257.0, prior_games=10, cards=2, mode="off")
+    rec_off = _run_loss("off", prior_mu=261.0, prior_games=10, cards=1, mode="off")
     assert rec_off.shield_used is False
-    assert rec_off.mu_after < 257.0
-    assert rec_off.shields_after == 2
+    assert rec_off.mu_after < 261.0
+    assert rec_off.shields_after == 1
 
     # Forfeit NEVER triggers a protection card (anti-rage-quit).
-    rec_forf = _run_loss("forf", prior_mu=257.0, prior_games=10, cards=2, mode="auto", forfeited=True)
+    rec_forf = _run_loss("forf", prior_mu=261.0, prior_games=10, cards=1, mode="auto", forfeited=True)
     assert rec_forf.shield_used is False
-    assert rec_forf.mu_after < 257.0
-    assert rec_forf.shields_after == 2
+    assert rec_forf.mu_after < 261.0
+    assert rec_forf.shields_after == 1
 
     # Game 1 (career_games == 0) never triggers a shield.
-    rec_g0 = _run_loss("g0", prior_mu=COLD_START_MU, prior_games=0, cards=2, mode="auto")
+    rec_g0 = _run_loss("g0", prior_mu=COLD_START_MU, prior_games=0, cards=1, mode="auto")
     assert rec_g0.shield_used is False
     assert rec_g0.mu_after < COLD_START_MU
 
-    # 2. Bravery points earning rules & cap (no farming on decisive losses or forfeits).
-    pts_forf, _ = bravery_gain_for_game(result="loss", margin=-100, opp_mu=250.0, mu_before=240.0, forfeited=True)
+    # 2. Bravery points earning rules & Master+ close-loss cutoff.
+    pts_forf, _ = bravery_gain_for_game(result="loss", margin=-100, opp_mu=250.0, mu_before=230.0, forfeited=True)
     assert pts_forf == 0
-    pts_blow_loss, _ = bravery_gain_for_game(result="loss", margin=-60, opp_mu=250.0, mu_before=240.0)
+    pts_blow_loss, _ = bravery_gain_for_game(result="loss", margin=-60, opp_mu=250.0, mu_before=230.0)
     assert pts_blow_loss == 0
-    pts_close_loss, _ = bravery_gain_for_game(result="loss", margin=-10, opp_mu=250.0, mu_before=240.0)
-    assert pts_close_loss == 5
+    pts_close_loss_below, _ = bravery_gain_for_game(result="loss", margin=-10, opp_mu=250.0, mu_before=230.0)
+    assert pts_close_loss_below == 5
+    pts_close_loss_master, _ = bravery_gain_for_game(result="loss", margin=-10, opp_mu=250.0, mu_before=MASTER_MIN_MU)
+    assert pts_close_loss_master == 0
     pts_big_upset, reasons = bravery_gain_for_game(
         result="win", margin=70, opp_mu=250.0, mu_before=230.0, ranked_streak_after=3
     )
     assert pts_big_upset == 45  # 15 win + 10 upset + 10 blowout + 10 streak
     assert len(reasons) == 4
 
-    # 3. ProfileStore settlement: bravery conversion, one-time promotion gift, max cap = 3, persistence.
+    # 3. ProfileStore settlement: bravery freezes at 0 while holding MAX_SHIELD_CARDS (1).
     store = ProfileStore(tmp_path / "shield_prof.json")
     store.set_preferences(shield_mode="demotion")
-    assert ProfileStore(tmp_path / "shield_prof.json").to_dict()["preferences"]["shield_mode"] == "demotion"
+    reloaded = ProfileStore(tmp_path / "shield_prof.json").to_dict()
+    assert reloaded["preferences"]["shield_mode"] == "demotion"
+    assert reloaded["shields"]["max_cards"] == 1
 
-    # First promotion to Gold grants +1 card; demoting & re-promoting must NOT grant again.
+    # First promotion to Gold grants +1 card AND freezes bravery at 0 while at cap.
     s1 = store.settle_ranked_shields(
         result="win", margin=40, opp_mu=142.0, mu_before=115.0, mu_after=155.0
     )
     assert s1["shields_earned"] == 1
     assert s1["cards"] == 1
-    assert s1["bravery"] == 25  # 15 win + 10 upset
+    assert s1["bravery"] == 0
 
-    # Demote to Silver then promote back to Gold -> no second promotion gift.
+    # Demote to Silver then promote back to Gold -> no second promotion gift, bravery stays frozen at 0.
     store.settle_ranked_shields(result="loss", margin=-40, opp_mu=142.0, mu_before=155.0, mu_after=118.0)
     s2 = store.settle_ranked_shields(
         result="win", margin=40, opp_mu=142.0, mu_before=118.0, mu_after=145.0
     )
     assert s2["shields_earned"] == 0
     assert s2["cards"] == 1
+    assert s2["bravery"] == 0
+    assert s2["bravery_gained"] == 0
 
-    # Accumulating bravery >= 100 converts into +1 card, capped at MAX_SHIELD_CARDS (3).
-    for _ in range(10):
+    # Winning repeatedly while holding 1/1 card keeps bravery strictly frozen at 0.
+    for _ in range(5):
         res = store.settle_ranked_shields(
             result="win", margin=70, opp_mu=250.0, mu_before=220.0, mu_after=230.0
         )
-    assert res["cards"] == MAX_SHIELD_CARDS
-    assert res["bravery"] < BRAVERY_PER_SHIELD
+    assert res["cards"] == MAX_SHIELD_CARDS == 1
+    assert res["bravery"] == 0
+    assert res["bravery_gained"] == 0
+
+    # Using the single card drops to 0; bravery then accumulates from 0 -> 100 to earn +1 card.
+    used = store.settle_ranked_shields(
+        result="loss", margin=-40, opp_mu=250.0, mu_before=230.0, mu_after=230.0, shield_used=True
+    )
+    assert used["cards"] == 0
+    assert used["bravery"] == 0
+    for _ in range(2):
+        mid = store.settle_ranked_shields(
+            result="win", margin=70, opp_mu=250.0, mu_before=220.0, mu_after=230.0
+        )
+    assert mid["cards"] == 0
+    assert mid["bravery"] == 70  # 2 * (15 win + 10 upset + 10 blowout)
+    refill = store.settle_ranked_shields(
+        result="win", margin=70, opp_mu=250.0, mu_before=220.0, mu_after=230.0
+    )
+    assert refill["shields_earned"] == 1
+    assert refill["cards"] == 1
+    assert refill["bravery"] == 0  # frozen again at cap
+
+
+def test_legend_bo5_promotion_trial_lifecycle(tmp_path: Path) -> None:
+    pool = (
+        Opponent("lv4", 230.4, spec="random"),
+        Opponent("lv5", 248.0, spec="random"),
+        Opponent("lv6", 256.73, spec="random"),
+    )
+    store = ProfileStore(tmp_path / "trial_prof.json")
+
+    # 1. Reaching 260 from 259.0 enters Bo5 trial instead of instant Legend.
+    cfg = FastRankConfig.from_preset(
+        "single",
+        games=12,
+        prior_mu=259.0,
+        prior_sigma=25.0,
+        prior_games=25,
+        continued_from_career=True,
+        shield_cards=1,
+        shield_mode="auto",
+    )
+    sess = FastRankSession(
+        opponents=pool,
+        anchors={},
+        directory=tmp_path / "trial_fail",
+        session_id="trial_fail",
+        config=cfg,
+        rng=random.Random(7),
+    )
+    sess.begin()
+    sess._allow_early_stop = False
+
+    s0 = sess.next_game()
+    assert s0 is not None
+    win_scores = (80, 20) if s0.seat == 0 else (20, 80)
+    r0 = sess.commit_game(
+        s0, scores=win_scores, trace={"final_scores": list(win_scores)}, trace_path=tmp_path / "g0.json"
+    )
+    assert r0.trial_event == "entered"
+    assert r0.mu_after == pytest.approx(LEGEND_TRIAL_GATE_CAP)
+    assert r0.tier_after["key"] == "master"
+    assert sess.legend_trial_state()["active"] is True
+    assert sess.legend_trial_state()["target_wins"] == 3
+    assert sess.legend_trial_state()["max_games"] == 5
+    store.set_legend_trial(sess.legend_trial_state(), event=r0.trial_event)
+    assert store.to_dict()["legend_trial"]["attempts"] == 1
+
+    # 2. Inside trial: opponent is locked to Lv.6; draws don't advance W/L; shields never fire;
+    #    forfeits count as trial losses; 3 losses fail and reset mu to 255.0.
+    s_draw = sess.next_game()
+    assert s_draw is not None and s_draw.opponent.id == "lv6"
+    r_draw = sess.commit_game(
+        s_draw, scores=(50, 50), trace={"final_scores": [50, 50]}, trace_path=tmp_path / "g_draw.json"
+    )
+    assert r_draw.trial_event == "progress"
+    assert r_draw.trial_wins == 0 and r_draw.trial_losses == 0
+    assert r_draw.mu_after == pytest.approx(LEGEND_TRIAL_GATE_CAP)
+
+    # 1 win + 2 normal losses + 1 forfeit loss = 1-3 -> trial fails, card untouched.
+    for idx, (outcome, forf) in enumerate([("win", False), ("loss", False), ("loss", False), ("loss", True)]):
+        sc = sess.next_game()
+        assert sc is not None and sc.opponent.id == "lv6"
+        if outcome == "win":
+            pts = (75, 25) if sc.seat == 0 else (25, 75)
+        else:
+            pts = (25, 75) if sc.seat == 0 else (75, 25)
+        rec = sess.commit_game(
+            sc,
+            scores=pts,
+            trace={"final_scores": list(pts)},
+            trace_path=tmp_path / f"tf_{idx}.json",
+            forfeited=forf,
+        )
+        assert rec.shield_used is False
+        assert rec.shields_after == 1
+
+    assert rec.trial_event == "failed"
+    assert rec.trial_wins == 1 and rec.trial_losses == 3
+    assert rec.mu_after == pytest.approx(LEGEND_GATE_MU - LEGEND_TRIAL_FAIL_DROP)
+    assert sess.legend_trial_state()["active"] is False
+
+    # 3. Cross-session persistence & passing Bo5 (3-2) promotes to Legend (>= 262.0) and unlocks tier_legend.
+    store.set_legend_trial(
+        {"active": True, "wins": 1, "losses": 2, "history": ["W", "L", "L"]},
+        event="entered",
+    )
+    persisted_trial = ProfileStore(tmp_path / "trial_prof.json").to_dict()["legend_trial"]
+    assert persisted_trial["active"] is True
+    assert persisted_trial["wins"] == 1 and persisted_trial["losses"] == 2
+
+    cfg_pass = FastRankConfig.from_preset(
+        "single",
+        games=5,
+        prior_mu=LEGEND_TRIAL_GATE_CAP,
+        prior_sigma=22.0,
+        prior_games=35,
+        continued_from_career=True,
+        legend_trial=persisted_trial,
+    )
+    sess_pass = FastRankSession(
+        opponents=pool,
+        anchors={},
+        directory=tmp_path / "trial_pass",
+        session_id="trial_pass",
+        config=cfg_pass,
+        rng=random.Random(11),
+    )
+    sess_pass.begin()
+    sess_pass._allow_early_stop = False
+
+    for k in range(2):
+        sc = sess_pass.next_game()
+        assert sc is not None and sc.opponent.id == "lv6"
+        pts = (75, 25) if sc.seat == 0 else (25, 75)
+        rec_p = sess_pass.commit_game(
+            sc, scores=pts, trace={"final_scores": list(pts)}, trace_path=tmp_path / f"tp_{k}.json"
+        )
+    assert rec_p.trial_event == "passed"
+    assert rec_p.trial_wins == 3 and rec_p.trial_losses == 2
+    assert rec_p.mu_after >= LEGEND_TRIAL_PASS_MU
+    assert rec_p.tier_after["key"] == "legend"
+    assert sess_pass.legend_trial_state()["active"] is False
+
+    store.set_legend_trial(sess_pass.legend_trial_state(), event=rec_p.trial_event)
+    unlocked = store.update_career_rank(
+        mu=rec_p.mu_after, sigma=rec_p.sigma_after, ci_half_width=40.0, games_played=37, preset="single"
+    )
+    assert {a["id"] for a in unlocked} == {"tier_legend"}
+    assert store.to_dict()["legend_trial"]["passed_count"] == 1
 
 
 def test_robust_student_t_prior_releases_superhuman_and_protects_unlucky(

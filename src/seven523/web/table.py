@@ -1106,6 +1106,7 @@ class TableSession:
                 last_soft_score = float(raw_y) if isinstance(raw_y, (int, float)) else None
                 continued = True
 
+        legend_trial_doc = prof.get("legend_trial") if continued else None
         # Rank mode always draws a fresh random seed; user-supplied seeds are ignored.
         seed = self.rng.randrange(1 << 32)
         config = FastRankConfig.from_preset(
@@ -1121,6 +1122,7 @@ class TableSession:
             window_size=RANK_WINDOW_SIZE,
             shield_cards=shield_cards,
             shield_mode=shield_mode,
+            legend_trial=legend_trial_doc,
         )
         self.mode = "ranking"
         self.show_estimate = False
@@ -2240,6 +2242,10 @@ class _FastRankDriver:
             latest_traj_mu=rec.traj_mu,
             reset_obs=(not session.config.continued_from_career and len(session.records) == 1),
         )
+        table.profile_store.set_legend_trial(
+            session.legend_trial_state(),
+            event=rec.trial_event,
+        )
         shield_settlement = table.profile_store.settle_ranked_shields(
             result=rec.result,
             margin=rec.margin,
@@ -2248,6 +2254,7 @@ class _FastRankDriver:
             mu_after=float(rec.mu_after),
             shield_used=bool(rec.shield_used),
             forfeited=False,
+            in_trial=(rec.trial_event in ("progress", "failed")),
         )
         session.sync_shields(
             shield_cards=int(shield_settlement["cards"]),
@@ -2340,6 +2347,10 @@ class _FastRankDriver:
                 last_soft_score=rec.soft_score,
                 latest_obs=(float(scheduled.opponent.mu), float(rec.soft_score)),
                 reset_obs=(not session.config.continued_from_career and len(session.records) == 1),
+            )
+            table.profile_store.set_legend_trial(
+                session.legend_trial_state(),
+                event=rec.trial_event,
             )
             seen_ids = {a["id"] for a in newly}
             for a in rank_newly:

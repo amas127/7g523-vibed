@@ -1115,6 +1115,50 @@ table.games td { padding: 7px 8px; border-bottom: 1px solid rgba(255, 255, 255, 
 .rank-delta.down { background: var(--red-soft); color: #ffaaa3; border: 1px solid rgba(229, 83, 75, 0.45); }
 .rank-delta.flat { background: rgba(255, 255, 255, 0.08); color: var(--ink-muted); }
 .rank-delta.shield { background: rgba(103, 232, 249, 0.16); color: #8be9fd; border: 1px solid rgba(103, 232, 249, 0.45); }
+.rank-delta.trial { background: rgba(253, 224, 71, 0.16); color: #fde047; border: 1px solid rgba(253, 224, 71, 0.45); }
+.rank-delta.trial-pass { background: linear-gradient(135deg, rgba(253, 224, 71, 0.25), rgba(92, 224, 158, 0.24)); color: #fef08a; border: 1px solid rgba(253, 224, 71, 0.65); }
+.rank-delta.trial-fail { background: rgba(251, 146, 60, 0.16); color: #fdba74; border: 1px solid rgba(251, 146, 60, 0.45); }
+
+.trial-banner {
+  margin: 10px 0 6px; padding: 12px 14px; border-radius: 12px;
+  font-size: 13.5px; line-height: 1.45; display: flex; flex-direction: column; gap: 8px;
+}
+.trial-banner.active {
+  background: linear-gradient(135deg, rgba(253, 224, 71, 0.12), rgba(251, 146, 60, 0.10));
+  border: 1px solid rgba(253, 224, 71, 0.5); color: #fef3c7;
+}
+.trial-banner.passed {
+  background: linear-gradient(135deg, rgba(253, 224, 71, 0.20), rgba(92, 224, 158, 0.18));
+  border: 1px solid rgba(253, 224, 71, 0.72); color: #fef9c3;
+}
+.trial-banner.failed {
+  background: rgba(251, 146, 60, 0.12); border: 1px solid rgba(251, 146, 60, 0.48); color: #fed7aa;
+}
+.trial-lobby-head {
+  display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap;
+}
+.trial-panel-box {
+  padding: 8px 10px; border-radius: 10px; margin-bottom: 6px;
+  background: rgba(253, 224, 71, 0.08); border: 1px solid rgba(253, 224, 71, 0.32);
+  display: flex; flex-direction: column; gap: 6px;
+}
+.trial-pips {
+  display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+}
+.trial-pip {
+  width: 24px; height: 24px; border-radius: 999px;
+  display: inline-flex; align-items: center; justify-content: center;
+  font-size: 12px; font-weight: 800;
+}
+.trial-pip.w {
+  background: rgba(92, 224, 158, 0.24); color: #8cf0bc; border: 1.5px solid #5ce09e;
+}
+.trial-pip.l {
+  background: rgba(229, 83, 75, 0.24); color: #ffaaa3; border: 1.5px solid #e5534b;
+}
+.trial-pip.empty {
+  background: rgba(255, 255, 255, 0.05); border: 1.5px dashed rgba(253, 224, 71, 0.45);
+}
 
 .rank-shield-row {
   margin-top: 12px; padding: 10px 12px; border-radius: 12px;

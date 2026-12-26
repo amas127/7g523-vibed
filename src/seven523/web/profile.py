@@ -25,6 +25,7 @@ from ..placement.fast_rank import (
     COLD_START_MU,
     COLD_START_SIGMA,
     DEFAULT_RANK_SCALE,
+    MASTER_MIN_MU,
     MAX_SHIELD_CARDS,
     PROCESS_NOISE_SIGMA,
     RANK_TIERS,
@@ -32,6 +33,7 @@ from ..placement.fast_rank import (
     SHIELD_MODES,
     SIGMA_FLOOR,
     bravery_gain_for_game,
+    normalize_legend_trial,
     tier_for_mu,
     tier_index_for_mu,
     update_fast_rank,
@@ -165,6 +167,7 @@ def _empty_doc() -> dict[str, Any]:
             "total_earned": 0,
             "total_used": 0,
         },
+        "legend_trial": normalize_legend_trial(None),
     }
 
 
@@ -396,7 +399,11 @@ class ProfileStore:
             raw_sh = raw.get("shields")
             if isinstance(raw_sh, Mapping):
                 cards_v = max(0, min(MAX_SHIELD_CARDS, int(raw_sh.get("cards") or 0)))
-                brav_v = max(0, min(BRAVERY_PER_SHIELD - 1, int(raw_sh.get("bravery") or 0)))
+                brav_v = (
+                    0
+                    if cards_v >= MAX_SHIELD_CARDS
+                    else max(0, min(BRAVERY_PER_SHIELD - 1, int(raw_sh.get("bravery") or 0)))
+                )
                 hi_t = max(0, min(len(RANK_TIERS) - 1, int(raw_sh.get("highest_tier_idx") or 0)))
                 base["shields"] = {
                     "cards": cards_v,
@@ -405,6 +412,7 @@ class ProfileStore:
                     "total_earned": max(0, int(raw_sh.get("total_earned") or 0)),
                     "total_used": max(0, int(raw_sh.get("total_used") or 0)),
                 }
+            base["legend_trial"] = normalize_legend_trial(raw.get("legend_trial"))
             if isinstance(base.get("current_rank"), Mapping) and isinstance(
                 base["current_rank"].get("mu"), (int, float)
             ):
@@ -434,6 +442,17 @@ class ProfileStore:
                 k: v for k, v in (out.get("achievements") or {}).items() if k in _ACH_BY_ID
             }
             out["achievement_catalog"] = list(ACHIEVEMENTS)
+            sh = dict(out.get("shields") or {})
+            sh["cards"] = max(0, min(MAX_SHIELD_CARDS, int(sh.get("cards") or 0)))
+            if sh["cards"] >= MAX_SHIELD_CARDS:
+                sh["bravery"] = 0
+            sh["max_cards"] = MAX_SHIELD_CARDS
+            sh["bravery_target"] = BRAVERY_PER_SHIELD
+            cr = out.get("current_rank")
+            cur_mu = float(cr["mu"]) if isinstance(cr, Mapping) and isinstance(cr.get("mu"), (int, float)) else 0.0
+            sh["master_demotion_only"] = cur_mu >= MASTER_MIN_MU
+            out["shields"] = sh
+            out["legend_trial"] = normalize_legend_trial(out.get("legend_trial"))
             return out
 
     def export_raw(self) -> dict[str, Any]:
@@ -482,15 +501,22 @@ class ProfileStore:
                     base["preferences"] = prefs
                 if isinstance(other_doc.get("shields"), Mapping):
                     raw_sh = other_doc["shields"]
+                    imp_cards = max(0, min(MAX_SHIELD_CARDS, int(raw_sh.get("cards") or 0)))
+                    imp_brav = (
+                        0
+                        if imp_cards >= MAX_SHIELD_CARDS
+                        else max(0, min(BRAVERY_PER_SHIELD - 1, int(raw_sh.get("bravery") or 0)))
+                    )
                     base["shields"] = {
-                        "cards": max(0, min(MAX_SHIELD_CARDS, int(raw_sh.get("cards") or 0))),
-                        "bravery": max(0, min(BRAVERY_PER_SHIELD - 1, int(raw_sh.get("bravery") or 0))),
+                        "cards": imp_cards,
+                        "bravery": imp_brav,
                         "highest_tier_idx": max(
                             0, min(len(RANK_TIERS) - 1, int(raw_sh.get("highest_tier_idx") or 0))
                         ),
                         "total_earned": max(0, int(raw_sh.get("total_earned") or 0)),
                         "total_used": max(0, int(raw_sh.get("total_used") or 0)),
                     }
+                base["legend_trial"] = normalize_legend_trial(other_doc.get("legend_trial"))
                 if isinstance(base.get("current_rank"), Mapping) and isinstance(
                     base["current_rank"].get("mu"), (int, float)
                 ):
@@ -530,6 +556,22 @@ class ProfileStore:
             self._save()
             return self.to_dict()
 
+    def set_legend_trial(
+        self,
+        state: Mapping[str, Any] | None,
+        *,
+        event: str | None = None,
+    ) -> dict[str, Any]:
+        """Persist Bo5 Legend Promotion Trial progress and lifetime attempt/pass counts."""
+        with self._lock:
+            prev = normalize_legend_trial(self._doc.get("legend_trial"))
+            nxt = normalize_legend_trial(state)
+            nxt["attempts"] = prev["attempts"] + (1 if event == "entered" else 0)
+            nxt["passed_count"] = prev["passed_count"] + (1 if event == "passed" else 0)
+            self._doc["legend_trial"] = nxt
+            self._save()
+            return dict(nxt)
+
     def settle_ranked_shields(
         self,
         *,
@@ -540,6 +582,7 @@ class ProfileStore:
         mu_after: float,
         shield_used: bool = False,
         forfeited: bool = False,
+        in_trial: bool = False,
     ) -> dict[str, Any]:
         """Consume a triggered 保护卡 and award bravery points / promotion cards."""
         with self._lock:
@@ -554,7 +597,7 @@ class ProfileStore:
                 }
             )
             cards = max(0, min(MAX_SHIELD_CARDS, int(sh.get("cards") or 0)))
-            bravery = max(0, int(sh.get("bravery") or 0))
+            bravery = 0 if cards >= MAX_SHIELD_CARDS else max(0, int(sh.get("bravery") or 0))
             highest_tier = max(0, int(sh.get("highest_tier_idx") or 0))
             total_earned = max(0, int(sh.get("total_earned") or 0))
             total_used = max(0, int(sh.get("total_used") or 0))
@@ -567,33 +610,36 @@ class ProfileStore:
             shields_earned = 0
             reasons: list[str] = []
             if not forfeited:
-                ranked_streak = int((self._doc.get("stats") or {}).get("ranked_streak") or 0)
-                bravery_gained, reasons = bravery_gain_for_game(
-                    result=result,
-                    margin=margin,
-                    opp_mu=opp_mu,
-                    mu_before=mu_before,
-                    ranked_streak_after=ranked_streak,
-                    forfeited=False,
-                )
-                bravery += bravery_gained
-                while bravery >= BRAVERY_PER_SHIELD and cards < MAX_SHIELD_CARDS:
-                    bravery -= BRAVERY_PER_SHIELD
-                    cards += 1
-                    shields_earned += 1
-                    total_earned += 1
+                # Freeze bravery accumulation while already at MAX_SHIELD_CARDS or inside a Bo5 trial.
+                if cards < MAX_SHIELD_CARDS and not in_trial:
+                    ranked_streak = int((self._doc.get("stats") or {}).get("ranked_streak") or 0)
+                    bravery_gained, reasons = bravery_gain_for_game(
+                        result=result,
+                        margin=margin,
+                        opp_mu=opp_mu,
+                        mu_before=mu_before,
+                        ranked_streak_after=ranked_streak,
+                        forfeited=False,
+                    )
+                    bravery += bravery_gained
+                    while bravery >= BRAVERY_PER_SHIELD and cards < MAX_SHIELD_CARDS:
+                        bravery -= BRAVERY_PER_SHIELD
+                        cards += 1
+                        shields_earned += 1
+                        total_earned += 1
                 if cards >= MAX_SHIELD_CARDS:
-                    bravery = min(bravery, BRAVERY_PER_SHIELD - 1)
+                    bravery = 0
 
-                # One-time career tier promotion gift (Silver or higher).
+                # One-time career tier promotion gift (Silver or higher, on non-loss games only).
                 cur_tier_idx = tier_index_for_mu(float(mu_after))
-                if cur_tier_idx > highest_tier and cur_tier_idx >= 1:
+                if result != "loss" and cur_tier_idx > highest_tier and cur_tier_idx >= 1:
                     highest_tier = cur_tier_idx
                     tier_lbl = str(RANK_TIERS[cur_tier_idx]["label"])
                     if cards < MAX_SHIELD_CARDS:
                         cards += 1
                         shields_earned += 1
                         total_earned += 1
+                        bravery = 0
                         reasons.append(f"首次晋升{tier_lbl} +1保护卡")
 
             self._doc["shields"] = {
@@ -612,6 +658,7 @@ class ProfileStore:
                 "bravery_gained": bravery_gained,
                 "shields_earned": shields_earned,
                 "shield_used": bool(shield_used),
+                "master_demotion_only": float(mu_after) >= MASTER_MIN_MU,
                 "reasons": reasons,
             }
 

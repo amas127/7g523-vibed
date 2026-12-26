@@ -557,10 +557,73 @@ function logLines(snap, limit) {
     .join("");
 }
 
-function shieldModeLabel(mode) {
-  if (mode === "demotion") return "仅掉段保护";
+function shieldModeLabel(mode, masterDemotionOnly = false) {
   if (mode === "off") return "暂不使用";
+  if (mode === "demotion") return "仅掉段保护";
+  if (masterDemotionOnly) return "仅掉段保护·宗师规则";
   return "自动保护";
+}
+
+function trialPipsHTML(wins, losses, history = [], maxGames = 5) {
+  const decided = Array.isArray(history) ? history.filter((x) => x === "W" || x === "L") : [];
+  const slots = [];
+  if (decided.length > 0) {
+    for (let i = 0; i < maxGames; i++) {
+      const ch = decided[i];
+      if (ch === "W") slots.push(`<span class="trial-pip w" title="胜">✓</span>`);
+      else if (ch === "L") slots.push(`<span class="trial-pip l" title="负">✕</span>`);
+      else slots.push(`<span class="trial-pip empty"></span>`);
+    }
+  } else {
+    for (let i = 0; i < maxGames; i++) {
+      if (i < wins) slots.push(`<span class="trial-pip w" title="胜">✓</span>`);
+      else if (i < wins + losses) slots.push(`<span class="trial-pip l" title="负">✕</span>`);
+      else slots.push(`<span class="trial-pip empty"></span>`);
+    }
+  }
+  return `<div class="trial-pips">${slots.join("")}</div>`;
+}
+
+function trialBannerHTML(rec, trial) {
+  const ev = rec && rec.trial_event;
+  if (!ev && !(trial && trial.active)) return "";
+  const w = ev ? Number(rec.trial_wins || 0) : Number((trial && trial.wins) || 0);
+  const l = ev ? Number(rec.trial_losses || 0) : Number((trial && trial.losses) || 0);
+  const hist = ev ? (rec.trial_history || []) : ((trial && trial.history) || []);
+  const target = Number((trial && trial.target_wins) || 3);
+  const maxG = Number((trial && trial.max_games) || 5);
+  if (ev === "passed") {
+    return (
+      `<div class="trial-banner passed">` +
+      `<div>🏆 <b>渡劫成功！晋升 ⚡ 传说牌圣！</b>（${w} 胜 ${l} 负击败 Lv.6 万象宗师）</div>` +
+      trialPipsHTML(w, l, hist, maxG) +
+      `</div>`
+    );
+  }
+  if (ev === "failed") {
+    return (
+      `<div class="trial-banner failed">` +
+      `<div>🔥 <b>传说渡劫未成（${w} 胜 ${l} 负）</b> · 排位分暂退至 255.0，再赢 2–3 局即可再次渡劫！</div>` +
+      trialPipsHTML(w, l, hist, maxG) +
+      `</div>`
+    );
+  }
+  if (ev === "entered") {
+    return (
+      `<div class="trial-banner active">` +
+      `<div>⚡ <b>触发传说渡劫赛！</b> 排位分已达 260 门槛——对阵 <b>Lv.6 万象宗师</b> 五局三胜（Bo${maxG}，渡劫期间不触发保护卡），先胜 ${target} 局即登顶传说牌圣！</div>` +
+      trialPipsHTML(0, 0, [], maxG) +
+      `</div>`
+    );
+  }
+  const need = Math.max(1, target - w);
+  const drawNote = rec && rec.result === "draw" ? "（本局平局不计胜负）" : "";
+  return (
+    `<div class="trial-banner active">` +
+    `<div>⚡ <b>传说渡劫赛（Bo${maxG}）</b>：<b>${w} 胜 ${l} 负</b> · 还差 <b>${need}</b> 胜晋升传说牌圣${drawNote}</div>` +
+    trialPipsHTML(w, l, hist, maxG) +
+    `</div>`
+  );
 }
 
 function shieldBannerHTML(rec, shields) {
@@ -576,23 +639,36 @@ function shieldBannerHTML(rec, shields) {
   const bg = Number(rec.bravery_gained || 0);
   const sh = shields || {};
   const cards = sh.cards != null ? Number(sh.cards) : Number(rec.shields_after || 0);
-  const maxC = Number(sh.max_cards || 3);
+  const maxC = Number(sh.max_cards || 1);
   const brav = sh.bravery != null ? Number(sh.bravery) : null;
   const target = Number(sh.bravery_target || 100);
   const reasons = Array.isArray(rec.shield_reasons) && rec.shield_reasons.length
     ? ` · ${rec.shield_reasons.map((x) => esc(x)).join(" / ")}`
     : "";
   if (bg > 0 || rec.shield_used || Number(rec.shields_earned || 0) > 0) {
+    const bravText = cards >= maxC
+      ? " · 勇者积分 <b>已满（持卡暂停累积）</b>"
+      : (brav != null ? ` · 勇者积分 ${bg > 0 ? `+${bg} → ` : ""}<b>${brav}/${target}</b>` : "");
     parts.push(
-      `<div class="shield-meta">🛡️ 保护卡 <b>${cards}/${maxC}</b>` +
-      (brav != null ? ` · 勇者积分 ${bg > 0 ? `+${bg} → ` : ""}<b>${brav}/${target}</b>` : "") +
-      `${reasons}</div>`
+      `<div class="shield-meta">🛡️ 保护卡 <b>${cards}/${maxC}</b>${bravText}${reasons}</div>`
     );
   }
   return parts.join("");
 }
 
 function formatRecordDelta(r) {
+  if (r && r.trial_event === "passed") {
+    return `<span class="rank-delta trial-pass">⚡ 渡劫成功</span>`;
+  }
+  if (r && r.trial_event === "failed") {
+    return `<span class="rank-delta trial-fail">渡劫未成</span>`;
+  }
+  if (r && r.trial_event === "progress") {
+    return `<span class="rank-delta trial">⚡ 渡劫 ${r.trial_wins}-${r.trial_losses}</span>`;
+  }
+  if (r && r.trial_event === "entered") {
+    return `${formatDeltaBadge(r.delta_mu)} <span class="rank-delta trial">⚡ 渡劫开启</span>`;
+  }
   if (r && r.shield_used) {
     return `<span class="rank-delta shield">🛡️ 免扣</span>`;
   }
@@ -605,9 +681,15 @@ function rankingPanel(snap) {
   const est = rk.estimate || {};
   const tier = est.tier || {};
   const sh = rk.shields || {};
+  const trial = rk.legend_trial || {};
+  const inTrial = Boolean(trial.active);
   const shCards = Number(sh.cards || 0);
-  const shMax = Number(sh.max_cards || 3);
+  const shMax = Number(sh.max_cards || 1);
   const shMode = sh.mode || "auto";
+  const masterOnly = Boolean(sh.master_demotion_only);
+  const shSuffix = inTrial
+    ? " (渡劫禁用)"
+    : (shMode !== "auto" || masterOnly ? ` (${shieldModeLabel(shMode, masterOnly)})` : "");
   const rows = (rk.records || [])
     .slice(-5)
     .map(
@@ -619,13 +701,19 @@ function rankingPanel(snap) {
     .join("");
   return (
     `<section class="panel progress-panel">` +
-    `<h2>排位赛 ${tier.icon ? esc(tier.icon) : ""}</h2>` +
+    `<h2>${inTrial ? "⚡ 传说渡劫赛" : `排位赛 ${tier.icon ? esc(tier.icon) : ""}`}</h2>` +
+    (inTrial
+      ? `<div class="trial-panel-box">` +
+        `<div class="metric"><span>Bo${Number(trial.max_games || 5)} 进度</span><b>${Number(trial.wins || 0)} 胜 ${Number(trial.losses || 0)} 负</b></div>` +
+        trialPipsHTML(Number(trial.wins || 0), Number(trial.losses || 0), trial.history || [], Number(trial.max_games || 5)) +
+        `</div>`
+      : "") +
     (rk.use_prior === false ? `<div class="metric"><span>计分模式</span><b>仅看得分</b></div>` : "") +
     `<div class="metric"><span>当前段位</span><b style="color:${esc(tier.color || "#ffe28a")}">${esc(tier.label || "定级中")}</b></div>` +
     `<div class="metric"><span>排位分</span><b>${fmt(est.mu)}</b></div>` +
-    `<div class="metric"><span>🛡️ 保护卡</span><b>${shCards}/${shMax}${shMode !== "auto" ? ` (${shieldModeLabel(shMode)})` : ""}</b></div>` +
-    `<div class="bar"><i style="width:${Number(tier.progress_pct || 0)}%"></i></div>` +
-    (rows ? `<div class="record-list">${rows}</div>` : `<small>本局结束后自动更新并保存排位分。</small>`) +
+    `<div class="metric"><span>🛡️ 保护卡</span><b>${shCards}/${shMax}${shSuffix}</b></div>` +
+    (inTrial ? "" : `<div class="bar"><i style="width:${Number(tier.progress_pct || 0)}%"></i></div>`) +
+    (rows ? `<div class="record-list">${rows}</div>` : `<small>${inTrial ? `对阵 Lv.6 万象宗师，先胜 ${Number(trial.target_wins || 3)} 局晋升传说牌圣。` : "本局结束后自动更新并保存排位分。"}</small>`) +
     `</section>`
   );
 }
@@ -1365,6 +1453,15 @@ function renderPlaceSetup() {
   const prof = S.profile;
   const cr = prof && prof.current_rank;
 
+  const sh = (prof && prof.shields) || {};
+  const shCards = Number(sh.cards || 0);
+  const shMax = Number(sh.max_cards || 1);
+  const shBrav = Number(sh.bravery || 0);
+  const shTarget = Number(sh.bravery_target || 100);
+  const masterDemotionOnly = Boolean(sh.master_demotion_only);
+  const trial = (prof && prof.legend_trial) || {};
+  const trialActive = Boolean(trial.active && cr && s.rankContinue);
+
   const rankAdvBody =
     (cr
       ? `<div class="field"><label>排位进度</label><div class="seg">` +
@@ -1377,7 +1474,7 @@ function renderPlaceSetup() {
     `<button data-shield-mode="auto" class="${s.shieldMode === "auto" ? "on" : ""}">自动保护</button>` +
     `<button data-shield-mode="demotion" class="${s.shieldMode === "demotion" ? "on" : ""}">仅掉段保护</button>` +
     `<button data-shield-mode="off" class="${s.shieldMode === "off" ? "on" : ""}">暂不使用</button>` +
-    `</div><small>胜局/连胜/越级/首次升段累积勇者积分，满 100 自动兑换 1 张（最多持有 3 张）；中途退出不触发保护。</small></div>` +
+    `</div><small>胜局/连胜/越级/首次升段累积勇者积分，满 ${shTarget} 自动兑换 1 张（每账号最多持有 ${shMax} 张，持卡期间暂停累积）；至尊宗师以上仅生效掉段保护；达到 260 分触发五局三胜传说渡劫赛（渡劫与中途退出不触发保护）。</small></div>` +
     `<div class="field"><label>轨迹先验</label>` +
     `<div class="seg">` +
     `<button data-prior="1" class="${s.usePrior ? "on" : ""}" ${prior ? "" : "disabled"}>开启（推荐）</button>` +
@@ -1388,17 +1485,26 @@ function renderPlaceSetup() {
         : "已开启仅看得分：关闭轨迹先验与牌运修正，仅按对局胜负与分差计算排位分。"
     }</small></div>`;
 
-  const sh = (prof && prof.shields) || {};
-  const shCards = Number(sh.cards || 0);
-  const shBrav = Number(sh.bravery || 0);
+  const shieldFull = shCards >= shMax;
   const shieldLobbyHTML =
     `<div class="rank-shield-row">` +
     `<div class="rank-shield-head">` +
-    `<span>🛡️ 排位保护卡 <b>${shCards}/3</b> <small class="muted-cell">(${shieldModeLabel(s.shieldMode)})</small></span>` +
-    `<span class="muted-cell">勇者积分 <b>${shBrav}/100</b></span>` +
+    `<span>🛡️ 排位保护卡 <b>${shCards}/${shMax}</b> <small class="muted-cell">(${shieldModeLabel(s.shieldMode, masterDemotionOnly)})</small></span>` +
+    (shieldFull
+      ? `<span class="muted-cell">勇者积分 <b>已满（暂停累积）</b></span>`
+      : `<span class="muted-cell">勇者积分 <b>${shBrav}/${shTarget}</b></span>`) +
     `</div>` +
-    `<div class="bar bar-shield"><i style="width:${Math.min(100, shBrav)}%"></i></div>` +
+    `<div class="bar bar-shield"><i style="width:${shieldFull ? 100 : Math.min(100, Math.round((shBrav / Math.max(1, shTarget)) * 100))}%"></i></div>` +
     `</div>`;
+
+  const trialLobbyHTML = trialActive
+    ? `<div class="trial-banner active" style="margin-top:12px">` +
+      `<div class="trial-lobby-head"><span>⚡ <b>传说渡劫赛进行中（Bo${Number(trial.max_games || 5)}）</b></span>` +
+      `<span><b>${Number(trial.wins || 0)} 胜 ${Number(trial.losses || 0)} 负</b> · 对阵 Lv.6 万象宗师</span></div>` +
+      trialPipsHTML(Number(trial.wins || 0), Number(trial.losses || 0), trial.history || [], Number(trial.max_games || 5)) +
+      `<small class="muted-cell">先胜 ${Number(trial.target_wins || 3)} 局晋升 ⚡ 传说牌圣；先负 ${Number(trial.target_wins || 3)} 局暂退至 255 分（渡劫期间不触发保护卡）。</small>` +
+      `</div>`
+    : "";
 
   const tier = (cr && cr.tier) || {};
   const stats = (prof && prof.stats) || {};
@@ -1453,9 +1559,10 @@ function renderPlaceSetup() {
     topNav("排位赛", true) +
     `<div class="setup-card">` +
     lobbyHTML +
+    trialLobbyHTML +
     shieldLobbyHTML +
     `<button class="btn lg primary btn-block" data-nav="start_ranking" ${S.busy ? "disabled" : ""} style="margin-top:18px">` +
-    `${cr && !s.rankContinue ? "重新定级" : "开始排位"}</button>` +
+    `${cr && !s.rankContinue ? "重新定级" : (trialActive ? `继续传说渡劫赛 (${Number(trial.wins || 0)}-${Number(trial.losses || 0)})` : "开始排位")}</button>` +
     (!s.usePrior ? `<p class="result-meta" style="margin:8px 0 0;text-align:center">当前模式：仅看得分（已忽略轨迹先验与牌运修正）</p>` : "") +
     advToggleHTML("rank", "高级选项", rankAdvBody) +
     `</div>` +
@@ -1537,6 +1644,7 @@ function renderRankingRound() {
     `<div class="screen"><div class="wrap"><div class="result-card">` +
     `<div class="big-outcome ${last.result === "win" ? "win" : last.result === "loss" ? "loss" : ""}">第 ${(last.index || 0) + 1}/${rk.games_total} 局 · ${label} ${formatRecordDelta(last)}</div>` +
     `<div class="scores"><div>你 <b>${(last.scores || [])[last.seat]}</b></div><div>${esc(oppLabel(last.opponent_id))} <b>${(last.scores || [])[1 - last.seat]}</b></div></div>` +
+    trialBannerHTML(last, rk.legend_trial) +
     shieldBannerHTML(last, rk.shields) +
     unlockBannerHTML(snap.newly_unlocked) +
     `<div class="rank-hero">` +
@@ -1616,11 +1724,16 @@ function renderRankingSummary() {
     `<span class="badge">最近档 ${esc(oppLabel(nearest.id) || "—")} (${fmt(nearest.mu)})</span>` +
     (peakMu != null ? `<span class="badge sky">历史峰值 μ ${fmt(peakMu)}</span>` : "") +
     `</div></div></div>` +
+    trialBannerHTML(lastRec, report.legend_trial || rk.legend_trial) +
     shieldBannerHTML(lastRec, report.shields || rk.shields) +
     unlockBannerHTML(snap.newly_unlocked) +
     `<table class="games"><thead><tr><th>局</th><th>对手</th><th>比分</th><th>结果</th><th>分数轨迹</th></tr></thead><tbody>${rows}</tbody></table>` +
     `<div class="actions">` +
-    `<button class="btn lg primary" data-nav="extend-ranking" ${S.busy ? "disabled" : ""}>再来一局</button>` +
+    `<button class="btn lg primary" data-nav="extend-ranking" ${S.busy ? "disabled" : ""}>${
+      (report.legend_trial && report.legend_trial.active)
+        ? `继续渡劫赛 (${Number(report.legend_trial.wins || 0)}-${Number(report.legend_trial.losses || 0)})`
+        : "再来一局"
+    }</button>` +
     (snap.trace_path
       ? `<button class="btn lg" data-replay-path="${esc(snap.trace_path)}">复盘回放</button>`
       : "") +
