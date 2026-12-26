@@ -989,7 +989,7 @@ def test_http_ranking_merged_pool_smoke(tmp_path, monkeypatch):
     table = _table(
         tmp_path,
         opponents=(
-            Opponent("random", 0.0, anchor=True),
+            Opponent("random", 0.0, spec="random", anchor=True),
             Opponent("search_leafq", 260.0309697237381, 3.855022421173465, RATED_SPEC),
         ),
         policy_factory=factory,
