@@ -455,6 +455,11 @@ def _open_native_window(
         wv_dir.mkdir(parents=True, exist_ok=True)
         os.environ.setdefault("WEBVIEW2_USER_DATA_FOLDER", str(wv_dir))
 
+    try:
+        webview.settings["ALLOW_DOWNLOADS"] = True
+    except Exception:
+        pass
+
     window = webview.create_window(
         APP_TITLE,
         url,

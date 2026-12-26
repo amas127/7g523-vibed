@@ -50,10 +50,12 @@ const S = {
   showRules: false,
   rulesTab: "basics", // basics | combos | flow | controls
   poster: null, // { dataUrl, filename }
+  legendPassedModal: null, // { wins, losses, history, maxGames, mu, oppName }
   activeCallout: null, // { kind, title, detail, id }
   lastHighlightSeq: 0,
   lastMatchPointKey: "",
   lastSweepKey: "",
+  lastTrialPassedKey: "",
   careerTab: "achievements", // achievements | ranks | stats
   traceFilter: "all", // all | ranking | free
   traceSort: "desc", // desc | asc
@@ -108,10 +110,38 @@ function loadLocalProfile() {
   }
 }
 
+function syncActiveAccountFromProfile(prof) {
+  if (!prof || typeof prof !== "object" || !S.accountState) return;
+  const activeName = S.accountState.active_account;
+  if (!activeName) return;
+  const stats = prof.stats || {};
+  const achCount = prof.achievements ? Object.keys(prof.achievements).length : 0;
+  const patch = {
+    current_rank: prof.current_rank || null,
+    peak_mu: prof.peak_mu != null ? prof.peak_mu : null,
+    games_played: Number(stats.games_played || 0),
+    wins: Number(stats.wins || 0),
+    losses: Number(stats.losses || 0),
+    best_streak: Number(stats.best_streak || 0),
+    achievements_count: achCount,
+  };
+  if (S.accountState.current && S.accountState.current.username === activeName) {
+    Object.assign(S.accountState.current, patch);
+  }
+  if (Array.isArray(S.accountState.accounts)) {
+    for (const a of S.accountState.accounts) {
+      if (a && (a.active || a.username === activeName)) {
+        Object.assign(a, patch);
+      }
+    }
+  }
+}
+
 function saveLocalProfile(prof) {
   if (!prof || typeof prof !== "object") return;
   S.profile = prof;
   S.setup.playerNameDraft = prof.player_name || "";
+  syncActiveAccountFromProfile(prof);
   try {
     window.localStorage.setItem(profileStorageKey(), JSON.stringify(prof));
   } catch (_err) {
@@ -1591,6 +1621,26 @@ function renderCalloutOverlay() {
   );
 }
 
+function renderLegendPassedModal() {
+  const m = S.legendPassedModal;
+  if (!m) return "";
+  return (
+    `<div class="modal-backdrop" data-close-legend-modal="1">` +
+    `<div class="modal-card legend-pass-modal" role="dialog" aria-modal="true" aria-label="渡劫成功">` +
+    `<div class="legend-pass-crest">⚡</div>` +
+    `<div class="legend-pass-kicker">LEGEND ASCENDED</div>` +
+    `<h2 class="legend-pass-title">渡劫成功 · 传说牌圣！</h2>` +
+    `<p class="legend-pass-sub">以 <b>${m.wins} 胜 ${m.losses} 负</b> 力克 <b>${esc(m.oppName || "Lv.6 万象宗师")}</b>，正式登顶最高段位！</p>` +
+    `<div style="display:flex;justify-content:center;margin:10px 0 14px">${trialPipsHTML(m.wins, m.losses, m.history, m.maxGames)}</div>` +
+    `<div class="legend-pass-mu">当前排位分 μ <b>${fmt(m.mu)}</b></div>` +
+    `<div class="actions" style="margin-top:18px;justify-content:center">` +
+    `<button class="btn lg primary" data-nav="legend-modal-poster">🖼️ 生成传说海报</button>` +
+    `<button class="btn lg ghost" data-nav="close-legend-modal">收下荣耀 <span class="kbd">Esc</span></button>` +
+    `</div>` +
+    `</div></div>`
+  );
+}
+
 function renderPosterModal() {
   const p = S.poster;
   if (!p) return "";
@@ -2772,6 +2822,7 @@ function render() {
     screenHTML() +
     renderCalloutOverlay() +
     renderRulesModal() +
+    renderLegendPassedModal() +
     renderPosterModal() +
     (S.busy ? `<div class="busy"><div class="busy-pill"><span class="spinner"></span>对手思考中…</div></div>` : "");
   applyHighlight();
@@ -3008,6 +3059,28 @@ function checkSnapshotCallouts(snap) {
   if (!snap) return;
   const phase = snap.phase;
 
+  // 0. Bo5 Legend Promotion Trial PASSED -> celebratory modal popup!
+  const rk = snap.ranking;
+  if ((phase === "round_over" || phase === "session_over") && rk) {
+    const recs = (rk.report && rk.report.records) || rk.records || [];
+    const last = recs[recs.length - 1];
+    if (last && last.trial_event === "passed") {
+      const passKey = `pass:${rk.session_id || ""}:${last.index}:${last.seed}`;
+      if (passKey !== S.lastTrialPassedKey) {
+        S.lastTrialPassedKey = passKey;
+        const tr = (rk.report && rk.report.legend_trial) || rk.legend_trial || {};
+        S.legendPassedModal = {
+          wins: Number(last.trial_wins || 3),
+          losses: Number(last.trial_losses || 0),
+          history: Array.isArray(last.trial_history) ? last.trial_history : [],
+          maxGames: Number(tr.max_games || 5),
+          mu: Number(last.mu_after != null ? last.mu_after : 262.0),
+          oppName: oppLabel(last.opponent_id || "lv6"),
+        };
+      }
+    }
+  }
+
   // 1. Live engine highlights (counter_bomb > big_dig > big_bomb).
   const hls = Array.isArray(snap.highlights) ? snap.highlights : [];
   const fresh = hls.filter((h) => Number(h.seq || 0) > S.lastHighlightSeq);
@@ -3022,7 +3095,6 @@ function checkSnapshotCallouts(snap) {
   }
 
   // 2. Bo5 Legend Promotion Trial match point banner on game start.
-  const rk = snap.ranking;
   if (phase === "human" && rk && rk.legend_trial && rk.legend_trial.active) {
     const tr = rk.legend_trial;
     const w = Number(tr.wins || 0);
@@ -3197,6 +3269,7 @@ function buildBattlePosterData() {
 }
 
 function openBattlePoster() {
+  try {
   const d = buildBattlePosterData();
   const W = 900;
   const H = 1200;
@@ -3417,20 +3490,43 @@ function openBattlePoster() {
   ctx.fillText("7鬼523 · AI 排位对弈战报", W / 2, H - 82);
 
   const dataUrl = canvas.toDataURL("image/png");
+  const now = new Date();
   const stamp = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, "0")}${String(now.getDate()).padStart(2, "0")}-${String(now.getHours()).padStart(2, "0")}${String(now.getMinutes()).padStart(2, "0")}`;
   S.poster = { dataUrl, filename: `7g523-poster-${stamp}.png` };
   render();
+  } catch (err) {
+    toast(`生成战绩海报失败：${err && err.message ? err.message : err}`);
+  }
 }
 
-function downloadBattlePoster() {
+async function downloadBattlePoster() {
   if (!S.poster) return;
-  const a = document.createElement("a");
-  a.href = S.poster.dataUrl;
-  a.download = S.poster.filename || "7g523-poster.png";
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  toast("战绩海报已保存");
+  const filename = S.poster.filename || "7g523-poster.png";
+  // 1. Trigger standard browser download (works in browsers & WebView2 with ALLOW_DOWNLOADS).
+  try {
+    const a = document.createElement("a");
+    a.href = S.poster.dataUrl;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  } catch (_err) {
+    /* ignore */
+  }
+  // 2. Also persist via local server so desktop webview users always get a real file on disk.
+  try {
+    const res = await api("/api/poster/save", {
+      data_url: S.poster.dataUrl,
+      filename,
+    });
+    if (res && res.path) {
+      toast(`战绩海报已保存：${res.path}`, true);
+      return;
+    }
+  } catch (_err) {
+    /* fall back to generic message if browser download succeeded */
+  }
+  toast("战绩海报已保存", true);
 }
 
 async function copyBattlePoster() {
@@ -3452,6 +3548,7 @@ function apply(snap) {
   if (!snap) return;
   stopReplayAuto();
   S.snap = snap;
+  if (snap.account_state) S.accountState = snap.account_state;
   if (snap.profile) saveLocalProfile(snap.profile);
   S.pendingSuit = null;
   S.hoverAction = null;
@@ -3798,6 +3895,11 @@ function bindEvents() {
       render();
       return;
     }
+    if (event.target.hasAttribute && event.target.hasAttribute("data-close-legend-modal")) {
+      S.legendPassedModal = null;
+      render();
+      return;
+    }
     const cardEl = event.target.closest("[data-card]");
     if (cardEl && cardEl.closest(".hand") && !cardEl.closest("[data-play]")) {
       const label = cardEl.dataset.card;
@@ -4055,6 +4157,7 @@ function bindEvents() {
     if (event.key === "Escape") {
       if (S.showRules) { S.showRules = false; render(); return; }
       if (S.poster) { S.poster = null; render(); return; }
+      if (S.legendPassedModal) { S.legendPassedModal = null; render(); return; }
       if (S.screen === "replay") { closeReplay(); return; }
       if (S.pendingSuit) { S.pendingSuit = null; render(); return; }
       if (S.selected.length) { S.selected = []; render(); return; }
@@ -4191,6 +4294,14 @@ function onNav(nav) {
     case "account":
       S.screen = "account";
       render();
+      api("/api/accounts")
+        .then((st) => {
+          if (st && Array.isArray(st.accounts)) {
+            S.accountState = st;
+            if (S.screen === "account") render();
+          }
+        })
+        .catch(() => {});
       break;
     case "account-submit":
       accountSubmit();
@@ -4245,6 +4356,14 @@ function onNav(nav) {
     case "close-poster":
       S.poster = null;
       render();
+      break;
+    case "close-legend-modal":
+      S.legendPassedModal = null;
+      render();
+      break;
+    case "legend-modal-poster":
+      S.legendPassedModal = null;
+      openBattlePoster();
       break;
     case "save-player-name":
       savePlayerName();

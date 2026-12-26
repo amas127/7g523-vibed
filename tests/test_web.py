@@ -2258,3 +2258,44 @@ def test_career_records_shared_across_accounts(tmp_path: Path) -> None:
     assert len(out_guest["profile"]["career_records"]) == 3
 
 
+def test_snapshot_refreshes_account_rank_and_save_poster(tmp_path: Path) -> None:
+    import base64
+    from seven523.web.table import WebError
+
+    table = _table(tmp_path)
+    table.account_register({"username": "PosterUser", "password": "", "import_guest": False})
+
+    # Complete one ranked game and verify snapshot()["account_state"] updates immediately.
+    table.start({"mode": "ranking", "preset": "single", "games": 1, "use_prior": False})
+    while table.phase == "human":
+        _first_legal(table)
+    assert table.phase == "session_over"
+    snap = table.snapshot()
+    acct_state = snap["account_state"]
+    assert acct_state["active_account"] == "PosterUser"
+    me = next(a for a in acct_state["accounts"] if a["username"] == "PosterUser")
+    assert me["current_rank"] is not None
+    assert me["current_rank"]["mu"] == pytest.approx(snap["profile"]["current_rank"]["mu"])
+    assert me["current_rank"]["tier"]["key"] == snap["profile"]["current_rank"]["tier"]["key"]
+    assert me["games_played"] == 1
+
+    # Valid PNG poster saves cleanly to <data_dir>/posters/ with sanitized filename.
+    png_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+    data_url = "data:image/png;base64," + base64.b64encode(png_bytes).decode("ascii")
+    res = table.save_poster({"data_url": data_url, "filename": "../my poster!.png"})
+    assert res["saved"] is True
+    saved_path = Path(res["path"])
+    assert saved_path.is_file()
+    assert saved_path.parent == tmp_path / "posters"
+    assert saved_path.read_bytes() == png_bytes
+
+    # Non-PNG payloads are rejected.
+    with pytest.raises(WebError):
+        table.save_poster({"data_url": "data:text/plain;base64,aGVsbG8=", "filename": "x.png"})
+    with pytest.raises(WebError):
+        table.save_poster(
+            {"data_url": "data:image/png;base64," + base64.b64encode(b"not-a-png-file-payload").decode("ascii")}
+        )
+
+
+

@@ -161,6 +161,9 @@ class Handler(BaseHTTPRequestHandler):
             elif route == "/api/replay":
                 self.send_json(table.load_replay(body))
                 return
+            elif route == "/api/poster/save":
+                self.send_json(table.save_poster(body))
+                return
             elif route == "/api/quit":
                 table.quit_session(reason=str(body.get("reason") or "quit"))
             else:

@@ -1250,6 +1250,35 @@ table.games td { padding: 7px 8px; border-bottom: 1px solid rgba(255, 255, 255, 
   box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
 }
 
+.legend-pass-modal {
+  max-width: 460px; width: min(92vw, 460px); text-align: center;
+  padding: 28px 24px 24px;
+  background: radial-gradient(circle at 50% 0%, rgba(253, 224, 71, 0.22), rgba(10, 36, 26, 0.97) 62%);
+  border: 1.5px solid rgba(253, 224, 71, 0.72);
+  box-shadow: 0 18px 50px rgba(0, 0, 0, 0.58), 0 0 36px rgba(253, 224, 71, 0.22);
+  animation: sweep-pop 0.36s cubic-bezier(0.2, 0.9, 0.2, 1.15);
+}
+.legend-pass-crest {
+  font-size: 56px; line-height: 1; margin-bottom: 6px;
+  filter: drop-shadow(0 0 18px rgba(253, 224, 71, 0.7));
+}
+.legend-pass-kicker {
+  font-size: 11px; font-weight: 800; letter-spacing: 2.4px; color: rgba(253, 224, 71, 0.78);
+  margin-bottom: 6px;
+}
+.legend-pass-title {
+  margin: 0 0 10px; font-size: 26px; font-weight: 900; color: #fef08a;
+}
+.legend-pass-sub {
+  margin: 0; font-size: 14.5px; color: rgba(240, 248, 244, 0.9); line-height: 1.5;
+}
+.legend-pass-mu {
+  display: inline-flex; align-items: baseline; gap: 6px; padding: 6px 14px; border-radius: 999px;
+  background: rgba(253, 224, 71, 0.14); border: 1px solid rgba(253, 224, 71, 0.45);
+  color: #fef9c3; font-size: 14px;
+}
+.legend-pass-mu b { font-size: 18px; color: #fde047; font-variant-numeric: tabular-nums; }
+
 /* -- Mahjong Soul-style ranked trend chart & match log filters --------------- */
 .stats-section-head {
   display: flex; justify-content: space-between; align-items: baseline; gap: 10px; flex-wrap: wrap;

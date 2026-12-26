@@ -2014,6 +2014,33 @@ class TableSession:
             progress["report"] = self.report
         return progress
 
+    def save_poster(self, request: Mapping[str, Any]) -> dict[str, Any]:
+        """Save a client-rendered PNG battle poster into ``<data_dir>/posters/``."""
+        import base64
+        import re
+
+        data_url = str(request.get("data_url") or "")
+        prefix = "data:image/png;base64,"
+        if not data_url.startswith(prefix):
+            raise WebError("无效的海报图片数据（需要 PNG data URL）")
+        try:
+            raw = base64.b64decode(data_url[len(prefix) :], validate=True)
+        except Exception as exc:
+            raise WebError(f"海报图片解码失败：{exc}") from exc
+        if len(raw) < 16 or len(raw) > 8 * 1024 * 1024 or not raw.startswith(b"\x89PNG\r\n\x1a\n"):
+            raise WebError("无效的 PNG 海报内容")
+        raw_name = Path(str(request.get("filename") or "7g523-poster.png")).name
+        safe_name = re.sub(r"[^A-Za-z0-9._-]+", "-", raw_name).strip(".-") or "7g523-poster"
+        if not safe_name.lower().endswith(".png"):
+            safe_name += ".png"
+        posters_dir = self.web_config.profile_path.parent / "posters"
+        posters_dir.mkdir(parents=True, exist_ok=True)
+        out_path = posters_dir / safe_name
+        tmp = out_path.with_suffix(".tmp")
+        tmp.write_bytes(raw)
+        tmp.replace(out_path)
+        return {"saved": True, "filename": safe_name, "path": str(out_path)}
+
     def snapshot(self) -> dict[str, Any]:
         """Everything the page needs to render the current state."""
         with self.lock:
@@ -2070,7 +2097,9 @@ class TableSession:
                 "game_feats": dict(self.game_feats),
                 "ranking": self.ranking_progress(),
                 "profile": self._profile_with_career_records(),
-                "account": self.account_manager.state_dict()["current"],
+                **(
+                    lambda st: {"account": st["current"], "account_state": st}
+                )(self.account_manager.state_dict()),
                 "newly_unlocked": list(self.newly_unlocked),
                 "result": self.result,
                 "trace_path": self.trace_path,
