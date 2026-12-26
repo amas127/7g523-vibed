@@ -371,10 +371,29 @@ def test_select_fast_opponent_prefers_closer_allows_nearby_mismatch() -> None:
     # Nearby misaligned opponents remain genuinely possible.
     assert counts["lv5"] > 200
     assert counts["lv6"] > 80
-    assert counts["lv3"] > 30
-    # Very distant rungs are effectively excluded.
+    assert counts["lv3"] > 20
+    # Very distant rungs are effectively excluded (tight Gaussian kernel).
     assert counts["lv1"] == 0
-    assert counts["lv2"] < 25
+    assert counts["lv2"] == 0
+
+    # Real refitted ladder check: no Lv.6 whiplash at mu=189 and no Lv.3 drop at mu=234.
+    real_ladder = (
+        Opponent("lv1", 81.4, spec="random"),
+        Opponent("lv2", 142.0, spec="random"),
+        Opponent("lv3", 188.9, spec="random"),
+        Opponent("lv4", 230.4, spec="random"),
+        Opponent("lv5", 248.0, spec="random"),
+        Opponent("lv6", 256.7, spec="random"),
+    )
+    c189: dict[str, int] = {o.id: 0 for o in real_ladder}
+    c234: dict[str, int] = {o.id: 0 for o in real_ladder}
+    for _ in range(1000):
+        c189[select_fast_opponent(189.0, 28.0, real_ladder, ["lv3"], last_soft_score=0.85, rng=rng).id] += 1
+        c234[select_fast_opponent(234.0, 25.0, real_ladder, ["lv4"], last_soft_score=0.15, rng=rng).id] += 1
+    assert c189["lv6"] == 0
+    assert c189["lv5"] <= 5
+    assert c234["lv3"] <= 20
+    assert c234["lv4"] > c234["lv5"] > c234["lv6"]
 
 
 def test_fast_rank_smooth_aging_forgets_old_history(tmp_path: Path) -> None:
@@ -749,8 +768,8 @@ def test_newcomer_game1_not_overrated() -> None:
 
 
 def test_rank_protection_card_modes_earning_and_anti_exploit(tmp_path: Path) -> None:
-    # 1. Auto mode shields a completed loss once career_games >= 1.
-    def _run_loss(name: str, *, prior_mu: float, prior_games: int, cards: int, mode: str, forfeited: bool = False):
+    # 1. Rank Protection Card triggers strictly on tier demotion across ALL tiers.
+    def _run_loss(name: str, *, prior_mu: float, prior_games: int, cards: int, forfeited: bool = False):
         cfg = FastRankConfig.from_preset(
             "single",
             prior_mu=prior_mu,
@@ -758,7 +777,6 @@ def test_rank_protection_card_modes_earning_and_anti_exploit(tmp_path: Path) -> 
             prior_games=prior_games,
             continued_from_career=(prior_games > 0),
             shield_cards=cards,
-            shield_mode=mode,
         )
         sess = FastRankSession(
             opponents=(Opponent("lv5", 248.0, spec="random"),),
@@ -782,47 +800,43 @@ def test_rank_protection_card_modes_earning_and_anti_exploit(tmp_path: Path) -> 
 
     assert MAX_SHIELD_CARDS == 1
 
-    # Auto mode below Master (e.g. Diamond 225) shields a non-demotion loss
-    # (cards input > 1 is clamped to MAX_SHIELD_CARDS = 1).
-    rec_auto_below = _run_loss("auto_below", prior_mu=225.0, prior_games=10, cards=3, mode="auto")
-    assert rec_auto_below.shield_used is True
-    assert rec_auto_below.mu_after == pytest.approx(225.0)
-    assert rec_auto_below.delta_mu == pytest.approx(0.0)
-    assert rec_auto_below.unprotected_delta_mu < -2.0
-    assert rec_auto_below.shields_after == 0
+    # Non-demotion losses NEVER consume the protection card (even below Master, e.g. Diamond 225).
+    rec_diamond_safe = _run_loss("diamond_safe", prior_mu=225.0, prior_games=10, cards=3)
+    assert rec_diamond_safe.shield_used is False
+    assert rec_diamond_safe.mu_after < 225.0
+    assert rec_diamond_safe.shields_after == 1  # clamped to MAX_SHIELD_CARDS
 
-    # At Master+ (mu_before >= 240.0), auto mode switches to DEMOTION-ONLY:
-    # a non-demotion loss at 250 -> ~247 saves the card, while a demotion loss
-    # at 240.5 -> ~237 (Master -> Diamond) or 261 -> ~258 (Legend -> Master) triggers it.
-    rec_auto_master_safe = _run_loss("auto_master_safe", prior_mu=250.0, prior_games=10, cards=1, mode="auto")
-    assert rec_auto_master_safe.shield_used is False
-    assert rec_auto_master_safe.mu_after < 250.0
-    assert rec_auto_master_safe.shields_after == 1
+    rec_master_safe = _run_loss("master_safe", prior_mu=250.0, prior_games=10, cards=1)
+    assert rec_master_safe.shield_used is False
+    assert rec_master_safe.mu_after < 250.0
+    assert rec_master_safe.shields_after == 1
 
-    rec_auto_master_drop = _run_loss("auto_master_drop", prior_mu=240.5, prior_games=10, cards=1, mode="auto")
-    assert rec_auto_master_drop.shield_used is True
-    assert rec_auto_master_drop.mu_after == pytest.approx(240.5)
-    assert rec_auto_master_drop.shields_after == 0
+    # Demotion losses DO trigger the card across tiers (Diamond->Platinum, Master->Diamond, Legend->Master).
+    rec_diamond_drop = _run_loss("diamond_drop", prior_mu=216.0, prior_games=10, cards=1)
+    assert rec_diamond_drop.shield_used is True
+    assert rec_diamond_drop.mu_after == pytest.approx(216.0)
+    assert rec_diamond_drop.delta_mu == pytest.approx(0.0)
+    assert rec_diamond_drop.unprotected_delta_mu < -2.0
+    assert rec_diamond_drop.shields_after == 0
 
-    rec_dem_drop = _run_loss("dem_drop", prior_mu=261.0, prior_games=10, cards=1, mode="demotion")
-    assert rec_dem_drop.shield_used is True
-    assert rec_dem_drop.mu_after == pytest.approx(261.0)
-    assert rec_dem_drop.shields_after == 0
+    rec_master_drop = _run_loss("master_drop", prior_mu=240.5, prior_games=10, cards=1)
+    assert rec_master_drop.shield_used is True
+    assert rec_master_drop.mu_after == pytest.approx(240.5)
+    assert rec_master_drop.shields_after == 0
 
-    # Off mode never uses a card.
-    rec_off = _run_loss("off", prior_mu=261.0, prior_games=10, cards=1, mode="off")
-    assert rec_off.shield_used is False
-    assert rec_off.mu_after < 261.0
-    assert rec_off.shields_after == 1
+    rec_legend_drop = _run_loss("legend_drop", prior_mu=261.0, prior_games=10, cards=1)
+    assert rec_legend_drop.shield_used is True
+    assert rec_legend_drop.mu_after == pytest.approx(261.0)
+    assert rec_legend_drop.shields_after == 0
 
     # Forfeit NEVER triggers a protection card (anti-rage-quit).
-    rec_forf = _run_loss("forf", prior_mu=261.0, prior_games=10, cards=1, mode="auto", forfeited=True)
+    rec_forf = _run_loss("forf", prior_mu=261.0, prior_games=10, cards=1, forfeited=True)
     assert rec_forf.shield_used is False
     assert rec_forf.mu_after < 261.0
     assert rec_forf.shields_after == 1
 
     # Game 1 (career_games == 0) never triggers a shield.
-    rec_g0 = _run_loss("g0", prior_mu=COLD_START_MU, prior_games=0, cards=1, mode="auto")
+    rec_g0 = _run_loss("g0", prior_mu=COLD_START_MU, prior_games=0, cards=1)
     assert rec_g0.shield_used is False
     assert rec_g0.mu_after < COLD_START_MU
 
@@ -843,10 +857,9 @@ def test_rank_protection_card_modes_earning_and_anti_exploit(tmp_path: Path) -> 
 
     # 3. ProfileStore settlement: bravery freezes at 0 while holding MAX_SHIELD_CARDS (1).
     store = ProfileStore(tmp_path / "shield_prof.json")
-    store.set_preferences(shield_mode="demotion")
     reloaded = ProfileStore(tmp_path / "shield_prof.json").to_dict()
-    assert reloaded["preferences"]["shield_mode"] == "demotion"
     assert reloaded["shields"]["max_cards"] == 1
+    assert reloaded["shields"]["mode"] == "demotion"
 
     # First promotion to Gold grants +1 card AND freezes bravery at 0 while at cap.
     s1 = store.settle_ranked_shields(
@@ -903,6 +916,36 @@ def test_legend_bo5_promotion_trial_lifecycle(tmp_path: Path) -> None:
     )
     store = ProfileStore(tmp_path / "trial_prof.json")
 
+    # 0. Gate snap mercy: winning into [259.5, 260.0) immediately enters Bo5 trial
+    #    (no more 259.7/259.8 teasing), while a loss landing in [259.5, 260.0) does NOT.
+    cfg_snap = FastRankConfig.from_preset(
+        "single",
+        games=4,
+        prior_mu=258.4,
+        prior_sigma=22.0,
+        prior_games=25,
+        continued_from_career=True,
+    )
+    sess_snap = FastRankSession(
+        opponents=(Opponent("lv5", 248.0, spec="random"), Opponent("lv6", 256.73, spec="random")),
+        anchors={},
+        directory=tmp_path / "trial_snap",
+        session_id="trial_snap",
+        config=cfg_snap,
+        rng=random.Random(5),
+    )
+    sess_snap.begin()
+    sc_snap = sess_snap.next_game()
+    assert sc_snap is not None
+    # Modest 60:40 win from 258.4 -> ~259.62 (< 260.0, >= 259.5) must snap into Bo5 trial.
+    pts_snap = (60, 40) if sc_snap.seat == 0 else (40, 60)
+    rec_snap = sess_snap.commit_game(
+        sc_snap, scores=pts_snap, trace={"final_scores": list(pts_snap)}, trace_path=tmp_path / "snap.json"
+    )
+    assert rec_snap.trial_event == "entered"
+    assert rec_snap.mu_after == pytest.approx(LEGEND_TRIAL_GATE_CAP)
+    assert sess_snap.legend_trial_state()["active"] is True
+
     # 1. Reaching 260 from 259.0 enters Bo5 trial instead of instant Legend.
     cfg = FastRankConfig.from_preset(
         "single",
@@ -912,7 +955,6 @@ def test_legend_bo5_promotion_trial_lifecycle(tmp_path: Path) -> None:
         prior_games=25,
         continued_from_career=True,
         shield_cards=1,
-        shield_mode="auto",
     )
     sess = FastRankSession(
         opponents=pool,
@@ -1130,6 +1172,130 @@ def test_robust_student_t_prior_releases_superhuman_and_protects_unlucky(
     assert len(saved_trajs) == 20
     assert saved_trajs[0] == pytest.approx(205.0)
     assert saved_trajs[-1] == pytest.approx(224.0)
+
+
+def test_ranked_only_stats_trace_deltas_and_trend_history(tmp_path: Path) -> None:
+    import json
+    from seven523.placement import RANK_WINDOW_SIZE
+
+    store = ProfileStore(tmp_path / "stats_prof.json")
+
+    # 1. Free-play games appear in recent_traces (mode="free", no delta_mu)
+    #    but NEVER enter stats["ranked_stats"].
+    store.record_game_outcome(
+        won=True,
+        draw=False,
+        human_score=90,
+        num_players=2,
+        hand_size=7,
+        opponent_id="lv3",
+        opponent_label="Lv.3 高手",
+        opponent_mu=188.9,
+        is_ranked=False,
+        mode="free",
+        scores=[90, 10],
+        human_seat=0,
+        trace_path="traces/free/f0.json",
+    )
+    doc_after_free = store.to_dict()
+    assert doc_after_free["stats"]["ranked_stats"]["games"] == 0
+    assert doc_after_free["stats"]["ranked_stats"]["by_players"] == {}
+    assert len(doc_after_free["recent_traces"]) == 1
+    assert doc_after_free["recent_traces"][0]["mode"] == "free"
+    assert "mu_after" not in doc_after_free["recent_traces"][0]
+    assert doc_after_free["rank_window_size"] == RANK_WINDOW_SIZE
+
+    # 2. Ranked games populate stats["ranked_stats"] and attach mu_before/mu_after/delta_mu.
+    store.record_game_outcome(
+        won=True,
+        draw=False,
+        human_score=75,
+        num_players=2,
+        hand_size=7,
+        opponent_id="lv5",
+        opponent_label="Lv.5 大师",
+        opponent_mu=248.0,
+        is_ranked=True,
+        mode="ranking",
+        scores=[75, 25],
+        human_seat=0,
+        trace_path="traces/ranked/r0.json",
+        mu_before=240.0,
+        mu_after=245.5,
+        delta_mu=5.5,
+        shield_used=False,
+    )
+    store.update_career_rank(
+        mu=245.5,
+        sigma=24.0,
+        ci_half_width=47.0,
+        games_played=1,
+        delta_mu=5.5,
+        result="win",
+        opponent_label="Lv.5 大师",
+        score_text="75:25",
+    )
+    # save_rank_snapshot must NOT duplicate a history dot.
+    store.save_rank_snapshot(
+        mu=245.5, sigma=24.0, ci_half_width=47.0, games_played=1, wins=1, losses=0
+    )
+
+    reloaded = ProfileStore(tmp_path / "stats_prof.json").to_dict()
+    rs = reloaded["stats"]["ranked_stats"]
+    assert rs["games"] == 1
+    assert rs["wins"] == 1
+    assert rs["by_players"]["2"]["games"] == 1
+    assert rs["by_players"]["2"]["by_opponent"]["lv5"]["games"] == 1
+    assert "lv3" not in rs["by_players"]["2"]["by_opponent"]
+
+    tr_ranked = reloaded["recent_traces"][0]
+    assert tr_ranked["mode"] == "ranking"
+    assert tr_ranked["mu_before"] == pytest.approx(240.0)
+    assert tr_ranked["mu_after"] == pytest.approx(245.5)
+    assert tr_ranked["delta_mu"] == pytest.approx(5.5)
+
+    hist = reloaded["current_rank"]["history"]
+    assert len(hist) == 1
+    assert hist[0]["mu"] == pytest.approx(245.5)
+    assert hist[0]["delta_mu"] == pytest.approx(5.5)
+    assert hist[0]["result"] == "win"
+    assert hist[0]["opponent_label"] == "Lv.5 大师"
+
+    # 3. Legacy profile without ranked_stats backfills strictly from ranked traces (ignoring free).
+    legacy_p = tmp_path / "legacy_ranked_stats.json"
+    legacy_p.write_text(
+        json.dumps(
+            {
+                "schema": "seven523.profile.v1",
+                "player_name": "老号",
+                "stats": {"games_played": 2, "wins": 2},
+                "recent_traces": [
+                    {
+                        "mode": "free",
+                        "table": "2x7",
+                        "opponent_id": "lv1",
+                        "opponent_label": "Lv.1 入门",
+                        "human_score": 100,
+                        "result": "win",
+                    },
+                    {
+                        "mode": "ranking",
+                        "table": "2x7",
+                        "opponent_id": "lv4",
+                        "opponent_label": "Lv.4 精英",
+                        "human_score": 65,
+                        "result": "win",
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    mig = ProfileStore(legacy_p).to_dict()["stats"]["ranked_stats"]
+    assert mig["games"] == 1
+    assert mig["wins"] == 1
+    assert set(mig["by_players"]["2"]["by_opponent"].keys()) == {"lv4"}
+
 
 
 

@@ -50,6 +50,7 @@ __all__ = [
     "FAST_RANK_SCHEMA",
     "HIGH_ELO_DAMP_MIN",
     "LEGEND_GATE_MU",
+    "LEGEND_GATE_SNAP_MU",
     "LEGEND_TRIAL_FAIL_DROP",
     "LEGEND_TRIAL_GATE_CAP",
     "LEGEND_TRIAL_MAX_GAMES",
@@ -132,15 +133,16 @@ HIGH_ELO_DAMP_MIN = 0.28
 _HIGH_ELO_RAMP_LO_OFFSET = 26.0
 _HIGH_ELO_RAMP_HI_OFFSET = 12.0
 
-#: Rank Protection Card (排位保护卡) constants.
+#: Rank Protection Card (段位保护卡) constants — triggers exclusively on tier demotion.
 MAX_SHIELD_CARDS = 1
 BRAVERY_PER_SHIELD = 100
-SHIELD_MODES: tuple[str, ...] = ("auto", "demotion", "off")
+SHIELD_MODES: tuple[str, ...] = ("demotion",)
 
 #: Master tier floor (where protection cards switch to demotion-only and
 #: close-loss bravery turns off) and Legend Bo5 Promotion Trial (传说渡劫赛).
 MASTER_MIN_MU = 240.0
 LEGEND_GATE_MU = 260.0
+LEGEND_GATE_SNAP_MU = 259.5
 LEGEND_TRIAL_GATE_CAP = 259.9
 LEGEND_TRIAL_TARGET_WINS = 3
 LEGEND_TRIAL_MAX_GAMES = 5
@@ -793,14 +795,14 @@ def select_fast_opponent(
     *,
     last_soft_score: float | None = None,
     scale: float = 42.0,
-    match_temperature: float = 16.0,
+    match_temperature: float = 14.0,
     rng: random.Random | None = None,
 ) -> Opponent:
     """Proximity-weighted probabilistic opponent picker with gentle anti-repeat.
 
-    Uses a tight exponential distance kernel ``exp(-|opp.mu - target_mu| / tau)``
-    so closer opponents are strongly favored while nearby misaligned opponents
-    remain possible, and distant rungs drop to near-zero probability.
+    Uses a tight Gaussian distance kernel ``exp(-0.5 * ((opp.mu - target_mu) / tau)²)``
+    so adjacent rungs stay varied while distant rungs (> 2 tiers away) drop to
+    near-zero probability and never cause jarring Elo whiplash.
     """
     del scale  # kept in signature for backward compatibility
     ordered = sorted(opponents, key=lambda o: (o.mu, o.id))
@@ -810,16 +812,18 @@ def select_fast_opponent(
         return ordered[0]
 
     if not played_ids:
-        # Game 0: start cleanly in the middle near mu_hat (e.g. Lv.3/Lv.4).
+        # Game 0: start cleanly near mu_hat.
         return min(ordered, key=lambda o: (abs(o.mu - mu_hat), o.mu, o.id))
 
-    # Directional probe after decisive outcomes speeds up reaching the true bracket.
+    # Bounded directional probe after decisive outcomes speeds up bracket convergence
+    # without overshooting into far tiers when sigma is still wide.
     target_mu = float(mu_hat)
+    probe = 0.12 * min(float(sigma_hat), 40.0)
     if last_soft_score is not None:
         if last_soft_score >= 0.80:
-            target_mu += 0.15 * float(sigma_hat)
+            target_mu += probe
         elif last_soft_score <= 0.20:
-            target_mu -= 0.15 * float(sigma_hat)
+            target_mu -= probe
 
     counts: dict[str, int] = {}
     for pid in played_ids:
@@ -829,7 +833,8 @@ def select_fast_opponent(
 
     weights: list[float] = []
     for opp in ordered:
-        w = math.exp(-abs(opp.mu - target_mu) / tau)
+        z = (opp.mu - target_mu) / tau
+        w = math.exp(-0.5 * z * z)
         if opp.id == last_id:
             w *= 0.65
         elif counts.get(opp.id, 0) >= 2:
@@ -866,7 +871,7 @@ class FastRankConfig:
     sigma_floor: float = SIGMA_FLOOR
     placement_trace_games: int = PLACEMENT_TRACE_GAMES
     shield_cards: int = 0
-    shield_mode: str = "auto"
+    shield_mode: str = "demotion"
     trial_active: bool = False
     trial_wins: int = 0
     trial_losses: int = 0
@@ -920,7 +925,7 @@ class FastRankConfig:
         sigma_floor: float = SIGMA_FLOOR,
         placement_trace_games: int = PLACEMENT_TRACE_GAMES,
         shield_cards: int = 0,
-        shield_mode: str = "auto",
+        shield_mode: str = "demotion",
         legend_trial: Mapping[str, Any] | None = None,
         initial_obs: Sequence[tuple[float, float]] = (),
         initial_traj_mus: Sequence[float] = (),
@@ -929,7 +934,7 @@ class FastRankConfig:
         g = int(games) if games is not None else int(meta["games"])
         g = max(1, min(50, g))
         mg = min(int(meta["min_games"]), g)
-        mode = str(shield_mode) if str(shield_mode) in SHIELD_MODES else "auto"
+        mode = "demotion"
         tr = normalize_legend_trial(legend_trial)
         return cls(
             preset=meta["id"],
@@ -1230,11 +1235,14 @@ class FastRankSession:
     def extend(self, extra_games: int = 2) -> None:
         """Append more games to the live session so the user can keep climbing."""
         k = max(1, min(20, int(extra_games)))
-        start_idx = len(self._seats)
-        for i in range(k):
-            self._seats.append((self.config.seat_start + start_idx + i) % 2)
-        self._seeds.extend(self._draw_seeds(k, existing=set(self._seeds)))
-        self.target_games = len(self._seats)
+        desired_total = len(self._records) + k
+        need = max(0, desired_total - len(self._seats))
+        if need > 0:
+            start_idx = len(self._seats)
+            for i in range(need):
+                self._seats.append((self.config.seat_start + start_idx + i) % 2)
+            self._seeds.extend(self._draw_seeds(need, existing=set(self._seeds)))
+        self.target_games = desired_total
         self._allow_early_stop = False
         self._stopped_reason = None
         self._persist()
@@ -1406,28 +1414,18 @@ class FastRankSession:
                 mu_after = LEGEND_TRIAL_GATE_CAP
                 sigma_after = self._sigma_hat
         else:
-            # At Master+ (mu_before >= MASTER_MIN_MU), protection cards only
-            # trigger on tier demotion (no auto loss erasure inside Master/Legend).
-            effective_mode = (
-                "demotion"
-                if (self._shield_mode == "auto" and mu_before >= MASTER_MIN_MU)
-                else self._shield_mode
-            )
+            # Rank Protection Card triggers strictly on tier demotion across all tiers.
             if (
                 not forfeited
                 and result == "loss"
                 and cand_mu < mu_before
                 and self._career_games >= 1
                 and self._shield_cards > 0
-                and effective_mode != "off"
+                and tier_index_for_mu(cand_mu) < tier_index_for_mu(mu_before)
             ):
-                would_demote = tier_index_for_mu(cand_mu) < tier_index_for_mu(mu_before)
-                if effective_mode == "auto" or (
-                    effective_mode == "demotion" and would_demote
-                ):
-                    shield_used = True
-                    unprotected_delta_mu = cand_mu - mu_before
-                    self._shield_cards -= 1
+                shield_used = True
+                unprotected_delta_mu = cand_mu - mu_before
+                self._shield_cards -= 1
 
             if shield_used:
                 mu_after = mu_before
@@ -1435,8 +1433,12 @@ class FastRankSession:
             else:
                 mu_after = cand_mu
                 sigma_after = cand_sigma
-                # Crossing the Legend gate from below enters the Bo5 Promotion Trial.
-                if mu_before < LEGEND_GATE_MU and mu_after >= LEGEND_GATE_MU:
+                # Crossing the Legend gate (or snapping from >= 259.5 on a win so
+                # players never get teased at 259.7/259.8) enters the Bo5 Trial.
+                if mu_before < LEGEND_GATE_MU and (
+                    mu_after >= LEGEND_GATE_MU
+                    or (result == "win" and mu_after >= LEGEND_GATE_SNAP_MU)
+                ):
                     self._trial_active = True
                     self._trial_wins = 0
                     self._trial_losses = 0
@@ -1574,8 +1576,7 @@ class FastRankSession:
                 "max_cards": MAX_SHIELD_CARDS,
                 "bravery": self._bravery_points,
                 "bravery_target": BRAVERY_PER_SHIELD,
-                "mode": self._shield_mode,
-                "master_demotion_only": self._mu_hat >= MASTER_MIN_MU,
+                "mode": "demotion",
             },
             "legend_trial": self.legend_trial_state(),
             "records": [r.to_dict() for r in self._records],
@@ -1603,8 +1604,7 @@ class FastRankSession:
                 "max_cards": MAX_SHIELD_CARDS,
                 "bravery": self._bravery_points,
                 "bravery_target": BRAVERY_PER_SHIELD,
-                "mode": self._shield_mode,
-                "master_demotion_only": self._mu_hat >= MASTER_MIN_MU,
+                "mode": "demotion",
             },
             "legend_trial": self.legend_trial_state(),
             "estimate": {

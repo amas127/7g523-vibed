@@ -47,7 +47,6 @@ from ..placement import (
     FAST_RANK_PRESETS,
     RANK_TIERS,
     RANK_WINDOW_SIZE,
-    SHIELD_MODES,
     SIGMA_FLOOR,
     SIGMA_MAX,
     FastRankConfig,
@@ -438,6 +437,8 @@ class TableSession:
         self.turn = 0
         self.tricks_completed = 0
         self.game_feats: dict[str, Any] = self._empty_game_feats()
+        self.highlights: list[dict[str, Any]] = []
+        self.highlight_seq = 0
         self.game_index = 0
         self.games_total = 0
         self.ranking_driver: _FastRankDriver | None = None
@@ -1064,15 +1065,6 @@ class TableSession:
                     raise WebError("排位池含 .npz 对手，需要 numpy 推理运行时")
 
         prof = self.profile_store.to_dict()
-        prefs = prof.get("preferences") or {}
-        raw_shield_mode = request.get("shield_mode")
-        if isinstance(raw_shield_mode, str) and raw_shield_mode in SHIELD_MODES:
-            shield_mode = raw_shield_mode
-            self.profile_store.set_preferences(shield_mode=shield_mode)
-        else:
-            saved_sm = prefs.get("shield_mode")
-            shield_mode = str(saved_sm) if isinstance(saved_sm, str) and saved_sm in SHIELD_MODES else "auto"
-
         shields_doc = prof.get("shields") or {}
         shield_cards = int(shields_doc.get("cards") or 0)
         bravery_points = int(shields_doc.get("bravery") or 0)
@@ -1121,7 +1113,7 @@ class TableSession:
             last_soft_score=last_soft_score,
             window_size=RANK_WINDOW_SIZE,
             shield_cards=shield_cards,
-            shield_mode=shield_mode,
+            shield_mode="demotion",
             legend_trial=legend_trial_doc,
         )
         self.mode = "ranking"
@@ -1167,6 +1159,7 @@ class TableSession:
             }
         self.record = record
         self.game_feats = self._empty_game_feats()
+        self.highlights = []
         match.on_turn = self._make_on_turn(match, record)
         self.tricks_completed = 0
         self.capture(match)
@@ -1198,6 +1191,41 @@ class TableSession:
                 )
             )
             with self.lock:
+                who_name = (
+                    self.names[seat]
+                    if 0 <= seat < len(self.names)
+                    else f"座位{seat}"
+                )
+                if combo is not None and combo.is_bomb:
+                    is_counter = (
+                        view.incumbent is not None
+                        and view.incumbent.is_bomb
+                        and view.last_player != seat
+                    )
+                    if is_counter:
+                        self.highlight_seq += 1
+                        self.highlights.append(
+                            {
+                                "seq": self.highlight_seq,
+                                "kind": "counter_bomb",
+                                "seat": seat,
+                                "is_human": seat == self.human_seat,
+                                "title": "💥 反压炸弹！",
+                                "detail": f"{who_name} 打出 {text} 强势反压！",
+                            }
+                        )
+                    elif combo.kind == ComboKind.BIG_BOMB:
+                        self.highlight_seq += 1
+                        self.highlights.append(
+                            {
+                                "seq": self.highlight_seq,
+                                "kind": "big_bomb",
+                                "seat": seat,
+                                "is_human": seat == self.human_seat,
+                                "title": "💣 大炸弹！",
+                                "detail": f"{who_name} 轰出 {text}！",
+                            }
+                        )
                 if seat == self.human_seat and combo is not None and combo.is_bomb:
                     self.game_feats["bombs_played"] = int(self.game_feats["bombs_played"]) + 1
                     if combo.kind == ComboKind.SMALL_BOMB and len(combo.cards) == 3:
@@ -1229,14 +1257,33 @@ class TableSession:
                         and result.points_taken > 50
                     ):
                         self.game_feats["decisive_blow"] = True
-                    if result.dug and result.winner == self.human_seat:
+                    if result.dug:
                         trick_pts = sum(point_value(c) for c in view.trick_cards) + (
                             sum(point_value(c) for c in combo.cards)
                             if combo is not None
                             else 0
                         )
-                        if (result.points_taken - trick_pts) >= 30:
-                            self.game_feats["big_dig"] = True
+                        dig_pts = int(result.points_taken) - int(trick_pts)
+                        if dig_pts >= 30:
+                            if result.winner == self.human_seat:
+                                self.game_feats["big_dig"] = True
+                            win_name = (
+                                self.names[result.winner]
+                                if result.winner is not None and 0 <= result.winner < len(self.names)
+                                else f"座位{result.winner}"
+                            )
+                            self.highlight_seq += 1
+                            self.highlights.append(
+                                {
+                                    "seq": self.highlight_seq,
+                                    "kind": "big_dig",
+                                    "seat": result.winner,
+                                    "is_human": result.winner == self.human_seat,
+                                    "title": f"⛏️ 满载撬底 +{result.points_taken} 分！",
+                                    "detail": f"{win_name} 撬底斩获 {dig_pts} 分底牌！",
+                                }
+                            )
+                    self.highlights = self.highlights[-8:]
                     scores_after = match.state.scores
                     remaining_points = match.game.rules.total_points - sum(scores_after)
                     if (
@@ -1698,10 +1745,8 @@ class TableSession:
                 return self._profile_with_career_records(doc)
             if action == "set_prefs":
                 raw_up = request.get("use_prior")
-                raw_sm = request.get("shield_mode")
                 doc = self.profile_store.set_preferences(
                     use_prior=bool(raw_up) if isinstance(raw_up, bool) else None,
-                    shield_mode=str(raw_sm) if isinstance(raw_sm, str) and raw_sm in SHIELD_MODES else None,
                 )
                 return self._profile_with_career_records(doc)
             if action == "sync":
@@ -2021,6 +2066,8 @@ class TableSession:
                 "turn": self.turn,
                 "tricks_completed": self.tricks_completed,
                 "log": list(self.log),
+                "highlights": list(self.highlights),
+                "game_feats": dict(self.game_feats),
                 "ranking": self.ranking_progress(),
                 "profile": self._profile_with_career_records(),
                 "account": self.account_manager.state_dict()["current"],
@@ -2211,6 +2258,8 @@ class _FastRankDriver:
         self.current = None
         table.trace_path = str(path)
 
+        opp_lbl = table.opponent_label(scheduled.opponent.id)
+        score_txt = f"{int(rec.scores[rec.seat])}:{int(rec.scores[1 - rec.seat])}"
         newly = table.profile_store.record_game_outcome(
             won=(rec.result == "win"),
             draw=(rec.result == "draw"),
@@ -2218,7 +2267,7 @@ class _FastRankDriver:
             num_players=session.rules.num_players,
             hand_size=session.rules.hand_size,
             opponent_id=scheduled.opponent.id,
-            opponent_label=table.opponent_label(scheduled.opponent.id),
+            opponent_label=opp_lbl,
             opponent_mu=scheduled.opponent.mu,
             opponent_is_universal=table._is_universal_spec(scheduled.opponent.spec),
             is_ranked=True,
@@ -2229,6 +2278,14 @@ class _FastRankDriver:
             seed=scheduled.seed,
             trace_path=str(path),
             game_feats=table.game_feats,
+            mu_before=float(rec.mu_before),
+            mu_after=float(rec.mu_after),
+            delta_mu=float(rec.delta_mu),
+            shield_used=bool(rec.shield_used),
+            trial_event=rec.trial_event,
+            trial_wins=int(rec.trial_wins),
+            trial_losses=int(rec.trial_losses),
+            forfeited=False,
         )
         rank_newly = table.profile_store.update_career_rank(
             mu=float(rec.mu_after),
@@ -2241,6 +2298,12 @@ class _FastRankDriver:
             latest_obs=(float(scheduled.opponent.mu), float(rec.soft_score)),
             latest_traj_mu=rec.traj_mu,
             reset_obs=(not session.config.continued_from_career and len(session.records) == 1),
+            delta_mu=float(rec.delta_mu),
+            result=rec.result,
+            opponent_label=opp_lbl,
+            score_text=score_txt,
+            shield_used=bool(rec.shield_used),
+            trial_event=rec.trial_event,
         )
         table.profile_store.set_legend_trial(
             session.legend_trial_state(),
@@ -2319,6 +2382,8 @@ class _FastRankDriver:
             self.current = None
             table.trace_path = str(path)
             table.profile_store.clear_pending_ranked_game()
+            opp_lbl = table.opponent_label(scheduled.opponent.id)
+            score_txt = f"{int(rec.scores[rec.seat])}:{int(rec.scores[1 - rec.seat])}"
             newly = table.profile_store.record_game_outcome(
                 won=False,
                 draw=False,
@@ -2326,7 +2391,7 @@ class _FastRankDriver:
                 num_players=session.rules.num_players,
                 hand_size=session.rules.hand_size,
                 opponent_id=scheduled.opponent.id,
-                opponent_label=table.opponent_label(scheduled.opponent.id),
+                opponent_label=opp_lbl,
                 opponent_mu=scheduled.opponent.mu,
                 opponent_is_universal=table._is_universal_spec(scheduled.opponent.spec),
                 is_ranked=True,
@@ -2336,6 +2401,14 @@ class _FastRankDriver:
                 steps=len(current.record["steps"]),
                 seed=scheduled.seed,
                 trace_path=str(path),
+                mu_before=float(rec.mu_before),
+                mu_after=float(rec.mu_after),
+                delta_mu=float(rec.delta_mu),
+                shield_used=bool(rec.shield_used),
+                trial_event=rec.trial_event,
+                trial_wins=int(rec.trial_wins),
+                trial_losses=int(rec.trial_losses),
+                forfeited=True,
             )
             rank_newly = table.profile_store.update_career_rank(
                 mu=float(rec.mu_after),
@@ -2347,6 +2420,12 @@ class _FastRankDriver:
                 last_soft_score=rec.soft_score,
                 latest_obs=(float(scheduled.opponent.mu), float(rec.soft_score)),
                 reset_obs=(not session.config.continued_from_career and len(session.records) == 1),
+                delta_mu=float(rec.delta_mu),
+                result="loss",
+                opponent_label=opp_lbl,
+                score_text=score_txt,
+                shield_used=False,
+                trial_event=rec.trial_event,
             )
             table.profile_store.set_legend_trial(
                 session.legend_trial_state(),

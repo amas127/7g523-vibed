@@ -25,12 +25,10 @@ from ..placement.fast_rank import (
     COLD_START_MU,
     COLD_START_SIGMA,
     DEFAULT_RANK_SCALE,
-    MASTER_MIN_MU,
     MAX_SHIELD_CARDS,
     PROCESS_NOISE_SIGMA,
     RANK_TIERS,
     RANK_WINDOW_SIZE,
-    SHIELD_MODES,
     SIGMA_FLOOR,
     bravery_gain_for_game,
     normalize_legend_trial,
@@ -154,6 +152,14 @@ def _empty_doc() -> dict[str, Any]:
             "by_table": {},
             "by_opponent": {},
             "by_players": {},
+            "ranked_stats": {
+                "games": 0,
+                "wins": 0,
+                "losses": 0,
+                "draws": 0,
+                "total_score": 0,
+                "by_players": {},
+            },
         },
         "achievements": {},
         "saved_scores": [],
@@ -251,6 +257,65 @@ def _backfill_by_players(
     stats["by_players"] = out
 
 
+def _backfill_ranked_stats(
+    stats: dict[str, Any],
+    recent_traces: Sequence[Mapping[str, Any]],
+) -> None:
+    """Backfill ranked-only stats from ``recent_traces`` for legacy profiles."""
+    rs = stats.get("ranked_stats")
+    if isinstance(rs, Mapping) and int(rs.get("games") or 0) > 0:
+        return
+    ranked_traces = [
+        tr
+        for tr in recent_traces
+        if isinstance(tr, Mapping)
+        and str(tr.get("mode") or "") in ("ranking", "placement")
+    ]
+    if not ranked_traces:
+        return
+    out_rs: dict[str, Any] = {
+        "games": 0,
+        "wins": 0,
+        "losses": 0,
+        "draws": 0,
+        "total_score": 0,
+        "by_players": {},
+    }
+    for tr in ranked_traces:
+        n_key = _parse_players_key(tr.get("table")) or "2"
+        opp_id = str(tr.get("opponent_id") or "").strip() or "unknown"
+        opp_lbl = str(tr.get("opponent_label") or opp_id)
+        sc = int(tr.get("human_score") or 0)
+        res = str(tr.get("result") or "")
+        out_rs["games"] += 1
+        out_rs["total_score"] += sc
+        p_row = out_rs["by_players"].setdefault(
+            n_key,
+            {"games": 0, "wins": 0, "losses": 0, "draws": 0, "total_score": 0, "by_opponent": {}},
+        )
+        p_row["games"] += 1
+        p_row["total_score"] += sc
+        o_row = p_row["by_opponent"].setdefault(
+            opp_id,
+            {"label": opp_lbl, "games": 0, "wins": 0, "losses": 0, "draws": 0, "total_score": 0},
+        )
+        o_row["games"] += 1
+        o_row["total_score"] += sc
+        if res == "win":
+            out_rs["wins"] += 1
+            p_row["wins"] += 1
+            o_row["wins"] += 1
+        elif res == "draw":
+            out_rs["draws"] += 1
+            p_row["draws"] += 1
+            o_row["draws"] += 1
+        else:
+            out_rs["losses"] += 1
+            p_row["losses"] += 1
+            o_row["losses"] += 1
+    stats["ranked_stats"] = out_rs
+
+
 def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
@@ -346,6 +411,45 @@ class ProfileStore:
                     "by_opponent": sub_opp,
                 }
             target["by_players"] = hydrated_bp
+        rs_raw = raw_stats.get("ranked_stats")
+        if isinstance(rs_raw, Mapping):
+            rs_bp_raw = rs_raw.get("by_players")
+            rs_bp: dict[str, dict[str, Any]] = {}
+            if isinstance(rs_bp_raw, Mapping):
+                for nk, pv in rs_bp_raw.items():
+                    if not isinstance(pv, Mapping):
+                        continue
+                    n_key = _parse_players_key(nk) or str(nk)
+                    sub_raw = pv.get("by_opponent")
+                    sub_opp = {}
+                    if isinstance(sub_raw, Mapping):
+                        for ok, ov in sub_raw.items():
+                            if not isinstance(ov, Mapping):
+                                continue
+                            sub_opp[str(ok)] = {
+                                "label": str(ov.get("label") or ok),
+                                "games": int(ov.get("games") or 0),
+                                "wins": int(ov.get("wins") or 0),
+                                "losses": int(ov.get("losses") or 0),
+                                "draws": int(ov.get("draws") or 0),
+                                "total_score": int(ov.get("total_score") or 0),
+                            }
+                    rs_bp[n_key] = {
+                        "games": int(pv.get("games") or 0),
+                        "wins": int(pv.get("wins") or 0),
+                        "losses": int(pv.get("losses") or 0),
+                        "draws": int(pv.get("draws") or 0),
+                        "total_score": int(pv.get("total_score") or 0),
+                        "by_opponent": sub_opp,
+                    }
+            target["ranked_stats"] = {
+                "games": int(rs_raw.get("games") or 0),
+                "wins": int(rs_raw.get("wins") or 0),
+                "losses": int(rs_raw.get("losses") or 0),
+                "draws": int(rs_raw.get("draws") or 0),
+                "total_score": int(rs_raw.get("total_score") or 0),
+                "by_players": rs_bp,
+            }
 
     def _load(self) -> dict[str, Any]:
         if not self.path.is_file():
@@ -392,9 +496,6 @@ class ProfileStore:
                 prefs: dict[str, Any] = {}
                 if isinstance(raw["preferences"].get("use_prior"), bool):
                     prefs["use_prior"] = bool(raw["preferences"]["use_prior"])
-                sm = raw["preferences"].get("shield_mode")
-                if isinstance(sm, str) and sm in SHIELD_MODES:
-                    prefs["shield_mode"] = sm
                 base["preferences"] = prefs
             raw_sh = raw.get("shields")
             if isinstance(raw_sh, Mapping):
@@ -420,6 +521,7 @@ class ProfileStore:
                 if cur_t > int(base["shields"]["highest_tier_idx"]):
                     base["shields"]["highest_tier_idx"] = cur_t
             _backfill_by_players(base["stats"], base["recent_traces"])
+            _backfill_ranked_stats(base["stats"], base["recent_traces"])
             return base
         except Exception:
             return _empty_doc()
@@ -448,11 +550,10 @@ class ProfileStore:
                 sh["bravery"] = 0
             sh["max_cards"] = MAX_SHIELD_CARDS
             sh["bravery_target"] = BRAVERY_PER_SHIELD
-            cr = out.get("current_rank")
-            cur_mu = float(cr["mu"]) if isinstance(cr, Mapping) and isinstance(cr.get("mu"), (int, float)) else 0.0
-            sh["master_demotion_only"] = cur_mu >= MASTER_MIN_MU
+            sh["mode"] = "demotion"
             out["shields"] = sh
             out["legend_trial"] = normalize_legend_trial(out.get("legend_trial"))
+            out["rank_window_size"] = RANK_WINDOW_SIZE
             return out
 
     def export_raw(self) -> dict[str, Any]:
@@ -495,9 +596,6 @@ class ProfileStore:
                     prefs = {}
                     if isinstance(other_doc["preferences"].get("use_prior"), bool):
                         prefs["use_prior"] = bool(other_doc["preferences"]["use_prior"])
-                    sm = other_doc["preferences"].get("shield_mode")
-                    if isinstance(sm, str) and sm in SHIELD_MODES:
-                        prefs["shield_mode"] = sm
                     base["preferences"] = prefs
                 if isinstance(other_doc.get("shields"), Mapping):
                     raw_sh = other_doc["shields"]
@@ -524,6 +622,7 @@ class ProfileStore:
                     if cur_t > int(base["shields"]["highest_tier_idx"]):
                         base["shields"]["highest_tier_idx"] = cur_t
                 _backfill_by_players(base["stats"], base["recent_traces"])
+                _backfill_ranked_stats(base["stats"], base["recent_traces"])
             if player_name:
                 base["player_name"] = str(player_name).strip()[:24] or base["player_name"]
             elif isinstance(other_doc.get("player_name"), str) and other_doc["player_name"].strip():
@@ -544,14 +643,12 @@ class ProfileStore:
         self,
         *,
         use_prior: bool | None = None,
-        shield_mode: str | None = None,
     ) -> dict[str, Any]:
         with self._lock:
             prefs = dict(self._doc.get("preferences") or {})
+            prefs.pop("shield_mode", None)
             if use_prior is not None:
                 prefs["use_prior"] = bool(use_prior)
-            if shield_mode is not None and str(shield_mode) in SHIELD_MODES:
-                prefs["shield_mode"] = str(shield_mode)
             self._doc["preferences"] = prefs
             self._save()
             return self.to_dict()
@@ -658,7 +755,7 @@ class ProfileStore:
                 "bravery_gained": bravery_gained,
                 "shields_earned": shields_earned,
                 "shield_used": bool(shield_used),
-                "master_demotion_only": float(mu_after) >= MASTER_MIN_MU,
+                "mode": "demotion",
                 "reasons": reasons,
             }
 
@@ -683,6 +780,14 @@ class ProfileStore:
         seed: int | None = None,
         trace_path: str | None = None,
         game_feats: Mapping[str, Any] | None = None,
+        mu_before: float | None = None,
+        mu_after: float | None = None,
+        delta_mu: float | None = None,
+        shield_used: bool = False,
+        trial_event: str | None = None,
+        trial_wins: int = 0,
+        trial_losses: int = 0,
+        forfeited: bool = False,
     ) -> list[dict[str, Any]]:
         newly: list[dict[str, Any]] = []
         with self._lock:
@@ -832,32 +937,96 @@ class ProfileStore:
             st["by_opponent"] = by_opp
             st["by_players"] = by_players
 
+            # Ranked-only statistics (never polluted by free-play matches).
+            if is_ranked:
+                rs = dict(
+                    st.get("ranked_stats")
+                    or {
+                        "games": 0,
+                        "wins": 0,
+                        "losses": 0,
+                        "draws": 0,
+                        "total_score": 0,
+                        "by_players": {},
+                    }
+                )
+                rs["games"] = int(rs.get("games") or 0) + 1
+                rs["total_score"] = int(rs.get("total_score") or 0) + score_val
+                rs_bp = dict(rs.get("by_players") or {})
+                raw_rp = rs_bp.get(n_key) or {}
+                rp_row = {
+                    "games": int(raw_rp.get("games") or 0) + 1,
+                    "wins": int(raw_rp.get("wins") or 0),
+                    "losses": int(raw_rp.get("losses") or 0),
+                    "draws": int(raw_rp.get("draws") or 0),
+                    "total_score": int(raw_rp.get("total_score") or 0) + score_val,
+                    "by_opponent": dict(raw_rp.get("by_opponent") or {}),
+                }
+                rpo_row = dict(
+                    rp_row["by_opponent"].get(opp_key)
+                    or {
+                        "label": opponent_label or opp_key,
+                        "games": 0,
+                        "wins": 0,
+                        "losses": 0,
+                        "draws": 0,
+                        "total_score": 0,
+                    }
+                )
+                if opponent_label:
+                    rpo_row["label"] = str(opponent_label)
+                rpo_row["games"] = int(rpo_row["games"]) + 1
+                rpo_row["total_score"] = int(rpo_row["total_score"]) + score_val
+                if won:
+                    rs["wins"] = int(rs.get("wins") or 0) + 1
+                    rp_row["wins"] += 1
+                    rpo_row["wins"] += 1
+                elif draw:
+                    rs["draws"] = int(rs.get("draws") or 0) + 1
+                    rp_row["draws"] += 1
+                    rpo_row["draws"] += 1
+                else:
+                    rs["losses"] = int(rs.get("losses") or 0) + 1
+                    rp_row["losses"] += 1
+                    rpo_row["losses"] += 1
+                rp_row["by_opponent"][opp_key] = rpo_row
+                rs_bp[n_key] = rp_row
+                rs["by_players"] = rs_bp
+                st["ranked_stats"] = rs
+
             if trace_path or scores is not None:
                 recent = list(self._doc.get("recent_traces") or [])
                 sc_list = [int(s) for s in scores] if scores is not None else None
                 eff_opp_score = opp_score
                 if eff_opp_score is None and sc_list is not None and len(sc_list) == 2:
                     eff_opp_score = sc_list[1 - int(human_seat)]
-                recent.insert(
-                    0,
-                    {
-                        "id": f"tr-{datetime.now().strftime('%Y%m%d-%H%M%S')}-{st['games_played']}",
-                        "played_at": _now_iso(),
-                        "mode": str(mode or ("ranking" if is_ranked else "free")),
-                        "table": table_key,
-                        "opponent_id": opp_key,
-                        "opponent_label": str(opponent_label or opp_key),
-                        "opponent_mu": round(float(opponent_mu), 1),
-                        "human_seat": int(human_seat),
-                        "human_score": score_val,
-                        "opp_score": int(eff_opp_score) if eff_opp_score is not None else None,
-                        "scores": sc_list,
-                        "result": result_str,
-                        "steps": steps_val,
-                        "seed": int(seed) if seed is not None else None,
-                        "trace_path": str(trace_path) if trace_path else None,
-                    },
-                )
+                tr_entry: dict[str, Any] = {
+                    "id": f"tr-{datetime.now().strftime('%Y%m%d-%H%M%S')}-{st['games_played']}",
+                    "played_at": _now_iso(),
+                    "mode": str(mode or ("ranking" if is_ranked else "free")),
+                    "table": table_key,
+                    "opponent_id": opp_key,
+                    "opponent_label": str(opponent_label or opp_key),
+                    "opponent_mu": round(float(opponent_mu), 1),
+                    "human_seat": int(human_seat),
+                    "human_score": score_val,
+                    "opp_score": int(eff_opp_score) if eff_opp_score is not None else None,
+                    "scores": sc_list,
+                    "result": result_str,
+                    "steps": steps_val,
+                    "seed": int(seed) if seed is not None else None,
+                    "trace_path": str(trace_path) if trace_path else None,
+                }
+                if is_ranked and mu_after is not None:
+                    tr_entry["mu_before"] = round(float(mu_before), 2) if mu_before is not None else None
+                    tr_entry["mu_after"] = round(float(mu_after), 2)
+                    tr_entry["delta_mu"] = round(float(delta_mu), 2) if delta_mu is not None else None
+                    tr_entry["shield_used"] = bool(shield_used)
+                    tr_entry["trial_event"] = trial_event
+                    tr_entry["trial_wins"] = int(trial_wins)
+                    tr_entry["trial_losses"] = int(trial_losses)
+                    tr_entry["forfeited"] = bool(forfeited)
+                recent.insert(0, tr_entry)
                 self._doc["recent_traces"] = recent[:_MAX_RECENT_TRACES]
 
             self._save()
@@ -876,6 +1045,13 @@ class ProfileStore:
         latest_obs: tuple[float, float] | None = None,
         latest_traj_mu: float | None = None,
         reset_obs: bool = False,
+        delta_mu: float | None = None,
+        result: str | None = None,
+        opponent_label: str | None = None,
+        score_text: str | None = None,
+        shield_used: bool = False,
+        trial_event: str | None = None,
+        record_history: bool = True,
     ) -> list[dict[str, Any]]:
         newly: list[dict[str, Any]] = []
         with self._lock:
@@ -885,8 +1061,24 @@ class ProfileStore:
             tier = tier_for_mu(mu_f)
             prev = self._doc.get("current_rank") or {}
             hist = list(prev.get("history") or [])
-            hist.append({"mu": mu_f, "sigma": sd_f, "at": _now_iso()})
-            hist = hist[-_MAX_HISTORY:]
+            if reset_obs:
+                hist = []
+            if record_history:
+                h_entry: dict[str, Any] = {"mu": mu_f, "sigma": sd_f, "at": _now_iso()}
+                if delta_mu is not None:
+                    h_entry["delta_mu"] = round(float(delta_mu), 2)
+                if result is not None:
+                    h_entry["result"] = str(result)
+                if opponent_label is not None:
+                    h_entry["opponent_label"] = str(opponent_label)
+                if score_text is not None:
+                    h_entry["score_text"] = str(score_text)
+                if shield_used:
+                    h_entry["shield_used"] = True
+                if trial_event is not None:
+                    h_entry["trial_event"] = str(trial_event)
+                hist.append(h_entry)
+                hist = hist[-_MAX_HISTORY:]
             eff_last_opp = (
                 str(last_opponent_id)
                 if last_opponent_id is not None
@@ -972,6 +1164,7 @@ class ProfileStore:
                 ci_half_width=ci_half_width,
                 games_played=games_played,
                 preset=preset,
+                record_history=False,
             )
             mu_f = round(float(mu), 2)
             hw_f = round(float(ci_half_width), 2)

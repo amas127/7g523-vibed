@@ -21,7 +21,6 @@ const S = {
     seat: -1, // -1 = random seat
     seed: "",
     usePrior: true,
-    shieldMode: "auto",
     estimate: false,
     counter: true,
     rankContinue: true,
@@ -50,7 +49,15 @@ const S = {
   counterOpen: false,
   showRules: false,
   rulesTab: "basics", // basics | combos | flow | controls
+  poster: null, // { dataUrl, filename }
+  activeCallout: null, // { kind, title, detail, id }
+  lastHighlightSeq: 0,
+  lastMatchPointKey: "",
+  lastSweepKey: "",
   careerTab: "achievements", // achievements | ranks | stats
+  traceFilter: "all", // all | ranking | free
+  traceSort: "desc", // desc | asc
+  trendSelectedIdx: null,
   statsExpanded: {}, // { "2": true, "3": false, ... }
   editingName: false,
   advOpen: {
@@ -119,11 +126,6 @@ function syncUsePriorFromProfile() {
     S.setup.usePrior = hasPrior ? prefs.use_prior : false;
   } else {
     S.setup.usePrior = hasPrior;
-  }
-  if (prefs && (prefs.shield_mode === "auto" || prefs.shield_mode === "demotion" || prefs.shield_mode === "off")) {
-    S.setup.shieldMode = prefs.shield_mode;
-  } else {
-    S.setup.shieldMode = "auto";
   }
 }
 
@@ -557,13 +559,6 @@ function logLines(snap, limit) {
     .join("");
 }
 
-function shieldModeLabel(mode, masterDemotionOnly = false) {
-  if (mode === "off") return "暂不使用";
-  if (mode === "demotion") return "仅掉段保护";
-  if (masterDemotionOnly) return "仅掉段保护·宗师规则";
-  return "自动保护";
-}
-
 function trialPipsHTML(wins, losses, history = [], maxGames = 5) {
   const decided = Array.isArray(history) ? history.filter((x) => x === "W" || x === "L") : [];
   const slots = [];
@@ -631,10 +626,10 @@ function shieldBannerHTML(rec, shields) {
   const parts = [];
   if (rec.shield_used) {
     const saved = rec.unprotected_delta_mu ? `（已抵消 ${fmtSigned(rec.unprotected_delta_mu, 1)} 分）` : "";
-    parts.push(`<div class="shield-banner active">🛡️ <b>排位保护卡生效！</b> 本局排位分免扣${saved}</div>`);
+    parts.push(`<div class="shield-banner active">🛡️ <b>段位保护卡生效！</b> 本局免于掉段${saved}</div>`);
   }
   if (Number(rec.shields_earned || 0) > 0) {
-    parts.push(`<div class="shield-banner earned">🎁 <b>获得 +${Number(rec.shields_earned)} 张排位保护卡！</b></div>`);
+    parts.push(`<div class="shield-banner earned">🎁 <b>获得 +${Number(rec.shields_earned)} 张段位保护卡！</b></div>`);
   }
   const bg = Number(rec.bravery_gained || 0);
   const sh = shields || {};
@@ -685,11 +680,7 @@ function rankingPanel(snap) {
   const inTrial = Boolean(trial.active);
   const shCards = Number(sh.cards || 0);
   const shMax = Number(sh.max_cards || 1);
-  const shMode = sh.mode || "auto";
-  const masterOnly = Boolean(sh.master_demotion_only);
-  const shSuffix = inTrial
-    ? " (渡劫禁用)"
-    : (shMode !== "auto" || masterOnly ? ` (${shieldModeLabel(shMode, masterOnly)})` : "");
+  const shSuffix = inTrial ? " (渡劫禁用)" : " (掉段触发)";
   const rows = (rk.records || [])
     .slice(-5)
     .map(
@@ -699,13 +690,19 @@ function rankingPanel(snap) {
         `${r.scores[r.seat]}:${r.scores[1 - r.seat]} ${formatRecordDelta(r)}</span></div>`
     )
     .join("");
+  const w = Number(trial.wins || 0);
+  const l = Number(trial.losses || 0);
+  const isMatchPoint = inTrial && (w === 2 || l === 2);
+  const mpBadge = isMatchPoint
+    ? `<span class="mp-chip">${w === 2 && l === 2 ? "⚡ 决胜赛点" : (w === 2 ? "⚡ 晋级赛点" : "🔥 生死赛点")}</span>`
+    : "";
   return (
     `<section class="panel progress-panel">` +
-    `<h2>${inTrial ? "⚡ 传说渡劫赛" : `排位赛 ${tier.icon ? esc(tier.icon) : ""}`}</h2>` +
+    `<h2>${inTrial ? `⚡ 传说渡劫赛 ${mpBadge}` : `排位赛 ${tier.icon ? esc(tier.icon) : ""}`}</h2>` +
     (inTrial
-      ? `<div class="trial-panel-box">` +
-        `<div class="metric"><span>Bo${Number(trial.max_games || 5)} 进度</span><b>${Number(trial.wins || 0)} 胜 ${Number(trial.losses || 0)} 负</b></div>` +
-        trialPipsHTML(Number(trial.wins || 0), Number(trial.losses || 0), trial.history || [], Number(trial.max_games || 5)) +
+      ? `<div class="trial-panel-box ${isMatchPoint ? "match-point" : ""}">` +
+        `<div class="metric"><span>Bo${Number(trial.max_games || 5)} 进度</span><b>${w} 胜 ${l} 负</b></div>` +
+        trialPipsHTML(w, l, trial.history || [], Number(trial.max_games || 5)) +
         `</div>`
       : "") +
     (rk.use_prior === false ? `<div class="metric"><span>计分模式</span><b>仅看得分</b></div>` : "") +
@@ -1031,12 +1028,17 @@ function handToolbar(snap) {
 }
 
 function renderTable(snap) {
+  const shakeFelt =
+    S.activeCallout &&
+    (S.activeCallout.kind === "big_bomb" ||
+      S.activeCallout.kind === "counter_bomb" ||
+      S.activeCallout.kind === "big_dig");
   return (
     `<div class="va">` +
     `<div class="va-top">${modeBar(snap)}</div>` +
     `<div class="va-board">` +
     `<div class="va-opp">${renderOpponentsBar(snap)}</div>` +
-    `<div class="va-felt ${S.showLogA ? "with-log" : ""}">` +
+    `<div class="va-felt ${S.showLogA ? "with-log" : ""} ${shakeFelt ? "felt-shake" : ""}">` +
     lastEventBanner(snap) +
     `<button class="btn sm ghost felt-toggle" data-nav="toggle-log" title="出牌日志 (L)">${S.showLogA ? "收起日志" : "出牌日志"}</button>` +
     `<div class="felt-center">` +
@@ -1458,7 +1460,6 @@ function renderPlaceSetup() {
   const shMax = Number(sh.max_cards || 1);
   const shBrav = Number(sh.bravery || 0);
   const shTarget = Number(sh.bravery_target || 100);
-  const masterDemotionOnly = Boolean(sh.master_demotion_only);
   const trial = (prof && prof.legend_trial) || {};
   const trialActive = Boolean(trial.active && cr && s.rankContinue);
 
@@ -1469,12 +1470,6 @@ function renderPlaceSetup() {
         `<button data-rank-continue="0" class="${s.rankContinue ? "" : "on"}">重新定级</button>` +
         `</div></div>`
       : "") +
-    `<div class="field"><label>🛡️ 排位保护卡</label>` +
-    `<div class="seg">` +
-    `<button data-shield-mode="auto" class="${s.shieldMode === "auto" ? "on" : ""}">自动保护</button>` +
-    `<button data-shield-mode="demotion" class="${s.shieldMode === "demotion" ? "on" : ""}">仅掉段保护</button>` +
-    `<button data-shield-mode="off" class="${s.shieldMode === "off" ? "on" : ""}">暂不使用</button>` +
-    `</div><small>胜局/连胜/越级/首次升段累积勇者积分，满 ${shTarget} 自动兑换 1 张（每账号最多持有 ${shMax} 张，持卡期间暂停累积）；至尊宗师以上仅生效掉段保护；达到 260 分触发五局三胜传说渡劫赛（渡劫与中途退出不触发保护）。</small></div>` +
     `<div class="field"><label>轨迹先验</label>` +
     `<div class="seg">` +
     `<button data-prior="1" class="${s.usePrior ? "on" : ""}" ${prior ? "" : "disabled"}>开启（推荐）</button>` +
@@ -1489,12 +1484,13 @@ function renderPlaceSetup() {
   const shieldLobbyHTML =
     `<div class="rank-shield-row">` +
     `<div class="rank-shield-head">` +
-    `<span>🛡️ 排位保护卡 <b>${shCards}/${shMax}</b> <small class="muted-cell">(${shieldModeLabel(s.shieldMode, masterDemotionOnly)})</small></span>` +
+    `<span>🛡️ 段位保护卡 <b>${shCards}/${shMax}</b> <small class="muted-cell">（仅掉段自动生效）</small></span>` +
     (shieldFull
       ? `<span class="muted-cell">勇者积分 <b>已满（暂停累积）</b></span>`
       : `<span class="muted-cell">勇者积分 <b>${shBrav}/${shTarget}</b></span>`) +
     `</div>` +
     `<div class="bar bar-shield"><i style="width:${shieldFull ? 100 : Math.min(100, Math.round((shBrav / Math.max(1, shTarget)) * 100))}%"></i></div>` +
+    `<small class="muted-cell">满 ${shTarget} 勇者积分或首次升段自动获得（每账号最多 ${shMax} 张，持卡暂停累积）；渡劫赛与中途退出不生效。</small>` +
     `</div>`;
 
   const trialLobbyHTML = trialActive
@@ -1572,6 +1568,49 @@ function renderPlaceSetup() {
 
 /* -- screens: results -------------------------------------------------------- */
 
+function sweepBannerHTML(scores, humanSeat, aborted = false) {
+  if (aborted || !Array.isArray(scores) || scores.length < 2) return "";
+  const hs = Number(humanSeat || 0);
+  const myScore = Number(scores[hs] || 0);
+  const othersZero = scores.every((v, idx) => idx === hs || Number(v || 0) === 0);
+  if (myScore >= 100 && othersZero) {
+    return `<div class="sweep-banner">🏆 <b>100:0 满贯横扫！</b> 零封对手，一分未失！</div>`;
+  }
+  return "";
+}
+
+function renderCalloutOverlay() {
+  const c = S.activeCallout;
+  if (!c) return "";
+  return (
+    `<div class="callout-overlay kind-${esc(c.kind)}" data-callout-id="${c.id}">` +
+    `<div class="callout-card">` +
+    `<div class="callout-title">${esc(c.title)}</div>` +
+    (c.detail ? `<div class="callout-detail">${esc(c.detail)}</div>` : "") +
+    `</div></div>`
+  );
+}
+
+function renderPosterModal() {
+  const p = S.poster;
+  if (!p) return "";
+  return (
+    `<div class="modal-backdrop" data-close-poster="1">` +
+    `<div class="modal-card poster-modal" role="dialog" aria-modal="true" aria-label="战绩海报">` +
+    `<div class="modal-head">` +
+    `<h2>🖼️ 战绩海报</h2>` +
+    `<button class="btn sm ghost" data-nav="close-poster">关闭 <span class="kbd">Esc</span></button>` +
+    `</div>` +
+    `<div class="poster-preview-wrap"><img class="poster-preview-img" src="${p.dataUrl}" alt="7鬼523 战绩海报" /></div>` +
+    `<div class="actions" style="margin-top:14px;justify-content:center">` +
+    `<button class="btn lg primary" data-nav="download-poster">💾 保存 PNG</button>` +
+    `<button class="btn lg" data-nav="copy-poster">📋 复制图片</button>` +
+    `<button class="btn lg ghost" data-nav="close-poster">关闭</button>` +
+    `</div>` +
+    `</div></div>`
+  );
+}
+
 function renderResult() {
   const snap = S.snap || {};
   const result = snap.result || {};
@@ -1609,9 +1648,11 @@ function renderResult() {
     `<div class="big-outcome ${humanWon ? "win" : oppWon ? "loss" : ""}">${aborted ? "本局已中止" : esc(result.outcome || "对局结束")}</div>` +
     `<div class="scores" style="flex-wrap:wrap">${scoreHTML}</div>` +
     `<p class="result-meta">${nP} 人 · ${hS} 张 · 对手 ${esc(oppLabel(opp))}</p>` +
+    sweepBannerHTML(scores, snap.human_seat, aborted) +
     unlockBannerHTML(result.newly_unlocked || snap.newly_unlocked) +
     `<div class="actions">` +
     `<button class="btn lg primary" data-nav="rematch">再来一局</button>` +
+    (!aborted ? `<button class="btn lg" data-nav="battle-poster">🖼️ 战绩海报</button>` : "") +
     (result.trace_path || snap.trace_path
       ? `<button class="btn lg" data-replay-path="${esc(result.trace_path || snap.trace_path)}">复盘回放</button>`
       : "") +
@@ -1644,6 +1685,7 @@ function renderRankingRound() {
     `<div class="screen"><div class="wrap"><div class="result-card">` +
     `<div class="big-outcome ${last.result === "win" ? "win" : last.result === "loss" ? "loss" : ""}">第 ${(last.index || 0) + 1}/${rk.games_total} 局 · ${label} ${formatRecordDelta(last)}</div>` +
     `<div class="scores"><div>你 <b>${(last.scores || [])[last.seat]}</b></div><div>${esc(oppLabel(last.opponent_id))} <b>${(last.scores || [])[1 - last.seat]}</b></div></div>` +
+    sweepBannerHTML(last.scores, last.seat, Boolean(last.forfeited)) +
     trialBannerHTML(last, rk.legend_trial) +
     shieldBannerHTML(last, rk.shields) +
     unlockBannerHTML(snap.newly_unlocked) +
@@ -1657,6 +1699,7 @@ function renderRankingRound() {
     `<table class="games"><thead><tr><th>局</th><th>对手</th><th>比分</th><th>结果</th><th>分数变化</th></tr></thead><tbody>${rows}</tbody></table>` +
     `<div class="actions">` +
     `<button class="btn lg primary" data-nav="continue">继续下一局</button>` +
+    `<button class="btn lg" data-nav="battle-poster">🖼️ 战绩海报</button>` +
     (snap.trace_path
       ? `<button class="btn lg" data-replay-path="${esc(snap.trace_path)}">复盘回放</button>`
       : "") +
@@ -1724,6 +1767,7 @@ function renderRankingSummary() {
     `<span class="badge">最近档 ${esc(oppLabel(nearest.id) || "—")} (${fmt(nearest.mu)})</span>` +
     (peakMu != null ? `<span class="badge sky">历史峰值 μ ${fmt(peakMu)}</span>` : "") +
     `</div></div></div>` +
+    (lastRec ? sweepBannerHTML(lastRec.scores, lastRec.seat, Boolean(lastRec.forfeited)) : "") +
     trialBannerHTML(lastRec, report.legend_trial || rk.legend_trial) +
     shieldBannerHTML(lastRec, report.shields || rk.shields) +
     unlockBannerHTML(snap.newly_unlocked) +
@@ -1734,6 +1778,7 @@ function renderRankingSummary() {
         ? `继续渡劫赛 (${Number(report.legend_trial.wins || 0)}-${Number(report.legend_trial.losses || 0)})`
         : "再来一局"
     }</button>` +
+    `<button class="btn lg" data-nav="battle-poster">🖼️ 战绩海报</button>` +
     (snap.trace_path
       ? `<button class="btn lg" data-replay-path="${esc(snap.trace_path)}">复盘回放</button>`
       : "") +
@@ -1895,6 +1940,281 @@ function opponentSortRank(oppId, label) {
   return 1000;
 }
 
+function isRankedTrace(tr) {
+  const m = String((tr && tr.mode) || "");
+  return m === "ranking" || m === "placement";
+}
+
+function buildRankedStats(stats, recentTraces) {
+  const rs = stats && stats.ranked_stats;
+  if (rs && typeof rs === "object" && Number(rs.games || 0) > 0) {
+    return {
+      games: Number(rs.games || 0),
+      wins: Number(rs.wins || 0),
+      losses: Number(rs.losses || 0),
+      draws: Number(rs.draws || 0),
+      total_score: Number(rs.total_score || 0),
+      by_players: rs.by_players && typeof rs.by_players === "object" ? rs.by_players : {},
+    };
+  }
+  const out = { games: 0, wins: 0, losses: 0, draws: 0, total_score: 0, by_players: {} };
+  (recentTraces || []).forEach((tr) => {
+    if (!tr || !isRankedTrace(tr)) return;
+    const nk = parsePlayersKey(tr.table) || "2";
+    const oid = String(tr.opponent_id || "").trim() || "unknown";
+    const sc = Number(tr.human_score || 0);
+    out.games += 1;
+    out.total_score += sc;
+    if (!out.by_players[nk]) {
+      out.by_players[nk] = { games: 0, wins: 0, losses: 0, draws: 0, total_score: 0, by_opponent: {} };
+    }
+    const p = out.by_players[nk];
+    p.games += 1;
+    p.total_score += sc;
+    if (!p.by_opponent[oid]) {
+      p.by_opponent[oid] = {
+        label: tr.opponent_label || oppLabel(oid),
+        games: 0,
+        wins: 0,
+        losses: 0,
+        draws: 0,
+        total_score: 0,
+      };
+    }
+    const o = p.by_opponent[oid];
+    if (tr.opponent_label) o.label = tr.opponent_label;
+    o.games += 1;
+    o.total_score += sc;
+    if (tr.result === "win") {
+      out.wins += 1;
+      p.wins += 1;
+      o.wins += 1;
+    } else if (tr.result === "draw") {
+      out.draws += 1;
+      p.draws += 1;
+      o.draws += 1;
+    } else {
+      out.losses += 1;
+      p.losses += 1;
+      o.losses += 1;
+    }
+  });
+  return out;
+}
+
+function renderRankTrendChart(prof) {
+  const winSize = Number((prof && prof.rank_window_size) || 20);
+  const cr = prof && prof.current_rank;
+  const rawHist = (cr && Array.isArray(cr.history) ? cr.history : []).filter(
+    (h) => h && typeof h.mu === "number" && Number.isFinite(h.mu)
+  );
+  let points = rawHist.slice(-winSize).map((h, i, arr) => {
+    const prevMu = i > 0 ? Number(arr[i - 1].mu) : null;
+    const delta = h.delta_mu != null ? Number(h.delta_mu) : (prevMu != null ? Number(h.mu) - prevMu : null);
+    let res = h.result || null;
+    if (!res && delta != null) {
+      res = delta > 0.01 ? "win" : (delta < -0.01 ? "loss" : (h.shield_used ? "loss" : "draw"));
+    }
+    return {
+      mu: Number(h.mu),
+      delta,
+      result: res,
+      opponent: h.opponent_label || "",
+      score: h.score_text || "",
+      shieldUsed: Boolean(h.shield_used),
+      trialEvent: h.trial_event || null,
+      at: h.at ? String(h.at).replace("T", " ") : "",
+    };
+  });
+
+  if (!points.length) {
+    const rankedTraces = ((prof && prof.recent_traces) || [])
+      .filter((tr) => tr && isRankedTrace(tr) && tr.mu_after != null)
+      .slice(0, winSize)
+      .reverse();
+    points = rankedTraces.map((tr) => ({
+      mu: Number(tr.mu_after),
+      delta: tr.delta_mu != null ? Number(tr.delta_mu) : null,
+      result: tr.result || null,
+      opponent: tr.opponent_label || oppLabel(tr.opponent_id),
+      score: tr.opp_score != null ? `${tr.human_score}:${tr.opp_score}` : `${tr.human_score}分`,
+      shieldUsed: Boolean(tr.shield_used),
+      trialEvent: tr.trial_event || null,
+      at: tr.played_at ? String(tr.played_at).replace("T", " ") : "",
+    }));
+  }
+
+  if (!points.length) {
+    return (
+      `<div class="trend-card">` +
+      `<div class="trend-head"><span class="trend-title">📈 最近 ${winSize} 场排位走势</span></div>` +
+      `<div class="trend-empty muted-cell">完成排位赛后，将在此展示最近 ${winSize} 场排位分折线走势图。</div>` +
+      `</div>`
+    );
+  }
+
+  const n = points.length;
+  const mus = points.map((p) => p.mu);
+  const rawMin = Math.min(...mus);
+  const rawMax = Math.max(...mus);
+  const pad = Math.max(6, (rawMax - rawMin) * 0.18);
+  const yMin = Math.floor((rawMin - pad) / 5) * 5;
+  const yMax = Math.ceil((rawMax + pad) / 5) * 5;
+  const ySpan = Math.max(10, yMax - yMin);
+
+  const W = 680;
+  const H = 200;
+  const PL = 46;
+  const PR = 74;
+  const PT = 18;
+  const PB = 26;
+  const plotW = W - PL - PR;
+  const plotH = H - PT - PB;
+
+  const xOf = (i) => (n === 1 ? PL + plotW / 2 : PL + (i / (n - 1)) * plotW);
+  const yOf = (mu) => PT + ((yMax - mu) / ySpan) * plotH;
+
+  const tiers = (S.cfg && Array.isArray(S.cfg.rank_tiers) ? S.cfg.rank_tiers : [
+    { label: "白银", color: "#c0c8d4", min_mu: 80 },
+    { label: "黄金", color: "#f4c553", min_mu: 125 },
+    { label: "铂金", color: "#67e8f9", min_mu: 175 },
+    { label: "钻石", color: "#a78bfa", min_mu: 215 },
+    { label: "宗师", color: "#fb923c", min_mu: 240 },
+    { label: "传说", color: "#fde047", min_mu: 260 },
+  ]).filter((t) => Number(t.min_mu) > 0 && Number(t.min_mu) >= yMin && Number(t.min_mu) <= yMax);
+
+  const yTicks = [yMax, yMin + ySpan / 2, yMin];
+  const gridSVG = yTicks
+    .map((val) => {
+      const y = yOf(val).toFixed(1);
+      return (
+        `<line x1="${PL}" y1="${y}" x2="${W - PR}" y2="${y}" class="trend-grid-line" />` +
+        `<text x="${PL - 8}" y="${(Number(y) + 4).toFixed(1)}" text-anchor="end" class="trend-axis-txt">${val.toFixed(0)}</text>`
+      );
+    })
+    .join("");
+
+  const tierSVG = tiers
+    .map((t) => {
+      const y = yOf(Number(t.min_mu)).toFixed(1);
+      const shortLbl = String(t.label || "").slice(0, 2);
+      return (
+        `<line x1="${PL}" y1="${y}" x2="${W - PR}" y2="${y}" stroke="${esc(t.color || "#f4c553")}" stroke-opacity="0.45" stroke-dasharray="4 4" stroke-width="1.2" />` +
+        `<text x="${W - PR + 6}" y="${(Number(y) + 3.5).toFixed(1)}" fill="${esc(t.color || "#f4c553")}" class="trend-tier-txt">${Number(t.min_mu)} ${esc(shortLbl)}</text>`
+      );
+    })
+    .join("");
+
+  const coords = points.map((p, i) => [xOf(i), yOf(p.mu)]);
+  const linePts = coords.map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`).join(" ");
+  const areaPath =
+    n >= 2
+      ? `M ${coords[0][0].toFixed(1)},${(PT + plotH).toFixed(1)} ` +
+        coords.map(([x, y]) => `L ${x.toFixed(1)},${y.toFixed(1)}`).join(" ") +
+        ` L ${coords[n - 1][0].toFixed(1)},${(PT + plotH).toFixed(1)} Z`
+      : "";
+
+  const selIdx =
+    S.trendSelectedIdx != null && S.trendSelectedIdx >= 0 && S.trendSelectedIdx < n
+      ? S.trendSelectedIdx
+      : n - 1;
+  const selPt = points[selIdx];
+
+  const dotsSVG = points
+    .map((p, i) => {
+      const [x, y] = coords[i];
+      const isSel = i === selIdx;
+      const isLast = i === n - 1;
+      let fill = "#f4c553";
+      if (p.shieldUsed) fill = "#67e8f9";
+      else if (p.trialEvent === "passed") fill = "#fde047";
+      else if (p.result === "win") fill = "#5ce09e";
+      else if (p.result === "loss") fill = "#ff7b72";
+      const r = isSel ? 5.6 : (isLast ? 4.8 : 3.9);
+      const tipParts = [
+        `第 ${i + 1}/${n} 场`,
+        p.opponent || null,
+        p.score || null,
+        `μ ${fmt(p.mu)}`,
+        p.shieldUsed ? "🛡️免掉段" : (p.delta != null ? fmtSigned(p.delta, 1) : null),
+        p.at || null,
+      ].filter(Boolean);
+      return (
+        `<g class="trend-dot-g" data-trend-idx="${i}" role="button" tabindex="0">` +
+        (isSel ? `<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="9.5" fill="${fill}" fill-opacity="0.22" />` : "") +
+        `<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="${r}" fill="${fill}" stroke="#081a13" stroke-width="1.6">` +
+        `<title>${esc(tipParts.join(" · "))}</title></circle>` +
+        `<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="12" fill="transparent" />` +
+        `</g>`
+      );
+    })
+    .join("");
+
+  const xLabels = [];
+  if (n >= 2) {
+    xLabels.push(`<text x="${PL}" y="${H - 6}" text-anchor="start" class="trend-axis-txt">#1</text>`);
+    if (n >= 5) {
+      const mid = Math.floor(n / 2);
+      xLabels.push(`<text x="${xOf(mid).toFixed(1)}" y="${H - 6}" text-anchor="middle" class="trend-axis-txt">#${mid + 1}</text>`);
+    }
+    xLabels.push(`<text x="${W - PR}" y="${H - 6}" text-anchor="end" class="trend-axis-txt">最新 (#${n})</text>`);
+  }
+
+  const netWindow = n >= 2 ? points[n - 1].mu - points[0].mu : (points[0].delta || 0);
+  const netBadge = formatDeltaBadge(netWindow);
+
+  const formStrip = points
+    .map((p, i) => {
+      let cls = "d";
+      let txt = "平";
+      if (p.trialEvent === "passed") { cls = "tr"; txt = "圣"; }
+      else if (p.shieldUsed) { cls = "sh"; txt = "保"; }
+      else if (p.result === "win") { cls = "w"; txt = "胜"; }
+      else if (p.result === "loss") { cls = "l"; txt = "负"; }
+      return `<button type="button" class="form-chip ${cls} ${i === selIdx ? "on" : ""}" data-trend-idx="${i}" title="第 ${i + 1} 场 · μ ${fmt(p.mu)}">${txt}</button>`;
+    })
+    .join("");
+
+  const selDeltaHTML = selPt.shieldUsed
+    ? `<span class="rank-delta shield">🛡️ 免掉段</span>`
+    : (selPt.trialEvent === "passed"
+        ? `<span class="rank-delta trial-pass">⚡ 渡劫成功</span>`
+        : (selPt.delta != null ? formatDeltaBadge(selPt.delta) : ""));
+  const selMeta = [
+    `第 ${selIdx + 1}/${n} 场`,
+    selPt.opponent ? `vs ${esc(selPt.opponent)}` : "",
+    selPt.score ? esc(selPt.score) : "",
+    `μ <b>${fmt(selPt.mu)}</b>`,
+    selDeltaHTML,
+    selPt.at ? `<span class="muted-cell">${esc(selPt.at)}</span>` : "",
+  ].filter(Boolean).join(" · ");
+
+  return (
+    `<div class="trend-card">` +
+    `<div class="trend-head">` +
+    `<div class="trend-title-row"><span class="trend-title">📈 最近 ${n} 场排位走势</span><span class="badge">窗口 ${winSize} 场</span>${netBadge}</div>` +
+    `<div class="trend-legend"><span><i class="dot w"></i>胜</span><span><i class="dot l"></i>负</span><span><i class="dot d"></i>平</span><span><i class="dot sh"></i>保护</span></div>` +
+    `</div>` +
+    `<div class="trend-readout">${selMeta}</div>` +
+    `<div class="trend-svg-wrap">` +
+    `<svg viewBox="0 0 ${W} ${H}" class="trend-svg" role="img" aria-label="最近 ${n} 场排位分数变化折线图">` +
+    `<defs><linearGradient id="trendAreaGrad" x1="0" y1="0" x2="0" y2="1">` +
+    `<stop offset="0%" stop-color="#f4c553" stop-opacity="0.28" />` +
+    `<stop offset="100%" stop-color="#f4c553" stop-opacity="0.01" />` +
+    `</linearGradient></defs>` +
+    gridSVG +
+    tierSVG +
+    (areaPath ? `<path d="${areaPath}" fill="url(#trendAreaGrad)" />` : "") +
+    (n >= 2 ? `<polyline points="${linePts}" fill="none" stroke="#f4c553" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round" />` : "") +
+    dotsSVG +
+    xLabels.join("") +
+    `</svg>` +
+    `</div>` +
+    `<div class="trend-form-row"><span class="muted-cell">近期战绩</span><div class="trend-form-strip">${formStrip}</div></div>` +
+    `</div>`
+  );
+}
+
 function renderCareer() {
   const prof = S.profile || {};
   const stats = prof.stats || {};
@@ -1904,9 +2224,11 @@ function renderCareer() {
   const unlockedMap = prof.achievements || {};
   const careerRecords = prof.career_records || prof.saved_scores || [];
   const recentTraces = prof.recent_traces || [];
-  const byPlayers = buildStatsByPlayers(stats, recentTraces);
+  const rankedStats = buildRankedStats(stats, recentTraces);
+  const byPlayers = rankedStats.by_players || {};
   const activeUser = S.accountState && S.accountState.active_account;
-  const winRate = stats.games_played ? Math.round((100 * (stats.wins || 0)) / stats.games_played) : 0;
+  const rankedGames = rankedStats.games || 0;
+  const winRate = rankedGames ? Math.round((100 * (rankedStats.wins || 0)) / rankedGames) : 0;
   const tab = S.careerTab || "achievements";
 
   const achHTML = catalog
@@ -2024,30 +2346,56 @@ function renderCareer() {
           return html;
         })
         .join("")
-    : `<tr><td colspan="5" class="muted-cell">暂无对局统计</td></tr>`;
+    : `<tr><td colspan="5" class="muted-cell">暂无排位对局统计（自由对战不计入排位统计）</td></tr>`;
 
-  const traceRows = recentTraces.length
-    ? recentTraces
-        .slice(0, 20)
+  const totalTraceCount = recentTraces.length;
+  const rankedTraceCount = recentTraces.filter((tr) => isRankedTrace(tr)).length;
+  const freeTraceCount = totalTraceCount - rankedTraceCount;
+  const traceFilter = S.traceFilter || "all";
+  const traceSort = S.traceSort || "desc";
+
+  let filteredTraces = recentTraces.filter((tr) => {
+    if (!tr) return false;
+    if (traceFilter === "ranking") return isRankedTrace(tr);
+    if (traceFilter === "free") return !isRankedTrace(tr);
+    return true;
+  });
+  filteredTraces = filteredTraces.slice().sort((a, b) => {
+    const ta = String((a && a.played_at) || "");
+    const tb = String((b && b.played_at) || "");
+    return traceSort === "asc" ? ta.localeCompare(tb) : tb.localeCompare(ta);
+  });
+
+  const traceRows = filteredTraces.length
+    ? filteredTraces
         .map((tr) => {
+          const isRk = isRankedTrace(tr);
           const resZh = tr.result === "win" ? "胜" : tr.result === "loss" ? "负" : "平";
           const resCls = tr.result === "win" ? "w" : tr.result === "loss" ? "l" : "d";
-          const modeZh = tr.mode === "ranking" || tr.mode === "placement" ? "排位" : "自由";
+          const modeBadge = isRk
+            ? `<span class="badge gold">排位赛</span>`
+            : `<span class="badge">自由对战</span>`;
           const scoreStr = tr.opp_score != null ? `${tr.human_score}:${tr.opp_score}` : `${tr.human_score}分`;
+          let rankDeltaCell = `<span class="muted-cell">—</span>`;
+          if (isRk && tr.mu_after != null) {
+            const arrow = tr.mu_before != null ? `${fmt(tr.mu_before)} → ` : "";
+            rankDeltaCell = `<span class="trace-rank-delta">${arrow}<b>${fmt(tr.mu_after)}</b> ${formatRecordDelta(tr)}</span>`;
+          }
           const tip = `步数 ${tr.steps || 0}${tr.trace_path ? ` · ${tr.trace_path}` : ""}`;
           const canReplay = Boolean(tr.trace_path);
           return (
             `<tr title="${esc(tip)}"><td>${esc((tr.played_at || "").replace("T", " "))}</td>` +
-            `<td><span class="badge">${modeZh}</span></td>` +
+            `<td>${modeBadge}</td>` +
             `<td>${esc(tr.table || "2x7")}</td>` +
             `<td>${esc(tr.opponent_label || oppLabel(tr.opponent_id))}</td>` +
             `<td>${scoreStr}</td>` +
             `<td class="${resCls}"><b>${resZh}</b></td>` +
+            `<td>${rankDeltaCell}</td>` +
             `<td>${canReplay ? `<button class="btn sm ghost" data-replay-id="${esc(tr.id || "")}" data-replay-path="${esc(tr.trace_path)}">回放</button>` : `<span class="muted-cell">—</span>`}</td></tr>`
           );
         })
         .join("")
-    : `<tr><td colspan="7" class="muted-cell">暂无对局记录</td></tr>`;
+    : `<tr><td colspan="8" class="muted-cell">暂无符合筛选条件的对局记录</td></tr>`;
 
   let tabBody = "";
   if (tab === "ranks") {
@@ -2058,8 +2406,17 @@ function renderCareer() {
   } else if (tab === "stats") {
     tabBody =
       `<div class="setup-card">` +
+      `<div class="stats-section-head"><span>排位赛对局统计</span><small class="muted-cell">仅统计排位赛数据，不含自由对战</small></div>` +
       `<div class="table-scroll stats-scroll"><table class="games stats-table"><thead><tr><th>牌桌人数 / 对手</th><th class="num">局数</th><th class="num">胜/负/平</th><th class="num">胜率</th><th class="num">均分</th></tr></thead><tbody>${playerStatRows}</tbody></table></div>` +
-      `<div class="table-scroll stats-scroll stats-traces-scroll"><table class="games"><thead><tr><th>时间</th><th>模式</th><th>牌桌</th><th>对手</th><th>比分</th><th>结果</th><th>复盘</th></tr></thead><tbody>${traceRows}</tbody></table></div>` +
+      `<div class="trace-filter-bar">` +
+      `<div class="seg trace-filter-seg">` +
+      `<button data-trace-filter="all" class="${traceFilter === "all" ? "on" : ""}">全部 (${totalTraceCount})</button>` +
+      `<button data-trace-filter="ranking" class="${traceFilter === "ranking" ? "on" : ""}">排位赛 (${rankedTraceCount})</button>` +
+      `<button data-trace-filter="free" class="${traceFilter === "free" ? "on" : ""}">自由对战 (${freeTraceCount})</button>` +
+      `</div>` +
+      `<button class="btn sm ghost" data-trace-sort="toggle">按时间：${traceSort === "desc" ? "↓ 最新优先" : "↑ 最早优先"}</button>` +
+      `</div>` +
+      `<div class="table-scroll stats-scroll stats-traces-scroll"><table class="games"><thead><tr><th>时间</th><th>模式</th><th>牌桌</th><th>对手</th><th>比分</th><th>结果</th><th>分数变化</th><th>复盘</th></tr></thead><tbody>${traceRows}</tbody></table></div>` +
       `</div>`;
   } else {
     tabBody =
@@ -2092,11 +2449,12 @@ function renderCareer() {
         `</div>`) +
     `</div></div>` +
     `<div class="career-stats-grid">` +
-    `<div class="career-stat-box"><b>${stats.games_played || 0}</b><span>总对局</span></div>` +
-    `<div class="career-stat-box"><b>${winRate}%</b><span>胜率</span></div>` +
-    `<div class="career-stat-box"><b>${stats.best_streak || 0}</b><span>最高连胜</span></div>` +
+    `<div class="career-stat-box"><b>${rankedGames}</b><span>排位局数</span></div>` +
+    `<div class="career-stat-box"><b>${rankedGames ? `${winRate}%` : "—"}</b><span>排位胜率</span></div>` +
+    `<div class="career-stat-box"><b>${stats.best_ranked_streak || 0}</b><span>排位最高连胜</span></div>` +
     `<div class="career-stat-box"><b>${prof.peak_mu != null ? fmt(prof.peak_mu) : "—"}</b><span>排位峰值</span></div>` +
     `</div>` +
+    renderRankTrendChart(prof) +
     `</div>` +
     `<div class="tab-bar" role="tablist">` +
     `<button class="tab-btn ${tab === "achievements" ? "on" : ""}" data-career-tab="achievements">成就徽章 (${Object.keys(unlockedMap).length}/${catalog.length})</button>` +
@@ -2412,7 +2770,9 @@ function render() {
   const app = $("#app");
   app.innerHTML =
     screenHTML() +
+    renderCalloutOverlay() +
     renderRulesModal() +
+    renderPosterModal() +
     (S.busy ? `<div class="busy"><div class="busy-pill"><span class="spinner"></span>对手思考中…</div></div>` : "");
   applyHighlight();
   if (S.screen === "replay") {
@@ -2623,6 +2983,471 @@ function closeReplay() {
   render();
 }
 
+let calloutTimer = null;
+
+function showHighlightCallout(kind, title, detail, durationMs = 2100) {
+  if (calloutTimer != null) {
+    clearTimeout(calloutTimer);
+    calloutTimer = null;
+  }
+  const id = Date.now() + Math.floor(Math.random() * 1000);
+  S.activeCallout = { kind, title, detail, id };
+  calloutTimer = setTimeout(() => {
+    calloutTimer = null;
+    if (S.activeCallout && S.activeCallout.id === id) {
+      S.activeCallout = null;
+      const el = document.querySelector(`.callout-overlay[data-callout-id="${id}"]`);
+      if (el) el.remove();
+      const felt = document.querySelector(".va-felt.felt-shake");
+      if (felt) felt.classList.remove("felt-shake");
+    }
+  }, durationMs);
+}
+
+function checkSnapshotCallouts(snap) {
+  if (!snap) return;
+  const phase = snap.phase;
+
+  // 1. Live engine highlights (counter_bomb > big_dig > big_bomb).
+  const hls = Array.isArray(snap.highlights) ? snap.highlights : [];
+  const fresh = hls.filter((h) => Number(h.seq || 0) > S.lastHighlightSeq);
+  if (fresh.length) {
+    S.lastHighlightSeq = Math.max(...fresh.map((h) => Number(h.seq || 0)));
+    const prio = { counter_bomb: 3, big_dig: 2, big_bomb: 1 };
+    const top = fresh.reduce((best, cur) =>
+      (prio[cur.kind] || 0) >= (prio[best.kind] || 0) ? cur : best
+    );
+    showHighlightCallout(top.kind, top.title, top.detail, 2100);
+    return;
+  }
+
+  // 2. Bo5 Legend Promotion Trial match point banner on game start.
+  const rk = snap.ranking;
+  if (phase === "human" && rk && rk.legend_trial && rk.legend_trial.active) {
+    const tr = rk.legend_trial;
+    const w = Number(tr.wins || 0);
+    const l = Number(tr.losses || 0);
+    if (w === 2 || l === 2) {
+      const mpKey = `${rk.session_id || "s"}:${rk.games_played || 0}:${w}-${l}`;
+      if (mpKey !== S.lastMatchPointKey) {
+        S.lastMatchPointKey = mpKey;
+        if (w === 2 && l === 2) {
+          showHighlightCallout("trial_match_point", "⚡ 渡劫决胜局 · 2-2 赛点！", "一局定乾坤，胜即登顶传说牌圣！", 2600);
+        } else if (w === 2) {
+          showHighlightCallout("trial_match_point", `⚡ 渡劫晋级赛点（${w}-${l}）！`, "再胜 1 局即可晋升传说牌圣！", 2400);
+        } else {
+          showHighlightCallout("trial_match_point", `🔥 渡劫背水一战（${w}-${l}）！`, "退无可退，顶住压力绝地反击！", 2400);
+        }
+        return;
+      }
+    }
+  }
+
+  // 3. 100:0 sweep celebration on game end.
+  if (phase === "game_over" || phase === "round_over" || phase === "session_over") {
+    let scores = snap.scores || [];
+    let seat = Number(snap.human_seat || 0);
+    let forfeited = false;
+    let sweepKey = `${phase}:${snap.seed || 0}:${snap.turn || 0}`;
+    if (rk) {
+      const recs = (rk.report && rk.report.records) || rk.records || [];
+      const last = recs[recs.length - 1];
+      if (last) {
+        scores = last.scores || [];
+        seat = Number(last.seat || 0);
+        forfeited = Boolean(last.forfeited);
+        sweepKey = `rk:${rk.session_id || ""}:${last.index}:${last.seed}`;
+      }
+    }
+    const myScore = Number(scores[seat] || 0);
+    const othersZero = scores.length >= 2 && scores.every((v, idx) => idx === seat || Number(v || 0) === 0);
+    if (!forfeited && myScore >= 100 && othersZero && sweepKey !== S.lastSweepKey) {
+      S.lastSweepKey = sweepKey;
+      showHighlightCallout("sweep_100", "🏆 100:0 满贯横扫！", "零封对手，一分未失！", 2600);
+    }
+  }
+}
+
+function _roundRectPath(ctx, x, y, w, h, r) {
+  const rad = Math.min(r, w / 2, h / 2);
+  ctx.beginPath();
+  ctx.moveTo(x + rad, y);
+  ctx.arcTo(x + w, y, x + w, y + h, rad);
+  ctx.arcTo(x + w, y + h, x, y + h, rad);
+  ctx.arcTo(x, y + h, x, y, rad);
+  ctx.arcTo(x, y, x + w, y, rad);
+  ctx.closePath();
+}
+
+function buildBattlePosterData() {
+  const snap = S.snap || {};
+  const prof = S.profile || {};
+  const acct = (S.accountState && S.accountState.current) || snap.account || null;
+  const playerName = (acct && acct.username) || prof.player_name || "牌桌挑战者";
+  const rk = snap.ranking || null;
+  const report = rk && rk.report;
+  const recs = (report && report.records) || (rk && rk.records) || [];
+  const lastRec = recs.length ? recs[recs.length - 1] : null;
+  const isRanked = snap.mode === "ranking" && Boolean(rk);
+  const feats = snap.game_feats || {};
+  const now = new Date();
+  const dateStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")} ${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`;
+
+  let myScore = 0;
+  let oppScore = 0;
+  let oppName = "";
+  let outcome = "draw";
+  let scoreDisplay = "";
+  let subline = "";
+  let tier = (report && report.tier) || (rk && rk.estimate && rk.estimate.tier) || (prof.current_rank && prof.current_rank.tier) || null;
+  let muVal = report && report.human ? Number(report.human.mu) : (rk && rk.estimate ? Number(rk.estimate.mu) : (prof.current_rank ? Number(prof.current_rank.mu) : null));
+  let deltaText = "";
+  let sessionText = "";
+  let trial = (report && report.legend_trial) || (rk && rk.legend_trial) || null;
+  let trialEvent = lastRec && lastRec.trial_event;
+  let shieldUsed = Boolean(lastRec && lastRec.shield_used);
+  let seedVal = (lastRec && lastRec.seed) || snap.seed;
+
+  if (isRanked && lastRec) {
+    myScore = Number((lastRec.scores || [])[lastRec.seat] || 0);
+    oppScore = Number((lastRec.scores || [])[1 - lastRec.seat] || 0);
+    oppName = oppLabel(lastRec.opponent_id);
+    outcome = lastRec.result || "draw";
+    scoreDisplay = `${myScore} : ${oppScore}`;
+    const h = report && report.human;
+    if (h) {
+      sessionText = `本轮 ${h.wins || 0}胜 ${h.losses || 0}负${h.draws ? ` ${h.draws}平` : ""}`;
+    }
+    if (trialEvent === "passed") deltaText = "⚡ 渡劫成功";
+    else if (trialEvent === "failed") deltaText = "渡劫未成 → 255.0";
+    else if (trialEvent === "progress") deltaText = `⚡ 渡劫 ${lastRec.trial_wins}-${lastRec.trial_losses}`;
+    else if (shieldUsed) deltaText = "🛡️ 保护卡免掉段";
+    else deltaText = `本局 ${fmtSigned(lastRec.delta_mu, 1)}`;
+    subline = trialEvent || (trial && trial.active) ? "排位赛 · 传说渡劫赛 (Bo5)" : "排位赛 · 2人 7张";
+  } else {
+    const scores = snap.scores || [];
+    const hs = Number(snap.human_seat || 0);
+    const nP = Number(snap.num_players || scores.length || 2);
+    const hS = Number(snap.hand_size || 7);
+    myScore = Number(scores[hs] || 0);
+    oppName = oppLabel(snap.opponent || {});
+    subline = `自由对局 · ${nP}人 ${hS}张`;
+    if (nP === 2) {
+      oppScore = Number(scores[1 - hs] || 0);
+      scoreDisplay = `${myScore} : ${oppScore}`;
+      outcome = myScore > oppScore ? "win" : (myScore < oppScore ? "loss" : "draw");
+    } else {
+      const sorted = scores.map((s, i) => ({ s: Number(s), i })).sort((a, b) => b.s - a.s);
+      const rank = sorted.findIndex((x) => x.i === hs) + 1;
+      scoreDisplay = `第 ${rank} 名 · ${myScore} 分`;
+      outcome = rank === 1 ? "win" : "loss";
+    }
+  }
+
+  const isSweep = outcome === "win" && myScore >= 100 && oppScore === 0;
+  let heroTitle = outcome === "win" ? "✨ 对局告捷" : (outcome === "loss" ? "🎴 牌局战报" : "🤝 势均力敌");
+  let heroColor = outcome === "win" ? "#5ce09e" : (outcome === "loss" ? "#f4c553" : "#67e8f9");
+  if (trialEvent === "passed") {
+    heroTitle = "🏆 渡劫成功 · 传说牌圣";
+    heroColor = "#fde047";
+  } else if (isSweep) {
+    heroTitle = "🏆 100:0 满贯横扫";
+    heroColor = "#fde047";
+  } else if (feats.desperate_comeback && outcome === "win") {
+    heroTitle = "⚔️ 绝境翻盘";
+    heroColor = "#fb923c";
+  } else if (trialEvent === "entered") {
+    heroTitle = "⚡ 开启传说渡劫赛";
+    heroColor = "#fde047";
+  } else if (trialEvent === "progress") {
+    heroTitle = `⚡ 传说渡劫赛 ${lastRec.trial_wins}-${lastRec.trial_losses}`;
+    heroColor = "#fde047";
+  } else if (shieldUsed) {
+    heroTitle = "🛡️ 段位保护卡护体";
+    heroColor = "#67e8f9";
+  }
+
+  const tags = [];
+  if (Number(feats.bombs_played || 0) > 0) tags.push(`💣 炸弹 ×${feats.bombs_played}`);
+  if (feats.counter_bomb) tags.push("💥 反压炸弹");
+  if (feats.big_dig) tags.push("⛏️ 满载撬底");
+  if (feats.decisive_blow) tags.push("🔨 一锤定音");
+  if (prof.peak_mu != null) tags.push(`历史峰值 ${fmt(prof.peak_mu)}`);
+  if (seedVal != null) tags.push(`种子 #${seedVal}`);
+
+  return {
+    playerName,
+    dateStr,
+    subline,
+    heroTitle,
+    heroColor,
+    scoreDisplay,
+    oppName,
+    outcome,
+    isRanked,
+    tier,
+    muVal,
+    deltaText,
+    sessionText,
+    trial,
+    trialEvent,
+    lastRec,
+    tags: tags.slice(0, 6),
+  };
+}
+
+function openBattlePoster() {
+  const d = buildBattlePosterData();
+  const W = 900;
+  const H = 1200;
+  const canvas = document.createElement("canvas");
+  canvas.width = W;
+  canvas.height = H;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) {
+    toast("当前浏览器不支持 Canvas 绘图");
+    return;
+  }
+
+  const fontStack = '"PingFang SC", "Microsoft YaHei", "Noto Sans SC", system-ui, sans-serif';
+
+  // Background felt gradient
+  const bg = ctx.createRadialGradient(W * 0.5, H * 0.28, 60, W * 0.5, H * 0.5, H * 0.72);
+  bg.addColorStop(0, "#144935");
+  bg.addColorStop(0.55, "#0b2a1f");
+  bg.addColorStop(1, "#06150f");
+  ctx.fillStyle = bg;
+  ctx.fillRect(0, 0, W, H);
+
+  // Subtle decorative rings
+  ctx.save();
+  ctx.strokeStyle = "rgba(244, 197, 83, 0.10)";
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.arc(W * 0.85, H * 0.14, 190, 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.arc(W * 0.14, H * 0.86, 220, 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.restore();
+
+  // Outer gold card frame
+  _roundRectPath(ctx, 36, 36, W - 72, H - 72, 34);
+  ctx.strokeStyle = "rgba(244, 197, 83, 0.42)";
+  ctx.lineWidth = 2.5;
+  ctx.stroke();
+
+  _roundRectPath(ctx, 48, 48, W - 96, H - 96, 26);
+  ctx.strokeStyle = "rgba(244, 197, 83, 0.14)";
+  ctx.lineWidth = 1.5;
+  ctx.stroke();
+
+  // Top header: brand + timestamp
+  ctx.fillStyle = "#f4c553";
+  ctx.font = `800 40px ${fontStack}`;
+  ctx.textAlign = "left";
+  ctx.fillText("7鬼523", 84, 118);
+
+  ctx.fillStyle = "rgba(235, 246, 240, 0.65)";
+  ctx.font = `500 22px ${fontStack}`;
+  ctx.fillText(d.subline, 84, 154);
+
+  ctx.textAlign = "right";
+  ctx.fillStyle = "rgba(235, 246, 240, 0.52)";
+  ctx.font = `500 20px ${fontStack}`;
+  ctx.fillText(d.dateStr, W - 84, 116);
+
+  // Hero highlight stamp pill
+  ctx.textAlign = "center";
+  _roundRectPath(ctx, 130, 192, W - 260, 76, 38);
+  ctx.fillStyle = "rgba(255, 255, 255, 0.06)";
+  ctx.fill();
+  ctx.strokeStyle = d.heroColor;
+  ctx.lineWidth = 2.5;
+  ctx.stroke();
+  ctx.fillStyle = d.heroColor;
+  ctx.font = `800 34px ${fontStack}`;
+  ctx.fillText(d.heroTitle, W / 2, 243);
+
+  // Player + Tier block
+  const tierIcon = (d.tier && d.tier.icon) || "🏅";
+  const tierLabel = (d.tier && d.tier.label) || "牌桌挑战者";
+  const tierColor = (d.tier && d.tier.color) || "#ffe28a";
+
+  ctx.fillStyle = "#f4faf6";
+  ctx.font = `700 38px ${fontStack}`;
+  ctx.fillText(d.playerName, W / 2, 338);
+
+  if (d.tier) {
+    ctx.fillStyle = tierColor;
+    ctx.font = `800 30px ${fontStack}`;
+    ctx.fillText(`${tierIcon} ${tierLabel}`, W / 2, 386);
+  }
+
+  // Central Scoreboard panel
+  _roundRectPath(ctx, 84, 428, W - 168, 250, 28);
+  ctx.fillStyle = "rgba(5, 19, 14, 0.62)";
+  ctx.fill();
+  ctx.strokeStyle = "rgba(255, 255, 255, 0.14)";
+  ctx.lineWidth = 1.5;
+  ctx.stroke();
+
+  ctx.fillStyle = "rgba(235, 246, 240, 0.65)";
+  ctx.font = `600 24px ${fontStack}`;
+  ctx.fillText(`你  VS  ${d.oppName || "AI 对手"}`, W / 2, 484);
+
+  ctx.fillStyle = d.outcome === "win" ? "#8cf0bc" : (d.outcome === "loss" ? "#ffaaa3" : "#fef08a");
+  ctx.font = `900 94px ${fontStack}`;
+  ctx.fillText(d.scoreDisplay, W / 2, 594);
+
+  if (d.deltaText || d.sessionText) {
+    ctx.fillStyle = "#ffe28a";
+    ctx.font = `700 26px ${fontStack}`;
+    ctx.fillText([d.deltaText, d.sessionText].filter(Boolean).join("  ·  "), W / 2, 648);
+  }
+
+  // Ranked Rating + Bo5 Trial panel
+  let nextY = 716;
+  if (d.muVal != null) {
+    _roundRectPath(ctx, 84, nextY, W - 168, 152, 24);
+    ctx.fillStyle = "rgba(255, 255, 255, 0.045)";
+    ctx.fill();
+    ctx.strokeStyle = "rgba(244, 197, 83, 0.24)";
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+
+    ctx.textAlign = "left";
+    ctx.fillStyle = "rgba(235, 246, 240, 0.62)";
+    ctx.font = `600 22px ${fontStack}`;
+    ctx.fillText("当前排位分 μ", 124, nextY + 52);
+
+    ctx.fillStyle = "#ffffff";
+    ctx.font = `900 58px ${fontStack}`;
+    ctx.fillText(fmt(d.muVal), 124, nextY + 120);
+
+    // Optional Bo5 pips on right side if trial active or just finished
+    const showTrial = Boolean(d.trialEvent || (d.trial && d.trial.active));
+    if (showTrial) {
+      const tw = d.trialEvent ? Number(d.lastRec.trial_wins || 0) : Number((d.trial && d.trial.wins) || 0);
+      const tl = d.trialEvent ? Number(d.lastRec.trial_losses || 0) : Number((d.trial && d.trial.losses) || 0);
+      const maxG = Number((d.trial && d.trial.max_games) || 5);
+      const hist = d.trialEvent ? (d.lastRec.trial_history || []) : ((d.trial && d.trial.history) || []);
+      const decided = hist.filter((x) => x === "W" || x === "L");
+
+      ctx.textAlign = "right";
+      ctx.fillStyle = "#fde047";
+      ctx.font = `700 24px ${fontStack}`;
+      ctx.fillText(`⚡ Bo${maxG} 渡劫 ${tw}胜 ${tl}负`, W - 124, nextY + 54);
+
+      const pipR = 20;
+      const gap = 52;
+      const startX = W - 124 - (maxG - 1) * gap - pipR;
+      const pipY = nextY + 102;
+      for (let i = 0; i < maxG; i++) {
+        const cx = startX + i * gap;
+        const ch = decided.length ? decided[i] : (i < tw ? "W" : (i < tw + tl ? "L" : null));
+        ctx.beginPath();
+        ctx.arc(cx, pipY, pipR, 0, Math.PI * 2);
+        if (ch === "W") {
+          ctx.fillStyle = "rgba(92, 224, 158, 0.28)";
+          ctx.fill();
+          ctx.strokeStyle = "#5ce09e";
+          ctx.lineWidth = 3;
+          ctx.stroke();
+          ctx.fillStyle = "#8cf0bc";
+          ctx.textAlign = "center";
+          ctx.font = `800 22px ${fontStack}`;
+          ctx.fillText("✓", cx, pipY + 8);
+        } else if (ch === "L") {
+          ctx.fillStyle = "rgba(229, 83, 75, 0.28)";
+          ctx.fill();
+          ctx.strokeStyle = "#e5534b";
+          ctx.lineWidth = 3;
+          ctx.stroke();
+          ctx.fillStyle = "#ffaaa3";
+          ctx.textAlign = "center";
+          ctx.font = `800 22px ${fontStack}`;
+          ctx.fillText("✕", cx, pipY + 8);
+        } else {
+          ctx.fillStyle = "rgba(255, 255, 255, 0.06)";
+          ctx.fill();
+          ctx.strokeStyle = "rgba(253, 224, 71, 0.45)";
+          ctx.lineWidth = 2;
+          ctx.stroke();
+        }
+      }
+    } else if (d.tier) {
+      ctx.textAlign = "right";
+      ctx.fillStyle = tierColor;
+      ctx.font = `800 32px ${fontStack}`;
+      ctx.fillText(`${tierIcon} ${tierLabel}`, W - 124, nextY + 94);
+    }
+    nextY += 186;
+  }
+
+  // Highlight tags pills
+  if (d.tags.length) {
+    ctx.textAlign = "center";
+    ctx.font = `600 22px ${fontStack}`;
+    let curX = 84;
+    let curY = nextY + 12;
+    const maxW = W - 84;
+    for (const tag of d.tags) {
+      const tw = ctx.measureText(tag).width + 38;
+      if (curX + tw > maxW) {
+        curX = 84;
+        curY += 56;
+      }
+      _roundRectPath(ctx, curX, curY, tw, 44, 22);
+      ctx.fillStyle = "rgba(255, 255, 255, 0.08)";
+      ctx.fill();
+      ctx.strokeStyle = "rgba(255, 255, 255, 0.16)";
+      ctx.lineWidth = 1.2;
+      ctx.stroke();
+      ctx.fillStyle = "#e8f5ee";
+      ctx.fillText(tag, curX + tw / 2, curY + 30);
+      curX += tw + 14;
+    }
+  }
+
+  // Footer watermark
+  ctx.textAlign = "center";
+  ctx.fillStyle = "rgba(235, 246, 240, 0.42)";
+  ctx.font = `500 20px ${fontStack}`;
+  ctx.fillText("7鬼523 · AI 排位对弈战报", W / 2, H - 82);
+
+  const dataUrl = canvas.toDataURL("image/png");
+  const stamp = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, "0")}${String(now.getDate()).padStart(2, "0")}-${String(now.getHours()).padStart(2, "0")}${String(now.getMinutes()).padStart(2, "0")}`;
+  S.poster = { dataUrl, filename: `7g523-poster-${stamp}.png` };
+  render();
+}
+
+function downloadBattlePoster() {
+  if (!S.poster) return;
+  const a = document.createElement("a");
+  a.href = S.poster.dataUrl;
+  a.download = S.poster.filename || "7g523-poster.png";
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  toast("战绩海报已保存");
+}
+
+async function copyBattlePoster() {
+  if (!S.poster) return;
+  try {
+    if (!navigator.clipboard || !window.ClipboardItem) {
+      throw new Error("当前环境不支持直接复制图片，请点击「保存 PNG」");
+    }
+    const resp = await fetch(S.poster.dataUrl);
+    const blob = await resp.blob();
+    await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]);
+    toast("已复制海报图片到剪贴板");
+  } catch (err) {
+    toast(err && err.message ? err.message : "复制失败，请点击「保存 PNG」");
+  }
+}
+
 function apply(snap) {
   if (!snap) return;
   stopReplayAuto();
@@ -2632,6 +3457,7 @@ function apply(snap) {
   S.hoverAction = null;
   S.selected = [];
   S.actionFilter = "all";
+  checkSnapshotCallouts(snap);
   const phase = snap.phase;
   if (phase === "human") S.screen = "game";
   else if (phase === "game_over" || phase === "aborted") S.screen = "result";
@@ -2719,7 +3545,6 @@ async function startRanking(overrideContinue) {
       preset: "single",
       games: 1,
       use_prior: s.usePrior,
-      shield_mode: s.shieldMode || "auto",
       continue_career: Boolean(
         overrideContinue === true ? true : overrideContinue === false ? false : s.rankContinue
       ),
@@ -2968,6 +3793,11 @@ function bindEvents() {
       render();
       return;
     }
+    if (event.target.hasAttribute && event.target.hasAttribute("data-close-poster")) {
+      S.poster = null;
+      render();
+      return;
+    }
     const cardEl = event.target.closest("[data-card]");
     if (cardEl && cardEl.closest(".hand") && !cardEl.closest("[data-play]")) {
       const label = cardEl.dataset.card;
@@ -3059,15 +3889,6 @@ function bindEvents() {
       render();
       return;
     }
-    const shieldModeEl = event.target.closest("[data-shield-mode]");
-    if (shieldModeEl) {
-      S.setup.shieldMode = shieldModeEl.dataset.shieldMode || "auto";
-      render();
-      api("/api/profile/save", { action: "set_prefs", shield_mode: S.setup.shieldMode })
-        .then((prof) => saveLocalProfile(prof))
-        .catch(() => {});
-      return;
-    }
     const priorEl = event.target.closest("[data-prior]");
     if (priorEl) {
       S.setup.usePrior = priorEl.dataset.prior === "1";
@@ -3094,6 +3915,24 @@ function bindEvents() {
       const nk = statsToggleEl.dataset.toggleStatsN;
       S.statsExpanded = S.statsExpanded || {};
       S.statsExpanded[nk] = !S.statsExpanded[nk];
+      render();
+      return;
+    }
+    const traceFilterEl = event.target.closest("[data-trace-filter]");
+    if (traceFilterEl) {
+      S.traceFilter = traceFilterEl.dataset.traceFilter || "all";
+      render();
+      return;
+    }
+    const traceSortEl = event.target.closest("[data-trace-sort]");
+    if (traceSortEl) {
+      S.traceSort = S.traceSort === "asc" ? "desc" : "asc";
+      render();
+      return;
+    }
+    const trendDotEl = event.target.closest("[data-trend-idx]");
+    if (trendDotEl) {
+      S.trendSelectedIdx = Number(trendDotEl.dataset.trendIdx);
       render();
       return;
     }
@@ -3215,6 +4054,7 @@ function bindEvents() {
     }
     if (event.key === "Escape") {
       if (S.showRules) { S.showRules = false; render(); return; }
+      if (S.poster) { S.poster = null; render(); return; }
       if (S.screen === "replay") { closeReplay(); return; }
       if (S.pendingSuit) { S.pendingSuit = null; render(); return; }
       if (S.selected.length) { S.selected = []; render(); return; }
@@ -3392,6 +4232,19 @@ function onNav(nav) {
       break;
     case "save-rank":
       saveRankScore();
+      break;
+    case "battle-poster":
+      openBattlePoster();
+      break;
+    case "download-poster":
+      downloadBattlePoster();
+      break;
+    case "copy-poster":
+      copyBattlePoster();
+      break;
+    case "close-poster":
+      S.poster = null;
+      render();
       break;
     case "save-player-name":
       savePlayerName();
