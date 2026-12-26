@@ -779,6 +779,101 @@ def test_manifest_and_config_expose_per_player_ratings(tmp_path: Path) -> None:
         assert mus[-1] > mus[0]
 
 
+def test_int8_per_row_quantization_export_repack_and_bundled_models(tmp_path: Path) -> None:
+    """Verify Int8 per-row quantization format, round-trip repack, and bundled Int8 models."""
+    import numpy as np
+
+    from seven523.npnet import (
+        NumpyUniversalAgent,
+        _QSCALE_SUFFIX,
+        _WEIGHT_PREFIX,
+        is_universal_npz,
+        quantize_npz,
+    )
+
+    bundle_models = ROOT / "packaging" / "bundle" / "models"
+    if not bundle_models.is_dir():
+        pytest.skip("packaging/bundle/models not present")
+
+    npz_files = sorted(bundle_models.glob("*.npz"))
+    assert len(npz_files) == 6
+
+    # 1. All 6 bundled models are Int8 per-row quantized, load cleanly, and stay compact (< 2.5 MiB raw).
+    for path in npz_files:
+        assert path.stat().st_size < 2.5 * 1024 * 1024
+        assert is_universal_npz(path)
+        with np.load(path, allow_pickle=False) as archive:
+            q_keys = [k for k in archive.files if k.endswith(_QSCALE_SUFFIX)]
+            assert len(q_keys) >= 10
+            for qk in q_keys:
+                wkey = qk[: -len(_QSCALE_SUFFIX)]
+                assert wkey in archive.files
+                assert archive[wkey].dtype == np.int8
+                assert archive[qk].dtype == np.float16
+        agent, _ = load_np_agent(path)
+        assert isinstance(agent, NumpyUniversalAgent)
+        assert agent.meta.get("quant") == "int8_row"
+        # Every dequantized weight tensor is float32 and finite.
+        for arr in agent.weights.values():
+            assert arr.dtype == np.float32
+            assert np.all(np.isfinite(arr))
+
+    # 2. Pure-NumPy quantize_npz round-trip preserves exact Int8 weights & supports in-place repack.
+    src = bundle_models / "univ_core_final_150m.npz"
+    dst = tmp_path / "repacked.npz"
+    quantize_npz(src, dst, int8=True, compressed=True)
+    assert dst.stat().st_size < 2.15 * 1024 * 1024
+    # In-place repack back to uncompressed ZIP_STORED must succeed atomically.
+    quantize_npz(dst, dst, int8=True, compressed=False)
+    ref_agent, _ = load_np_agent(src)
+    rep_agent, _ = load_np_agent(dst)
+    for k, ref_w in ref_agent.weights.items():
+        assert np.allclose(rep_agent.weights[k], ref_w, atol=1e-4)
+
+    # 3. Direct PyTorch -> Int8 export parity (when torch is installed).
+    try:
+        import torch
+        from seven523.networks import NeuralPolicy
+        from seven523.universal import rules_for_table
+        from seven523.universal_net import UniversalAgent, save_universal_agent
+    except ImportError:
+        return
+
+    torch.manual_seed(29)
+    u_agent = UniversalAgent(
+        hidden=64,
+        blocks=2,
+        event_dim=32,
+        opp_dim=64,
+        act_dim=32,
+        use_direct=True,
+        allow_low_rank_direct=True,
+    ).eval()
+    pt_path = tmp_path / "u_int8.pt"
+    npz_int8 = tmp_path / "u_int8.npz"
+    save_universal_agent(pt_path, u_agent)
+    export_checkpoint(pt_path, npz_int8, int8=True, compressed=False)
+
+    np_agent, _ = load_np_agent(npz_int8)
+    assert np_agent.meta.get("quant") == "int8_row"
+    for n, h in ((2, 7), (3, 7), (4, 7)):
+        rules = rules_for_table(n, h)
+        pt_pol = NeuralPolicy(u_agent, rules, device="cpu")
+        np_pol = NumpyNeuralPolicy(np_agent, rules)
+        game = Game(rules)
+        state = game.new(random.Random(300 + n))
+        for _ in range(6):
+            if state.done:
+                break
+            view = game.view(state, state.current)
+            pt_val, _ = pt_pol.value_and_outcome(view)
+            np_val, _ = np_pol.value_and_outcome(view)
+            assert abs(pt_val - np_val) < 0.08
+            act = pt_pol.act(view)
+            state, _ = game.step(state, act[0], suit=act[1])
+
+
+
 
 
 

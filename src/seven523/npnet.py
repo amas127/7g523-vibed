@@ -54,11 +54,14 @@ __all__ = [
     "export_checkpoint",
     "is_universal_npz",
     "load_np_agent",
+    "quantize_npz",
 ]
 
 NPZ_FORMAT_VERSION = 1
 _META_KEY = "__meta__"
 _WEIGHT_PREFIX = "w:"
+_QSCALE_SUFFIX = ".__qscale"
+_INT8_MIN_ELEMENTS = 1024
 _EPS = np.float32(1e-5)
 
 
@@ -1504,6 +1507,42 @@ def is_universal_npz(path: str | Path) -> bool:
         return False
 
 
+def _quantize_int8_per_row(arr: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Symmetric per-row (axis 0) Int8 quantization with float16 scales."""
+    f = np.asarray(arr, dtype=np.float32)
+    flat = f.reshape(f.shape[0], -1)
+    max_abs = np.max(np.abs(flat), axis=1, keepdims=True)
+    scale = np.where(max_abs > 0.0, max_abs / 127.0, 1.0).astype(np.float16)
+    scale_f32 = scale.astype(np.float32)
+    q = np.clip(np.round(flat / scale_f32), -127.0, 127.0).astype(np.int8)
+    return q.reshape(f.shape), scale.ravel()
+
+
+def _dequantize_int8_per_row(q: np.ndarray, scale: np.ndarray) -> np.ndarray:
+    """Restore a per-row Int8 weight tensor to contiguous float32."""
+    sc = np.asarray(scale, dtype=np.float32).reshape(-1, 1)
+    qf = np.asarray(q, dtype=np.float32).reshape(q.shape[0], -1)
+    return np.ascontiguousarray((qf * sc).reshape(q.shape), dtype=np.float32)
+
+
+def _save_npz_atomic(
+    dst: Path, arrays: Mapping[str, np.ndarray], *, compressed: bool
+) -> Path:
+    """Write ``.npz`` atomically so in-place repacking never corrupts files."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(f".{dst.name}.tmp.npz")
+    try:
+        if compressed:
+            np.savez_compressed(tmp, **arrays)
+        else:
+            np.savez(tmp, **arrays)
+        tmp.replace(dst)
+    finally:
+        if tmp.exists():
+            tmp.unlink(missing_ok=True)
+    return dst
+
+
 def load_np_agent(
     path: str | Path,
 ) -> tuple[NumpyAgent | NumpyUniversalAgent, dict[str, Any]]:
@@ -1514,15 +1553,68 @@ def load_np_agent(
             raise ValueError(f"invalid npz checkpoint (missing {_META_KEY!r}): {p}")
         raw_meta = bytes(archive[_META_KEY].tobytes())
         meta = json.loads(raw_meta.decode("utf-8"))
-        weights: dict[str, np.ndarray] = {}
+        raw_weights: dict[str, np.ndarray] = {}
+        qscales: dict[str, np.ndarray] = {}
         for key in archive.files:
-            if key.startswith(_WEIGHT_PREFIX):
-                weights[key[len(_WEIGHT_PREFIX) :]] = np.asarray(
+            if not key.startswith(_WEIGHT_PREFIX):
+                continue
+            name = key[len(_WEIGHT_PREFIX) :]
+            if name.endswith(_QSCALE_SUFFIX):
+                qscales[name[: -len(_QSCALE_SUFFIX)]] = np.asarray(
                     archive[key], dtype=np.float32
                 )
+            else:
+                raw_weights[name] = archive[key]
+        weights: dict[str, np.ndarray] = {}
+        for name, arr in raw_weights.items():
+            if name in qscales:
+                weights[name] = _dequantize_int8_per_row(arr, qscales[name])
+            else:
+                weights[name] = np.asarray(arr, dtype=np.float32)
     if meta.get("schema") == UNIVERSAL_SCHEMA:
         return NumpyUniversalAgent(meta, weights), dict(meta.get("extra") or {})
     return NumpyAgent(meta, weights), dict(meta.get("extra") or {})
+
+
+def quantize_npz(
+    src_npz: str | Path,
+    dst_npz: str | Path,
+    *,
+    int8: bool = True,
+    compressed: bool = False,
+) -> Path:
+    """Repack an existing torch-free ``.npz`` checkpoint (e.g. fp16 -> Int8 per-row).
+
+    Pure-NumPy (no PyTorch required). Safe when ``src_npz == dst_npz``.
+    Setting ``compressed=False`` writes uncompressed ``ZIP_STORED`` entries so
+    outer archives (Inno Setup solid LZMA2, portable ``.zip``, Linux ``.tar.gz``)
+    avoid double-compression and achieve smaller installers + faster loads.
+    """
+    src = Path(src_npz)
+    dst = Path(dst_npz)
+    agent, _ = load_np_agent(src)
+    meta = dict(agent.meta)
+    meta["fp16"] = False
+    if int8:
+        meta["quant"] = "int8_row"
+    else:
+        meta.pop("quant", None)
+
+    arrays: dict[str, np.ndarray] = {
+        _META_KEY: np.frombuffer(
+            json.dumps(meta, ensure_ascii=False, sort_keys=True).encode("utf-8"),
+            dtype=np.uint8,
+        )
+    }
+    for key, arr in agent.weights.items():
+        if int8 and arr.ndim >= 2 and arr.size >= _INT8_MIN_ELEMENTS:
+            q, scale = _quantize_int8_per_row(arr)
+            arrays[f"{_WEIGHT_PREFIX}{key}"] = q
+            arrays[f"{_WEIGHT_PREFIX}{key}{_QSCALE_SUFFIX}"] = scale
+        else:
+            arrays[f"{_WEIGHT_PREFIX}{key}"] = np.asarray(arr, dtype=np.float32)
+
+    return _save_npz_atomic(dst, arrays, compressed=compressed)
 
 
 def export_checkpoint(
@@ -1530,12 +1622,16 @@ def export_checkpoint(
     dst_npz: str | Path,
     *,
     fp16: bool = False,
+    int8: bool = False,
+    compressed: bool = True,
 ) -> Path:
     """Convert a PyTorch ``.pt`` checkpoint into a torch-free ``.npz`` bundle.
 
     Supports both legacy ``obs_v5`` ``Agent`` checkpoints and universal
     ``(N, H)``-invariant ``UniversalAgent`` checkpoints.
     """
+    if fp16 and int8:
+        raise ValueError("cannot enable both fp16 and int8")
     import torch  # lazy: only needed at export time
 
     from .networks import load_agent
@@ -1571,6 +1667,7 @@ def export_checkpoint(
                 getattr(u_agent, "arcsin_mix", train_args.get("arcsin_mix", 0.5)) or 0.5
             ),
             "fp16": bool(fp16),
+            **({"quant": "int8_row"} if int8 else {}),
         }
         if extra:
             try:
@@ -1623,6 +1720,7 @@ def export_checkpoint(
             "win_jump": float(getattr(agent, "win_jump", 0.0) or 0.0),
             "arcsin_mix": float(getattr(agent, "arcsin_mix", 0.0) or 0.0),
             "fp16": bool(fp16),
+            **({"quant": "int8_row"} if int8 else {}),
         }
         if extra:
             # Keep JSON-serialisable metadata if present.
@@ -1647,11 +1745,13 @@ def export_checkpoint(
             if arr.dtype == np.int64 and key.endswith("num_batches_tracked"):
                 continue
             arr = arr.astype(np.float32, copy=False)
-            if fp16 and arr.ndim >= 2:
-                arr = arr.astype(np.float16)
-            arrays[f"{_WEIGHT_PREFIX}{key}"] = arr
+            if int8 and arr.ndim >= 2 and arr.size >= _INT8_MIN_ELEMENTS:
+                q, scale = _quantize_int8_per_row(arr)
+                arrays[f"{_WEIGHT_PREFIX}{key}"] = q
+                arrays[f"{_WEIGHT_PREFIX}{key}{_QSCALE_SUFFIX}"] = scale
+            elif fp16 and arr.ndim >= 2:
+                arrays[f"{_WEIGHT_PREFIX}{key}"] = arr.astype(np.float16)
+            else:
+                arrays[f"{_WEIGHT_PREFIX}{key}"] = arr
 
-    out = Path(dst_npz)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    np.savez_compressed(out, **arrays)
-    return out
+    return _save_npz_atomic(Path(dst_npz), arrays, compressed=compressed)

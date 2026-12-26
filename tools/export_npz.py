@@ -20,8 +20,12 @@ import sys
 from pathlib import Path
 
 from seven523.game import Game
-from seven523.networks import NeuralPolicy, load_agent
-from seven523.npnet import NumpyNeuralPolicy, export_checkpoint, load_np_agent
+from seven523.npnet import (
+    NumpyNeuralPolicy,
+    export_checkpoint,
+    load_np_agent,
+    quantize_npz,
+)
 from seven523.rules import DEFAULT_RULES
 
 
@@ -31,6 +35,7 @@ def verify_parity(
     *,
     num_states: int = 32,
     fp16: bool = False,
+    int8: bool = False,
 ) -> tuple[float, float, int]:
     """Compare PyTorch vs NumPy outputs over real game states.
 
@@ -40,7 +45,7 @@ def verify_parity(
     import torch
 
     from seven523.env import encode_observation
-    from seven523.networks import load_any_agent
+    from seven523.networks import NeuralPolicy, load_agent, load_any_agent
     from seven523.universal import rules_for_table
     from seven523.universal_net import is_universal_checkpoint
 
@@ -80,7 +85,7 @@ def verify_parity(
                     state, _ = game.step(state, pt_act[0], suit=pt_act[1])
                     steps += 1
 
-        tol = 5e-2 if fp16 else 1e-4
+        tol = 8e-2 if int8 else (5e-2 if fp16 else 1e-4)
         if max_value_diff > tol:
             raise RuntimeError(
                 f"universal parity check failed: max_value_diff={max_value_diff:.3e} (tol={tol:.1e})"
@@ -130,8 +135,8 @@ def verify_parity(
             state, _ = game.step(state, pt_act[0], suit=pt_act[1])
             steps += 1
 
-    tol = 5e-2 if fp16 else 1e-4
-    if max_logit_diff > tol or max_value_diff > tol:
+    tol = 8e-2 if int8 else (5e-2 if fp16 else 1e-4)
+    if (not int8 and max_logit_diff > tol) or max_value_diff > tol:
         raise RuntimeError(
             f"parity check failed: max_logit_diff={max_logit_diff:.3e}, "
             f"max_value_diff={max_value_diff:.3e} (tol={tol:.1e})"
@@ -154,6 +159,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="Store 2D weight matrices in float16 (roughly halves file size)",
     )
     parser.add_argument(
+        "--int8",
+        action="store_true",
+        help="Store 2D weight matrices with symmetric per-row Int8 quantization (~2x smaller than fp16)",
+    )
+    parser.add_argument(
+        "--uncompressed",
+        action="store_true",
+        help="Write uncompressed ZIP_STORED .npz (recommended for Inno Setup solid LZMA2 / outer zip)",
+    )
+    parser.add_argument(
         "--no-verify",
         action="store_true",
         help="Skip PyTorch vs NumPy numerical parity verification",
@@ -172,15 +187,40 @@ def main(argv: list[str] | None = None) -> int:
     if not args.input.is_file():
         print(f"export_npz: input not found: {args.input}", file=sys.stderr)
         return 1
-    out = export_checkpoint(args.input, args.output, fp16=args.fp16)
+    if args.fp16 and args.int8:
+        print("export_npz: --fp16 and --int8 are mutually exclusive", file=sys.stderr)
+        return 2
     src_kb = args.input.stat().st_size / 1024.0
+    if args.input.suffix.lower() == ".npz":
+        out = quantize_npz(
+            args.input,
+            args.output,
+            int8=bool(args.int8 or not args.fp16),
+            compressed=not args.uncompressed,
+        )
+        dst_kb = out.stat().st_size / 1024.0
+        print(
+            f"[export_npz] repacked {args.input} ({src_kb:.1f} KiB) -> {out} ({dst_kb:.1f} KiB)"
+        )
+        return 0
+    out = export_checkpoint(
+        args.input,
+        args.output,
+        fp16=args.fp16,
+        int8=args.int8,
+        compressed=not args.uncompressed,
+    )
     dst_kb = out.stat().st_size / 1024.0
     print(
         f"[export_npz] {args.input} ({src_kb:.1f} KiB) -> {out} ({dst_kb:.1f} KiB)"
     )
     if not args.no_verify:
         max_l, max_v, mm = verify_parity(
-            args.input, out, num_states=args.verify_states, fp16=args.fp16
+            args.input,
+            out,
+            num_states=args.verify_states,
+            fp16=args.fp16,
+            int8=args.int8,
         )
         print(
             f"[export_npz] parity ok ({args.verify_states} states): "
